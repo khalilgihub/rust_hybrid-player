@@ -291,6 +291,18 @@ fn ytdlp_url_extraction_args_and_cache() {
         Some("abcdefghijk")
     );
     assert!(normalize_youtube_url("https://evil.example.com/watch?v=dQw4w9WgXcQ").is_none());
+    // Electron rejects a bare ID (youtube.js:44-46 normalizes first).
+    assert!(extract_youtube_id("dQw4w9WgXcQ").is_none());
+    // Electron uses findIndex, so markers may appear after other path segments.
+    assert_eq!(
+        extract_youtube_id("https://www.youtube.com/foo/embed/abcdefghijk").as_deref(),
+        Some("abcdefghijk")
+    );
+    // Electron returns the raw list= value without length/charset validation.
+    assert_eq!(
+        extract_youtube_playlist_id("https://www.youtube.com/watch?list=x").as_deref(),
+        Some("x")
+    );
     assert_eq!(
         extract_youtube_playlist_id(
             "https://www.youtube.com/watch?v=abc12345678&list=PL123456&index=200"

@@ -49,6 +49,13 @@ $toml = Get-Content $PackagerTomlPath -Raw
 $nsh = Get-Content $NsisHookPath -Raw
 
 $failures = [System.Collections.Generic.List[string]]::new()
+$stagingPathForSafety = [System.IO.Path]::GetFullPath($StagingDir)
+$packagingPathForSafety = [System.IO.Path]::GetFullPath($PSScriptRoot)
+if ($stagingPathForSafety -eq $packagingPathForSafety -or
+    $stagingPathForSafety -eq [System.IO.Path]::GetFullPath($RepoRoot) -or
+    $stagingPathForSafety -eq [System.IO.Path]::GetPathRoot($stagingPathForSafety)) {
+    throw "Refusing unsafe staging directory: $stagingPathForSafety"
+}
 
 function Assert-Check {
     param([bool]$Condition, [string]$Message)
@@ -65,11 +72,13 @@ Assert-Check ($eb.appId -eq "com.hybridplayer.app") "electron-builder.json appId
 Assert-Check ($manifest.appId -eq $eb.appId) "bundle-manifest.json appId matches electron-builder.json"
 Assert-Check ($toml -match 'identifier\s*=\s*"com\.hybridplayer\.app"') "Packager.toml identifier == com.hybridplayer.app"
 Assert-Check ($nsh -match 'HYBRID_APP_ID\s+"com\.hybridplayer\.app"') "installer.nsh HYBRID_APP_ID == com.hybridplayer.app"
+Assert-Check ($nsh -match 'HYBRID_PRODUCT_NAME\s+"' + [regex]::Escape($eb.productName) + '"') "installer.nsh product name matches electron-builder.json"
 
 Assert-Check ($manifest.productName -eq $eb.productName) "productName matches ($($eb.productName))"
 Assert-Check ($toml -match 'product-name\s*=\s*"Hybrid Player"') "Packager.toml product-name == Hybrid Player"
 Assert-Check ($manifest.version -eq $pkg.version) "bundle-manifest.json version matches package.json ($($pkg.version))"
 Assert-Check ($toml -match ('version\s*=\s*"' + [regex]::Escape($pkg.version) + '"')) "Packager.toml version == $($pkg.version)"
+Assert-Check ($nsh -match 'HYBRID_VERSION\s+"' + [regex]::Escape($pkg.version) + '"') "installer.nsh HYBRID_VERSION == $($pkg.version)"
 
 # 2. NSIS flags parity
 Assert-Check ($manifest.nsis.oneClick -eq $eb.nsis.oneClick) "NSIS oneClick == $($eb.nsis.oneClick)"
@@ -123,6 +132,7 @@ foreach ($targetRel in @(
     "resources/mpv/yt-dlp.exe",
     "resources/ffmpeg/ffmpeg.exe",
     "resources/assets/fonts",
+    "resources/mpv/mpv.exe",
     "resources/assets/icons"
 )) {
     $hasMapping = $toml -match ('target\s*=\s*"' + [regex]::Escape($targetRel) + '"')
@@ -201,6 +211,7 @@ if ($Stage) {
     Assert-Check (Test-Path (Join-Path $StagingDir "resources\mpv\libmpv-2.dll")) "Staged layout contains resources/mpv/libmpv-2.dll"
     Assert-Check (Test-Path (Join-Path $StagingDir "resources\mpv\d3dcompiler_43.dll")) "Staged layout contains resources/mpv/d3dcompiler_43.dll"
     Assert-Check (Test-Path (Join-Path $StagingDir "resources\mpv\yt-dlp.exe")) "Staged layout contains resources/mpv/yt-dlp.exe"
+    Assert-Check (Test-Path (Join-Path $StagingDir "resources\mpv\mpv.exe")) "Staged layout contains resources/mpv/mpv.exe"
     Assert-Check (Test-Path (Join-Path $StagingDir "resources\ffmpeg\ffmpeg.exe")) "Staged layout contains resources/ffmpeg/ffmpeg.exe"
     Assert-Check ((Get-ChildItem (Join-Path $StagingDir "resources\assets\fonts") -File).Count -eq 6) "Staged layout contains all 6 font files"
     Assert-Check ((Get-ChildItem (Join-Path $StagingDir "resources\assets\icons") -File).Count -eq 7) "Staged layout contains all 7 icon files"

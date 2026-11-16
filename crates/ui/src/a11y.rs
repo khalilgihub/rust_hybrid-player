@@ -136,13 +136,13 @@ pub fn build_accessibility_tree(
                     &HitTarget::EqPresetSelect,
                 );
                 b.push_button(&mut modal_children, "Reset Equalizer", &HitTarget::EqReset);
-                for idx in 0..state.equalizer.bands.len() {
+                for (idx, &band) in state.equalizer.bands.iter().enumerate() {
                     b.push_slider(
                         &mut modal_children,
                         &format!("EQ Band {}", idx + 1),
                         -12.0,
                         12.0,
-                        state.equalizer.bands[idx],
+                        band,
                         &HitTarget::EqBandSlider(idx),
                     );
                 }
@@ -359,6 +359,18 @@ pub fn build_accessibility_tree(
                     &HitTarget::NetworkStreamOpen,
                 );
             }
+            ModalId::NetworkConfirmation => {
+                b.push_button(
+                    &mut modal_children,
+                    "Open Private Stream",
+                    &HitTarget::NetworkConfirmOpen,
+                );
+                b.push_button(
+                    &mut modal_children,
+                    "Cancel",
+                    &HitTarget::NetworkConfirmCancel,
+                );
+            }
             ModalId::BgSettings => {
                 b.push_button(
                     &mut modal_children,
@@ -406,6 +418,7 @@ pub fn build_accessibility_tree(
             ModalId::Audio => "Audio Tracks & Sync",
             ModalId::Settings => "Settings",
             ModalId::NetworkStream => "Open Network Stream",
+            ModalId::NetworkConfirmation => "Confirm Private Network Stream",
             ModalId::BgSettings => "Welcome Effects",
         });
         modal_node.set_modal();
@@ -438,8 +451,8 @@ pub fn build_accessibility_tree(
             let mut welcome_children = Vec::new();
             b.push_button(&mut welcome_children, "Open File", &HitTarget::OpenFile);
             b.push_button(&mut welcome_children, "Open Link", &HitTarget::OpenLink);
-            for idx in 0..state.recent_files.len().min(5) {
-                let title = &state.recent_files[idx].name;
+            for (idx, file) in state.recent_files.iter().take(5).enumerate() {
+                let title = &file.name;
                 b.push_button(
                     &mut welcome_children,
                     &format!("Recent: {title}"),

@@ -400,6 +400,75 @@ fn playlist_filters_subs_shuffles_without_repeat_and_restarts_previous() {
     assert!(pl.should_virtualize());
 }
 
+#[test]
+fn playlist_manual_next_at_end_stops_except_for_repeat_all() {
+    let mut pl = PlaylistState::new();
+    pl.add_paths([
+        ("C:/vids/ep1.mkv".to_string(), false),
+        ("C:/vids/ep2.mkv".to_string(), false),
+    ]);
+    pl.set_current_index(0);
+
+    // Repeat-one only repeats during automatic advancement; manual Next still advances.
+    pl.repeat = RepeatMode::One;
+    assert_eq!(pl.play_next(false), NavigationAction::PlayIndex(1));
+    assert_eq!(pl.play_next(false), NavigationAction::None);
+    assert_eq!(pl.current_index, 1);
+    assert_eq!(pl.play_next(true), NavigationAction::PlayIndex(1));
+
+    pl.repeat = RepeatMode::All;
+    assert_eq!(pl.play_next(false), NavigationAction::PlayIndex(0));
+    pl.set_current_index(1);
+    assert_eq!(pl.play_next(true), NavigationAction::PlayIndex(0));
+
+    pl.repeat = RepeatMode::None;
+    pl.set_current_index(1);
+    assert_eq!(pl.play_next(false), NavigationAction::None);
+    assert_eq!(pl.current_index, 1);
+    assert_eq!(pl.play_next(true), NavigationAction::None);
+}
+
+#[test]
+fn playlist_add_paths_dedups_only_within_batch_and_allows_queue_duplicates() {
+    let mut pl = PlaylistState::new();
+    let first = pl.add_paths([
+        ("C:/vids/ignored.srt".to_string(), false),
+        ("C:/vids/ep1.mkv".to_string(), false),
+        ("C:/vids/ep1.mkv".to_string(), false),
+        ("C:/vids/ep2.mkv".to_string(), false),
+    ]);
+    assert_eq!(first, Some(0));
+    assert_eq!(pl.items.len(), 2);
+
+    // Existing queue entries do not suppress appends; return the newly added index.
+    let first = pl.add_paths([
+        ("C:/vids/ep1.mkv".to_string(), false),
+        ("C:/vids/ep3.mkv".to_string(), false),
+        ("C:/vids/ep3.mkv".to_string(), false),
+    ]);
+    assert_eq!(first, Some(2));
+    let paths: Vec<&str> = pl.items.iter().map(|item| item.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "C:/vids/ep1.mkv",
+            "C:/vids/ep2.mkv",
+            "C:/vids/ep1.mkv",
+            "C:/vids/ep3.mkv",
+        ]
+    );
+
+    let duplicate = PlaylistItem::from_path("C:/vids/ep1.mkv", false);
+    assert_eq!(pl.add_item(duplicate), Some(4));
+    assert_eq!(pl.items.len(), 5);
+    assert_eq!(pl.items[4].path, "C:/vids/ep1.mkv");
+    assert_eq!(
+        pl.add_item(PlaylistItem::from_path("C:/vids/ignored.srt", false)),
+        None
+    );
+    assert_eq!(pl.items.len(), 5);
+}
+
 // ── Media Scanner & Folder Resolver ─────────────────────────────────────────
 
 #[test]

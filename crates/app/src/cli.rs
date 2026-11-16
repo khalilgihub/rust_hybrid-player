@@ -44,6 +44,8 @@ pub struct HeadlessSnapshotOptions {
     pub snapshot_media: Option<PathBuf>,
     pub time_secs: f32,
     pub preview_time_secs: Option<f32>,
+    /// Mid-animation progress for the screenshot delete preview (`0.0..=1.0`).
+    pub screenshot_anim_t: Option<f32>,
 }
 
 impl Default for HeadlessSnapshotOptions {
@@ -66,6 +68,7 @@ impl Default for HeadlessSnapshotOptions {
             snapshot_media: None,
             time_secs: 1.5,
             preview_time_secs: None,
+            screenshot_anim_t: None,
         }
     }
 }
@@ -266,6 +269,18 @@ impl AppCliArgs {
                     opts.preview_time_secs = Some(if t.is_finite() { t.max(0.0) } else { 0.0 });
                     snapshot = Some(opts);
                 }
+                "--screenshot-anim" => {
+                    i += 1;
+                    let v = raw
+                        .get(i)
+                        .ok_or_else(|| "--screenshot-anim requires a float value".to_string())?;
+                    let t: f32 = v
+                        .parse()
+                        .map_err(|_| format!("invalid --screenshot-anim value: {v}"))?;
+                    let mut opts = snapshot.take().unwrap_or_default();
+                    opts.screenshot_anim_t = if t.is_finite() { Some(t.clamp(0.0, 1.0)) } else { None };
+                    snapshot = Some(opts);
+                }
                 "--app-data-dir" => {
                     i += 1;
                     let dir = raw
@@ -361,14 +376,20 @@ pub fn parse_overlay_arg(raw: &str) -> Result<SnapshotOverlayKind, String> {
     }
 }
 
-/// Validates a positional CLI input (HTTP/HTTPS/ytdl URL, existing path, or media extension).
+/// Validates a positional CLI input (HTTP/HTTPS/RTSP/RTMP/RTMPS/SRT/ytdl URL, existing path, or media extension).
 pub fn is_supported_cli_input(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("ytdl://")
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("rtsp://")
+        || lower.starts_with("rtmp://")
+        || lower.starts_with("rtmps://")
+        || lower.starts_with("srt://")
+        || lower.starts_with("ytdl://")
     {
         return true;
     }
@@ -379,7 +400,13 @@ pub fn is_supported_cli_input(raw: &str) -> bool {
 fn normalize_cli_input(raw: &str) -> String {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("ytdl://")
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("rtsp://")
+        || lower.starts_with("rtmp://")
+        || lower.starts_with("rtmps://")
+        || lower.starts_with("srt://")
+        || lower.starts_with("ytdl://")
     {
         return trimmed.to_string();
     }

@@ -30,10 +30,10 @@ pub use error::{Result, Win32ShellError};
 pub use os_integration::{
     cleanup_temp_files, create_start_menu_shortcut, decode_pipe_args,
     default_start_menu_shortcut_path, encode_pipe_args, is_process_running,
-    register_hkcu_app_user_model_id, send_args_over_pipe, set_current_process_app_user_model_id,
-    set_high_res_timer, setup_windows_shell_integration, trash_file, HighResTimerGuard,
-    SingleInstanceOutcome, SingleInstanceServer, APP_ID, APP_NAME, DEFAULT_SINGLE_INSTANCE_MUTEX,
-    DEFAULT_SINGLE_INSTANCE_PIPE,
+    query_os_reduced_motion, register_hkcu_app_user_model_id, send_args_over_pipe,
+    set_current_process_app_user_model_id, set_high_res_timer, setup_windows_shell_integration,
+    trash_file, HighResTimerGuard, SingleInstanceOutcome, SingleInstanceServer, APP_ID, APP_NAME,
+    DEFAULT_SINGLE_INSTANCE_MUTEX, DEFAULT_SINGLE_INSTANCE_PIPE,
 };
 pub use smtc::{SmtcCommand, SmtcController, SmtcMetadata, SmtcPlaybackStatus, SmtcTimeline};
 pub use subclass::{

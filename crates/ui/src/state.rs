@@ -77,6 +77,7 @@ pub enum ModalId {
     Audio,
     Settings,
     NetworkStream,
+    NetworkConfirmation,
     BgSettings,
 }
 
@@ -129,12 +130,31 @@ pub enum ToastKind {
     UpdateSuccess,
 }
 
+/// Generic error-toast action. The app resolves `id` through `ToastDismiss` /
+/// `ToastAction` hit targets; the UI model deliberately owns no callbacks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToastAction {
+    pub id: String,
+    pub label: String,
+}
+
+impl ToastAction {
+    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToastItem {
     pub id: u64,
     pub kind: ToastKind,
     pub message: String,
     pub version_tag: Option<String>,
+    /// Generic error actions, capped at Electron's two buttons by `push_toast`.
+    pub actions: Vec<ToastAction>,
     pub downloading: bool,
     /// Remaining display lifetime in seconds (`toast.js`: Info `2.0s`, Error `12.0s`,
     /// UpdateAvailable `14.0s`, UpdateSuccess `3.0s`).
@@ -154,6 +174,7 @@ impl Default for ToastItem {
             kind: ToastKind::Info,
             message: String::new(),
             version_tag: None,
+            actions: Vec::new(),
             downloading: false,
             remaining_secs: 2.0,
             enter_t: 1.0,
@@ -179,12 +200,18 @@ impl ToastItem {
             kind,
             message: message.into(),
             version_tag: None,
+            actions: Vec::new(),
             downloading: false,
             remaining_secs: Self::default_ttl_secs(kind),
             enter_t: 0.0,
             closing: false,
             exit_t: 0.0,
         }
+    }
+
+    pub fn with_actions(mut self, actions: impl IntoIterator<Item = ToastAction>) -> Self {
+        self.actions = actions.into_iter().take(2).collect();
+        self
     }
 }
 
@@ -635,6 +662,10 @@ pub struct UiState {
     pub ab_loop: AbLoopState,
     pub locked: bool,
     pub show_unlock_button: bool,
+    /// Pointer hover persists the unlock pill until `set_unlock_hovered(false)`.
+    pub unlock_hovered: bool,
+    /// Playlist open state preserved while CSS-equivalent lock hiding is active.
+    pub playlist_was_open_before_lock: bool,
     pub auto_hide_controls: bool,
     pub time_remaining_mode: bool,
     pub chapter_positions_norm: Vec<f32>,
@@ -659,9 +690,17 @@ pub struct UiState {
     pub seek_indicator: SeekIndicatorState,
     pub center_play_visible: bool,
     pub loading_visible: bool,
+    pub network_loading_visible: bool,
+    pub video_curtain_visible: bool,
+    pub paused_frame_generation: u64,
+    pub paused_frame_visible: bool,
     pub stats_overlay: StatsOverlayState,
     pub recording_indicator: RecordingIndicatorMode,
     pub recording_saved_frame_count: usize,
+    /// Optional parenthesized presentation timestamp displayed beside the burst count.
+    pub recording_pts: Option<String>,
+    /// Elapsed clip-stop/save morph time; the app calls `begin_clip_stop_save`.
+    pub clip_stop_elapsed_secs: f32,
     pub carousel_mode: CarouselMode,
     pub carousel_index: usize,
     pub carousel_total: usize,
@@ -794,6 +833,8 @@ impl Default for UiState {
             ab_loop: AbLoopState::Off,
             locked: false,
             show_unlock_button: true,
+            unlock_hovered: false,
+            playlist_was_open_before_lock: false,
             auto_hide_controls: false,
             time_remaining_mode: false,
             chapter_positions_norm: Vec::new(),
@@ -824,6 +865,10 @@ impl Default for UiState {
             },
             center_play_visible: false,
             loading_visible: false,
+            network_loading_visible: false,
+            video_curtain_visible: false,
+            paused_frame_generation: 0,
+            paused_frame_visible: false,
             stats_overlay: StatsOverlayState {
                 visible: false,
                 codec: String::new(),
@@ -836,6 +881,8 @@ impl Default for UiState {
             },
             recording_indicator: RecordingIndicatorMode::Hidden,
             recording_saved_frame_count: 0,
+            recording_pts: None,
+            clip_stop_elapsed_secs: 0.0,
             carousel_mode: CarouselMode::Hidden,
             carousel_index: 0,
             carousel_total: 0,
@@ -937,6 +984,60 @@ impl UiState {
         }
     }
 
+    /// Call on pointer/keyboard activity. Locking never shows the pill until activity occurs.
+    pub fn notify_activity(&mut self) {
+        if self.locked && self.show_unlock_button {
+            if self.anim.unlock_t == 0.0 {
+                self.anim.trigger_unlock_in();
+            } else {
+                self.anim.unlock_ttl_secs = 2.0;
+            }
+        }
+    }
+
+    /// Synchronizes lock state and removes stale unlock activity on either transition.
+    pub fn set_locked_ui(&mut self, locked: bool) {
+        self.locked = locked;
+        self.unlock_hovered = false;
+        self.anim.unlock_t = 0.0;
+        self.anim.unlock_ttl_secs = 0.0;
+    }
+
+    /// Hover entry cancels the hide countdown; leaving grants a fresh two seconds.
+    pub fn set_unlock_hovered(&mut self, hovered: bool) {
+        if !self.locked || !self.show_unlock_button {
+            self.unlock_hovered = false;
+            self.anim.unlock_t = 0.0;
+            self.anim.unlock_ttl_secs = 0.0;
+            return;
+        }
+        self.unlock_hovered = hovered;
+        self.anim.unlock_ttl_secs = 2.0;
+        if hovered && self.anim.unlock_t == 0.0 {
+            self.anim.trigger_unlock_in();
+        }
+    }
+
+    /// Updates burst state and starts the 180ms flash only when the count changes.
+    pub fn set_burst_capture(&mut self, count: usize, pts: Option<String>) {
+        let count_changed = !matches!(
+            self.recording_indicator,
+            RecordingIndicatorMode::BurstActive { count: old } if old == count
+        );
+        self.recording_indicator = RecordingIndicatorMode::BurstActive { count };
+        self.recording_pts = pts.filter(|p| !p.trim().is_empty());
+        if count_changed {
+            self.anim.trigger_recording_digit_flash();
+        }
+    }
+
+    /// Starts stop-pop, square-to-folder, 1s hold, then 350ms bezel-exit sequencing.
+    pub fn begin_clip_stop_save(&mut self, _elapsed_ds: u64) {
+        self.recording_indicator = RecordingIndicatorMode::ClipSaving;
+        self.clip_stop_elapsed_secs = 0.0;
+        self.anim.trigger_clip_stop_save();
+    }
+
     /// Advances all active UI animations, OSD countdowns, and `volume_spring` by `dt_secs`.
     /// Returns `true` if any animation or timer remains active and needs another redraw.
     pub fn step_animations(&mut self, dt_secs: f32) -> bool {
@@ -989,7 +1090,7 @@ impl UiState {
             1.0
         };
         if (self.anim.controls_t - controls_target).abs() > 0.002 {
-            let step = dt / 0.25;
+            let step = dt / 0.35;
             if self.anim.controls_t < controls_target {
                 self.anim.controls_t = (self.anim.controls_t + step).min(controls_target);
             } else {
@@ -998,6 +1099,127 @@ impl UiState {
             active = true;
         } else {
             self.anim.controls_t = controls_target;
+        }
+
+        if !self.locked || !self.show_unlock_button {
+            self.unlock_hovered = false;
+            self.anim.unlock_t = 0.0;
+            self.anim.unlock_ttl_secs = 0.0;
+        } else {
+            if self.anim.unlock_ttl_secs > 0.0 && !self.unlock_hovered {
+                self.anim.unlock_ttl_secs = (self.anim.unlock_ttl_secs - dt).max(0.0);
+                active = true;
+            }
+            let unlock_target = if self.anim.unlock_ttl_secs > 0.0 || self.unlock_hovered {
+                1.0
+            } else {
+                0.0
+            };
+            if (self.anim.unlock_t - unlock_target).abs() > 0.002 {
+                let step = dt / 0.22;
+                self.anim.unlock_t = if self.anim.unlock_t < unlock_target {
+                    (self.anim.unlock_t + step).min(unlock_target)
+                } else {
+                    (self.anim.unlock_t - step).max(unlock_target)
+                };
+                active = true;
+            } else {
+                self.anim.unlock_t = unlock_target;
+            }
+        }
+
+        if self.welcome_active || self.locked {
+            self.anim.progress_fill_ratio = if self.is_live_stream {
+                1.0
+            } else {
+                (self.current_secs / self.duration_secs.max(0.001)).clamp(0.0, 1.0) as f32
+            };
+            self.anim.progress_fill_target = self.anim.progress_fill_ratio;
+            self.anim.progress_fill_speed = 0.0;
+            self.anim.progress_buffer_ratio =
+                (self.buffered_secs / self.duration_secs.max(0.001)).clamp(0.0, 1.0) as f32;
+            self.anim.progress_buffer_target = self.anim.progress_buffer_ratio;
+            self.anim.progress_buffer_speed = 0.0;
+        } else {
+            // CSS width transitions: linear 50ms played fill / 100ms buffer. A seek or drag snaps
+            // immediately instead of interpolating from the stale pre-seek position.
+            let progress_duration = self.duration_secs.max(0.001);
+            let fill_target = if self.is_live_stream {
+                1.0
+            } else {
+                (self.current_secs / progress_duration).clamp(0.0, 1.0) as f32
+            };
+            let buffer_target = (self.buffered_secs / progress_duration).clamp(0.0, 1.0) as f32;
+            for (current, old_target, speed, target, duration) in [
+                (
+                    &mut self.anim.progress_fill_ratio,
+                    &mut self.anim.progress_fill_target,
+                    &mut self.anim.progress_fill_speed,
+                    fill_target,
+                    0.05,
+                ),
+                (
+                    &mut self.anim.progress_buffer_ratio,
+                    &mut self.anim.progress_buffer_target,
+                    &mut self.anim.progress_buffer_speed,
+                    buffer_target,
+                    0.10,
+                ),
+            ] {
+                if (*old_target - target).abs() > 1e-5 {
+                    let delta = (target - *old_target).abs();
+                    if self.is_dragging_progress || delta > 0.25 {
+                        *current = target;
+                        *speed = 0.0;
+                    } else {
+                        *speed = (target - *current).abs() / duration;
+                    }
+                    *old_target = target;
+                }
+                if dt > 0.0 && (*current - target).abs() > 0.0005 {
+                    let step = (*speed * dt).max(0.0);
+                    *current = if *current < target {
+                        (*current + step).min(target)
+                    } else {
+                        (*current - step).max(target)
+                    };
+                    active = true;
+                } else if dt > 0.0 {
+                    *current = target;
+                    *speed = 0.0;
+                }
+            }
+        }
+
+        if self.anim.recording_digit_t > 0.0 {
+            self.anim.recording_digit_t = (self.anim.recording_digit_t - dt).max(0.0);
+            active = true;
+        }
+        if self.anim.clip_stop_pop_t > 0.0 {
+            self.anim.clip_stop_pop_t = (self.anim.clip_stop_pop_t - dt).max(0.0);
+            active = true;
+        }
+        if self.anim.clip_folder_t > 0.0 {
+            self.anim.clip_folder_t = (self.anim.clip_folder_t - dt).max(0.0);
+            active = true;
+        }
+        if self.recording_indicator == RecordingIndicatorMode::ClipSaving {
+            self.clip_stop_elapsed_secs += dt;
+            if self.clip_stop_elapsed_secs >= 1.0 && self.anim.clip_exit_t == 0.0 {
+                self.anim.trigger_clip_exit();
+            }
+            if self.anim.clip_exit_t > 0.0 {
+                self.anim.clip_exit_t = (self.anim.clip_exit_t - dt).max(0.0);
+                if self.anim.clip_exit_t == 0.0 {
+                    self.recording_indicator = RecordingIndicatorMode::Hidden;
+                }
+                active = true;
+            } else if self.recording_indicator == RecordingIndicatorMode::ClipSaving {
+                active = true;
+            }
+        } else if self.anim.clip_exit_t > 0.0 {
+            self.anim.clip_exit_t = (self.anim.clip_exit_t - dt).max(0.0);
+            active = true;
         }
 
         if self.bg_accordion_open || self.anim.bg_accordion_closing {
@@ -1078,9 +1300,16 @@ impl UiState {
         }
         if self.anim.screenshot_t < 1.0 {
             let dur = if self.anim.screenshot_deleting {
-                0.45
+                0.45 // previewDeletePop: 0.45s
+            } else if self.screenshot_badge.is_some() {
+                0.40 // previewRestorePop: 0.40s
             } else {
-                med_s
+                0.30 // .screenshot-preview entrance: 0.30s
+            };
+            let dur = if self.motion_profile == MotionProfile::Reduced {
+                dur * 0.75
+            } else {
+                dur
             };
             self.anim.screenshot_t = (self.anim.screenshot_t + dt / dur).min(1.0);
             active = true;
@@ -1103,24 +1332,73 @@ impl UiState {
             active = true;
         }
 
-        if self.carousel_mode == CarouselMode::SinglePreview && self.anim.screenshot_ttl_secs > 0.0
-        {
-            self.anim.screenshot_ttl_secs = (self.anim.screenshot_ttl_secs - dt).max(0.0);
-            if self.anim.screenshot_ttl_secs == 0.0 {
-                self.carousel_mode = CarouselMode::Hidden;
-                self.screenshot_badge = None;
-                self.anim.screenshot_deleting = false;
+        if self.carousel_mode != CarouselMode::Hidden {
+            if self.anim.screenshot_ttl_secs > 0.0 {
+                self.anim.screenshot_ttl_secs = (self.anim.screenshot_ttl_secs - dt).max(0.0);
+                if self.anim.screenshot_ttl_secs == 0.0 {
+                    if self.anim.screenshot_deleting {
+                        self.carousel_mode = CarouselMode::Hidden;
+                        self.screenshot_badge = None;
+                        self.anim.screenshot_deleting = false;
+                    } else {
+                        // Start 0.3s hiding exit transition matching CSS .screenshot-preview.hiding
+                        self.anim.screenshot_hiding = true;
+                        self.anim.screenshot_exit_t = 0.0;
+                    }
+                }
+                active = true;
+            } else if self.anim.screenshot_hiding {
+                let hide_dur = if self.motion_profile == MotionProfile::Reduced {
+                    0.20
+                } else {
+                    0.30 // transition: opacity 0.3s, transform 0.3s
+                };
+                self.anim.screenshot_exit_t =
+                    (self.anim.screenshot_exit_t + dt / hide_dur).min(1.0);
+                if self.anim.screenshot_exit_t >= 1.0 {
+                    self.carousel_mode = CarouselMode::Hidden;
+                    self.screenshot_badge = None;
+                    self.anim.screenshot_hiding = false;
+                    self.anim.screenshot_exit_t = 0.0;
+                }
+                active = true;
             }
-            active = true;
         }
 
-        if self.screenshot_notice.is_some() && self.anim.screenshot_notice_ttl_secs > 0.0 {
-            self.anim.screenshot_notice_ttl_secs =
-                (self.anim.screenshot_notice_ttl_secs - dt).max(0.0);
-            if self.anim.screenshot_notice_ttl_secs == 0.0 {
-                self.screenshot_notice = None;
+        if self.screenshot_notice.is_some() {
+            if self.anim.screenshot_notice_t < 1.0 {
+                let in_dur = if self.motion_profile == MotionProfile::Reduced {
+                    0.15
+                } else {
+                    0.22 // screenshotNoticeIn: 0.22s
+                };
+                self.anim.screenshot_notice_t =
+                    (self.anim.screenshot_notice_t + dt / in_dur).min(1.0);
+                active = true;
             }
-            active = true;
+            if self.anim.screenshot_notice_ttl_secs > 0.0 {
+                self.anim.screenshot_notice_ttl_secs =
+                    (self.anim.screenshot_notice_ttl_secs - dt).max(0.0);
+                if self.anim.screenshot_notice_ttl_secs == 0.0 {
+                    self.anim.screenshot_notice_hiding = true;
+                    self.anim.screenshot_notice_exit_t = 0.0;
+                }
+                active = true;
+            } else if self.anim.screenshot_notice_hiding {
+                let out_dur = if self.motion_profile == MotionProfile::Reduced {
+                    0.15
+                } else {
+                    0.20 // transition: opacity 0.2s, transform 0.2s
+                };
+                self.anim.screenshot_notice_exit_t =
+                    (self.anim.screenshot_notice_exit_t + dt / out_dur).min(1.0);
+                if self.anim.screenshot_notice_exit_t >= 1.0 {
+                    self.screenshot_notice = None;
+                    self.anim.screenshot_notice_hiding = false;
+                    self.anim.screenshot_notice_exit_t = 0.0;
+                }
+                active = true;
+            }
         }
 
         if matches!(
@@ -1135,12 +1413,65 @@ impl UiState {
             active = true;
         }
 
+        self.anim.elapsed_secs += dt;
+
+        // Recording pill entrance (`.recording-indicator` unhide -> recordingPillIn).
+        let rec_hidden = matches!(
+            self.recording_indicator,
+            RecordingIndicatorMode::Hidden
+        );
+        if self.anim.recording_was_hidden && !rec_hidden {
+            self.anim.recording_pill_t = 0.0;
+        }
+        self.anim.recording_was_hidden = rec_hidden;
+        if self.anim.recording_pill_t < 1.0 {
+            self.anim.recording_pill_t = (self.anim.recording_pill_t + dt / 0.3).min(1.0);
+            active = true;
+        }
+
+        // Welcome entrance (welcomeTitlebarIn / welcomeControlIn).
+        if self.anim.welcome_was_inactive && self.welcome_active {
+            self.anim.welcome_t = 0.0;
+        }
+        self.anim.welcome_was_inactive = !self.welcome_active;
+        if self.anim.welcome_t < 1.0 {
+            self.anim.welcome_t = (self.anim.welcome_t + dt / 0.6).min(1.0);
+            active = true;
+        }
+
+        // Custom-select dropdown fade (`.custom-select-dropdown` -> dropdownFadeIn).
+        let dropdown_open = self.active_dropdown.is_some();
+        if dropdown_open && !self.anim.dropdown_was_open {
+            self.anim.dropdown_t = 0.0;
+        }
+        self.anim.dropdown_was_open = dropdown_open;
+        if dropdown_open && self.anim.dropdown_t < 1.0 {
+            self.anim.dropdown_t = (self.anim.dropdown_t + dt / 0.18).min(1.0);
+            active = true;
+        }
+
+        // Background settings section switch (`.bg-settings-group` -> bgSectionIn).
+        let bg_kind = self.welcome_background as u8;
+        if self.anim.bg_section_prev != Some(bg_kind) {
+            self.anim.bg_section_prev = Some(bg_kind);
+            self.anim.bg_section_t = 0.0;
+        }
+        if self.anim.bg_section_t < 1.0 {
+            self.anim.bg_section_t = (self.anim.bg_section_t + dt / 0.25).min(1.0);
+            active = true;
+        }
+
         if self.hover_thumb_loading && self.hover_thumb_norm.is_some() {
             self.hover_thumb_shimmer_phase = (self.hover_thumb_shimmer_phase + dt / 0.8).fract();
             active = true;
         }
-        if self.loading_visible {
-            self.anim.spinner_phase = (self.anim.spinner_phase + dt / 0.8).fract();
+        let update_spinning = self
+            .toasts
+            .iter()
+            .any(|t| t.kind == ToastKind::UpdateAvailable && t.downloading);
+        if self.loading_visible || self.network_loading_visible || update_spinning {
+            let period = if update_spinning { 0.7 } else { 0.8 };
+            self.anim.spinner_phase = (self.anim.spinner_phase + dt / period).fract();
             active = true;
         }
         if matches!(
@@ -1497,6 +1828,7 @@ impl UiState {
     }
 
     pub fn push_toast(&mut self, mut toast: ToastItem) {
+        toast.actions.truncate(2);
         if toast.remaining_secs <= 0.0 {
             toast.remaining_secs = ToastItem::default_ttl_secs(toast.kind);
         }

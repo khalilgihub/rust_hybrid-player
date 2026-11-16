@@ -478,12 +478,16 @@ impl TextEngine {
             borrowed.shape_until_scroll(true);
         }
 
-        // Perceptual gamma/stem-darkening curve matching DirectWrite / Chromium anti-aliasing
+        // Perceptual gamma/stem-darkening curve matching DirectWrite / Chromium anti-aliasing.
+        // Display-role text (titlebar) uses a stronger stem-darkening value so its solid-stem
+        // pixel coverage matches the Electron/DirectWrite capture (fonts.rs calibration).
         let luma = (0.2126 * (color_rgba[0] as f32)
             + 0.7152 * (color_rgba[1] as f32)
             + 0.0722 * (color_rgba[2] as f32))
             / 255.0;
-        let gamma = if luma >= 0.5 {
+        let gamma = if luma >= 0.5 && role == FontRole::Display {
+            0.58
+        } else if luma >= 0.5 {
             if weight >= 700 && role == FontRole::Ui {
                 0.72
             } else {

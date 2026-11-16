@@ -134,9 +134,7 @@ impl BreakpointState {
     pub fn ctrl_play_btn_size_for(self, welcome_active: bool) -> f32 {
         if self.max_w_1150_playlist {
             28.0
-        } else if self.max_w_1280_playlist && !welcome_active {
-            32.0
-        } else if self.max_w_760 {
+        } else if (self.max_w_1280_playlist && !welcome_active) || self.max_w_760 {
             32.0
         } else if self.max_w_1000 {
             38.0
@@ -177,13 +175,10 @@ impl BreakpointState {
         !(self.playlist_open && self.max_w_640)
     }
 
-    /// Secondary toggles hidden at `<=860px` (which also covers `<=760px`).
-    ///
-    /// Unlike `controls.css:248-256`, the playlist drawer does not suppress them: keeping
-    /// repeat/shuffle/A-B loop/lock reachable while the queue is open avoids losing playback
-    /// settings on narrow-but-supported widths.
+    /// Secondary toggles hidden at `<=860px` and whenever the playlist drawer is open.
+    /// Matches Electron `controls.css:248-256`.
     pub fn show_secondary_toggles(self) -> bool {
-        !self.max_w_860
+        !self.max_w_860 && !self.playlist_open
     }
 
     pub fn show_eq_and_subs(self) -> bool {
@@ -231,6 +226,10 @@ pub struct UiSolidRect {
     pub border_width: f32,
     pub border_color: [f32; 4],
     pub clip_rect: Option<RectPx>,
+    /// Clockwise rotation in degrees (applied by the GPU quad pass).
+    pub rotation_deg: f32,
+    /// Linear brightness multiplier (`1.0` = unchanged), matching CSS `filter: brightness()`.
+    pub brightness: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -257,6 +256,10 @@ pub struct UiTextRun {
     pub align: TextAlign,
     pub allow_wrap: bool,
     pub clip_rect: Option<RectPx>,
+    /// Clockwise rotation in degrees (applied by the GPU quad pass).
+    pub rotation_deg: f32,
+    /// Linear brightness multiplier (`1.0` = unchanged), matching CSS `filter: brightness()`.
+    pub brightness: f32,
 }
 
 /// Rasterized SVG quad primitive referencing `SvgId`.
@@ -270,6 +273,8 @@ pub struct UiSvgQuad {
     pub tint_rgba: [u8; 4],
     pub opacity: f32,
     pub rotation_deg: f32,
+    /// Linear brightness multiplier (`1.0` = unchanged), matching CSS `filter: brightness()`.
+    pub brightness: f32,
     pub clip_rect: Option<RectPx>,
 }
 
@@ -295,6 +300,10 @@ pub struct UiImageSlot {
     pub opacity: f32,
     pub key: String,
     pub clip_rect: Option<RectPx>,
+    /// Clockwise rotation in degrees (applied by the GPU quad pass).
+    pub rotation_deg: f32,
+    /// Linear brightness multiplier (`1.0` = unchanged), matching CSS `filter: brightness()`.
+    pub brightness: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -408,7 +417,11 @@ pub enum HitTarget {
     YtdlpPerformUpdate,
     NetworkStreamInput,
     NetworkStreamOpen,
+    NetworkConfirmOpen,
+    NetworkConfirmCancel,
     ToastDismiss(u64),
+    /// Generic error action `(toast id, action index 0..=1)`.
+    ToastAction(u64, usize),
     ToastUpdateNow,
     DropdownOption(usize),
     DropdownBackdrop,

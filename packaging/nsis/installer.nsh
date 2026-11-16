@@ -9,6 +9,7 @@
 
 !define HYBRID_APP_ID "com.hybridplayer.app"
 !define HYBRID_PRODUCT_NAME "Hybrid Player"
+!define HYBRID_VERSION "12.6.0"
 !define HYBRID_CAP_ROOT "Software\HybridPlayer\Capabilities"
 !define HYBRID_REG_APPS "Software\RegisteredApplications"
 
@@ -23,6 +24,7 @@
 !macro HYBRID_UNREGISTER_EXT EXT
   DeleteRegValue SHCTX "Software\Classes\.${EXT}\OpenWithProgids" "HybridPlayer.${EXT}"
   DeleteRegKey SHCTX "Software\Classes\HybridPlayer.${EXT}"
+  DeleteRegValue SHCTX "${HYBRID_CAP_ROOT}\FileAssociations" ".${EXT}"
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL

@@ -17,7 +17,9 @@ use taffy::prelude::*;
 use crate::a11y::build_accessibility_tree;
 use crate::fonts::{FontRole, TextEngine};
 use crate::icons::SvgVariant;
-use crate::motion::{cubic_bezier, evaluate_keyframe, KeyframeId, KeyframeSample, MotionProfile};
+use crate::motion::{
+    cubic_bezier, evaluate_keyframe, lerp, KeyframeId, KeyframeSample, MotionProfile,
+};
 use crate::primitives::{
     BreakpointState, CursorHint, HitRegion, HitTarget, RectPx, TextAlign, UiFrameOutput,
     UiGlassPrimitive, UiImageSlot, UiShaderSlot, UiSolidRect, UiSvgQuad, UiTextRun, VirtualSlice,
@@ -140,28 +142,71 @@ impl FrameBuilder {
         let tx = kf.translate_x;
         let ty = kf.translate_y;
         let op = kf.opacity.clamp(0.0, 1.0);
+        let bright = kf.brightness.max(0.0);
+        let rot_deg = if apply_rotate { kf.rotate_deg } else { 0.0 };
+        let rot_rad = rot_deg.to_radians();
         if (sx - 1.0).abs() < 1e-4
             && (sy - 1.0).abs() < 1e-4
             && tx.abs() < 1e-3
             && ty.abs() < 1e-3
             && (op - 1.0).abs() < 1e-4
-            && (!apply_rotate || kf.rotate_deg.abs() < 1e-3)
+            && (bright - 1.0).abs() < 1e-4
+            && rot_rad.abs() < 1e-6
         {
             return;
         }
-        let transform_rect = |r: RectPx| -> RectPx {
-            RectPx::new(
-                origin_x + (r.x - origin_x) * sx + tx,
-                origin_y + (r.y - origin_y) * sy + ty,
-                r.width * sx,
-                r.height * sy,
-            )
+        let (cos_r, sin_r) = (rot_rad.cos(), rot_rad.sin());
+
+        // Scale about the subtree origin, then rotate each centre about that same
+        // origin so the whole subtree tilts as one (CSS `transform` semantics).
+        // Clip rectangles stay screen-space axis-aligned.
+        let transform_center = |cx: f32, cy: f32| -> (f32, f32) {
+            let scx = origin_x + (cx - origin_x) * sx;
+            let scy = origin_y + (cy - origin_y) * sy;
+            // CSS `transform: scale(s) rotate(r) translateY(t)` applies the
+            // translation in the scaled/rotated local space: effective offset
+            // is R * (t * s). Electron's computed matrix shows 24px * 0.75 = 18px.
+            let stx = tx * sx;
+            let sty = ty * sy;
+            let (otx, oty) = if rot_rad.abs() < 1e-6 {
+                (stx, sty)
+            } else {
+                (stx * cos_r - sty * sin_r, stx * sin_r + sty * cos_r)
+            };
+            if rot_rad.abs() < 1e-6 {
+                (scx + otx, scy + oty)
+            } else {
+                let dx = scx - origin_x;
+                let dy = scy - origin_y;
+                (
+                    origin_x + dx * cos_r - dy * sin_r + otx,
+                    origin_y + dx * sin_r + dy * cos_r + oty,
+                )
+            }
         };
+        let transform_rect = |r: RectPx| -> RectPx {
+            let (cx, cy) = transform_center(r.x + r.width * 0.5, r.y + r.height * 0.5);
+            let nw = r.width * sx;
+            let nh = r.height * sy;
+            RectPx::new(cx - nw * 0.5, cy - nh * 0.5, nw, nh)
+        };
+        let transform_clip = |r: RectPx| -> RectPx {
+            let (cx, cy) = transform_center(r.x + r.width * 0.5, r.y + r.height * 0.5);
+            let nw = r.width * sx;
+            let nh = r.height * sy;
+            RectPx::new(cx - nw * 0.5, cy - nh * 0.5, nw, nh)
+        };
+        fn apply_bright(c: &mut [f32; 4], b: f32) {
+            c[0] = (c[0] * b).clamp(0.0, 1.0);
+            c[1] = (c[1] * b).clamp(0.0, 1.0);
+            c[2] = (c[2] * b).clamp(0.0, 1.0);
+        }
+
         let font_scale = ((sx + sy) * 0.5).max(0.1);
         for slot in &mut self.shader_slots[cp.shader..] {
             slot.rect = transform_rect(slot.rect);
             slot.opacity *= op;
-            slot.clip_rect = slot.clip_rect.map(transform_rect);
+            slot.clip_rect = slot.clip_rect.map(transform_clip);
         }
         for g in &mut self.glass_panels[cp.glass..] {
             let r = transform_rect(RectPx::new(
@@ -174,38 +219,57 @@ impl FrameBuilder {
             g.glass.y = r.y;
             g.glass.width = r.width;
             g.glass.height = r.height;
+            g.glass.rotation_deg += rot_deg;
             g.glass.opacity *= op;
             g.glass.shadow_color[3] *= op;
-            g.clip_rect = g.clip_rect.map(transform_rect);
+            apply_bright(&mut g.glass.fill_color_0, bright);
+            apply_bright(&mut g.glass.fill_color_1, bright);
+            apply_bright(&mut g.glass.border_color_0, bright);
+            apply_bright(&mut g.glass.border_color_1, bright);
+            apply_bright(&mut g.glass.border_color_2, bright);
+            apply_bright(&mut g.glass.inset_highlight, bright);
+            apply_bright(&mut g.glass.outer_ring_color, bright);
+            apply_bright(&mut g.glass.shadow_color, bright);
+            g.clip_rect = g.clip_rect.map(transform_clip);
         }
         for s in &mut self.solid_rects[cp.solid..] {
             s.rect = transform_rect(s.rect);
-            s.color[3] *= op;
-            s.border_color[3] *= op;
+            s.rotation_deg += rot_deg;
+            apply_bright(&mut s.color, bright);
+            apply_bright(&mut s.border_color, bright);
             if let Some((ref mut grad, _)) = s.gradient {
+                apply_bright(grad, bright);
                 grad[3] *= op;
             }
-            s.clip_rect = s.clip_rect.map(transform_rect);
+            s.color[3] *= op;
+            s.border_color[3] *= op;
+            s.clip_rect = s.clip_rect.map(transform_clip);
         }
         for im in &mut self.image_slots[cp.img..] {
             im.rect = transform_rect(im.rect);
+            im.rotation_deg += rot_deg;
             im.opacity *= op;
-            im.clip_rect = im.clip_rect.map(transform_rect);
+            im.brightness *= bright;
+            im.clip_rect = im.clip_rect.map(transform_clip);
         }
         for t in &mut self.text_runs[cp.text..] {
             t.rect = transform_rect(t.rect);
+            t.rotation_deg += rot_deg;
             t.font_size_px *= font_scale;
             t.line_height_px *= font_scale;
+            apply_bright(&mut t.color, bright);
             t.color[3] *= op;
-            t.clip_rect = t.clip_rect.map(transform_rect);
+            t.clip_rect = t.clip_rect.map(transform_clip);
         }
         for q in &mut self.svg_quads[cp.svg..] {
             q.rect = transform_rect(q.rect);
             q.opacity *= op;
-            if apply_rotate {
-                q.rotation_deg += kf.rotate_deg;
+            q.rotation_deg += rot_deg;
+            let b = bright.clamp(0.0, 1.0);
+            for ch in &mut q.tint_rgba[..3] {
+                *ch = ((*ch as f32) * b).round().clamp(0.0, 255.0) as u8;
             }
-            q.clip_rect = q.clip_rect.map(transform_rect);
+            q.clip_rect = q.clip_rect.map(transform_clip);
         }
         for h in &mut self.hit_regions[cp.hit..] {
             h.rect = transform_rect(h.rect);
@@ -286,6 +350,8 @@ impl FrameBuilder {
             border_width,
             border_color,
             clip_rect,
+            rotation_deg: 0.0,
+            brightness: 1.0,
         });
     }
 
@@ -313,6 +379,8 @@ impl FrameBuilder {
             border_width,
             border_color,
             clip_rect,
+            rotation_deg: 0.0,
+            brightness: 1.0,
         });
     }
 
@@ -374,6 +442,8 @@ impl FrameBuilder {
             align,
             allow_wrap: false,
             clip_rect,
+            rotation_deg: 0.0,
+            brightness: 1.0,
         });
     }
 
@@ -405,6 +475,8 @@ impl FrameBuilder {
             align,
             allow_wrap: true,
             clip_rect,
+            rotation_deg: 0.0,
+            brightness: 1.0,
         });
     }
 
@@ -428,6 +500,7 @@ impl FrameBuilder {
             tint_rgba,
             opacity: 1.0,
             rotation_deg: 0.0,
+            brightness: 1.0,
             clip_rect,
         });
     }
@@ -490,6 +563,49 @@ pub fn build_ui_frame(state: &UiState) -> UiFrameOutput {
         });
     }
 
+    // Video Curtain & Paused Frame Overlay (behind active UI elements, above video surface)
+    if !state.welcome_active {
+        if state.paused_frame_visible {
+            let rect = if state.video_aspect_ratio > 0.001 && h > 0.0 && main_w > 0.0 {
+                let win_aspect = main_w / h;
+                if win_aspect > state.video_aspect_ratio {
+                    let fit_w = h * state.video_aspect_ratio;
+                    let fit_x = (main_w - fit_w) * 0.5;
+                    RectPx::new(fit_x, 0.0, fit_w, h)
+                } else {
+                    let fit_h = main_w / state.video_aspect_ratio;
+                    let fit_y = (h - fit_h) * 0.5;
+                    RectPx::new(0.0, fit_y, main_w, fit_h)
+                }
+            } else {
+                RectPx::new(0.0, 0.0, main_w, h)
+            };
+            b.image_slots.push(UiImageSlot {
+                id: "paused-frame-overlay".to_string(),
+                z_index: ZIndex::PAUSED_FRAME_OVERLAY,
+                rect,
+                corner_radius: 0.0,
+                opacity: 1.0,
+                key: format!("paused-frame:{}", state.paused_frame_generation),
+                clip_rect: None,
+                rotation_deg: 0.0,
+                brightness: 1.0,
+            });
+        }
+        if state.video_curtain_visible {
+            b.push_solid(
+                "video-curtain",
+                ZIndex::VIDEO_CURTAIN,
+                RectPx::new(0.0, 0.0, main_w, h),
+                [0.0, 0.0, 0.0, 1.0],
+                [0.0; 4],
+                0.0,
+                [0.0; 4],
+                None,
+            );
+        }
+    }
+
     // 2. Titlebar (`height: 36px`, `right: playlist_w` when playlist open, `z: 1400`)
     // Matches `main.css:180-183, 264-269, 434-455, 1095-1100`: hidden when locked, always visible
     // when playlist open, and synced with `auto_hide_controls` + fullscreen/maximized slide-up.
@@ -520,6 +636,15 @@ pub fn build_ui_frame(state: &UiState) -> UiFrameOutput {
                     false,
                 );
                 b.hit_regions.truncate(tb_cp.hit);
+            } else if state.welcome_active && state.anim.welcome_t < 0.999 {
+                // Electron `body.welcome-active .titlebar` -> welcomeTitlebarIn.
+                let kf = evaluate_keyframe(
+                    KeyframeId::WelcomeTitlebarIn,
+                    state.anim.welcome_t,
+                    state.motion_profile,
+                );
+                b.apply_subtree_anim(tb_cp, main_w * 0.5, TITLEBAR_HEIGHT * 0.5, kf, false);
+                b.hit_regions.truncate(tb_cp.hit);
             }
         }
     }
@@ -527,22 +652,43 @@ pub fn build_ui_frame(state: &UiState) -> UiFrameOutput {
     // 3. Welcome Screen (`z: 15`, hidden `.welcome-content` when BG Settings drawer open per `main.css:2983-2986`)
     // Float playlist sidebar over welcome screen without shrinking `welcome-content` (`main.css:2405-2435`).
     if state.welcome_active && state.active_modal != Some(ModalId::BgSettings) {
+        let welcome_cp = b.checkpoint();
         build_welcome_screen(&mut b, state, &bp, &theme, w, h);
+        if state.anim.welcome_t < 0.999 {
+            // Electron `.btn-primary/.btn-open-link/.welcome-recent` -> welcomeControlIn.
+            let kf = evaluate_keyframe(
+                KeyframeId::WelcomeControlIn,
+                state.anim.welcome_t,
+                state.motion_profile,
+            );
+            b.apply_subtree_anim(welcome_cp, w * 0.5, h * 0.72, kf, false);
+            b.hit_regions.truncate(welcome_cp.hit);
+        }
     }
 
     // 4. Control Bar & Progress Bar (`z: 1350`, or Unlock Pill `z: 56` when locked)
     // Control bar visible on BOTH welcome and playback (golden PNGs confirm welcome shows bar).
     if state.locked {
-        if state.show_unlock_button {
-            let rect = RectPx::new((main_w - 48.0) * 0.5, h - 72.0, 48.0, 48.0);
-            b.push_glass(
+        if state.show_unlock_button && state.anim.unlock_t > 0.001 {
+            let unlock_cp = b.checkpoint();
+            let label_w = measure_text_width(
+                "Unlock",
+                FontRole::Ui,
+                13.0,
+                500,
+                0.0,
+                state.font_config,
+            );
+            let pill_w = 28.0 + 18.0 + 8.0 + label_w;
+            let rect = RectPx::new(main_w - 18.0 - pill_w, 54.0, pill_w, 38.0);
+            b.push_solid(
                 "unlock-overlay",
                 ZIndex::UNLOCK_OVERLAY,
                 rect,
-                RootTokens::RADIUS_FULL,
-                None,
-                ChameleonSkin::None,
-                &theme,
+                rgba(8, 8, 10, 0.88),
+                [RootTokens::RADIUS_FULL; 4],
+                1.0,
+                rgba(255, 255, 255, 0.18),
                 None,
             );
             b.push_svg(
@@ -550,8 +696,20 @@ pub fn build_ui_frame(state: &UiState) -> UiFrameOutput {
                 ZIndex::UNLOCK_OVERLAY,
                 SvgId::UnlockPadlock,
                 SvgVariant::Default,
-                RectPx::new(rect.x + 14.0, rect.y + 14.0, 20.0, 20.0),
-                rgba_f32_to_u8(theme.text_primary),
+                RectPx::new(rect.x + 14.0, rect.y + 10.0, 18.0, 18.0),
+                [255, 255, 255, 230],
+                None,
+            );
+            b.push_text(
+                "unlock-label",
+                ZIndex::UNLOCK_OVERLAY,
+                RectPx::new(rect.x + 40.0, rect.y + 9.0, label_w + 2.0, 20.0),
+                "Unlock",
+                FontRole::Ui,
+                13.0,
+                500,
+                rgba(255, 255, 255, 0.9),
+                TextAlign::Left,
                 None,
             );
             b.push_hit(
@@ -559,6 +717,18 @@ pub fn build_ui_frame(state: &UiState) -> UiFrameOutput {
                 ZIndex::UNLOCK_OVERLAY,
                 rect,
                 CursorHint::Pointer,
+            );
+            let t = MotionProfile::ease_standard(state.anim.unlock_t);
+            b.apply_subtree_anim(
+                unlock_cp,
+                rect.x + rect.width * 0.5,
+                rect.y,
+                KeyframeSample {
+                    opacity: t,
+                    translate_y: -8.0 * (1.0 - t),
+                    ..Default::default()
+                },
+                false,
             );
         }
     } else if !state.auto_hide_controls || state.anim.controls_t > 0.005 {
@@ -574,7 +744,7 @@ pub fn build_ui_frame(state: &UiState) -> UiFrameOutput {
                 h,
                 KeyframeSample {
                     opacity: ctrl_alpha,
-                    translate_y: (1.0 - ctrl_alpha) * 12.0,
+                    translate_y: (1.0 - ctrl_alpha) * 8.0,
                     ..Default::default()
                 },
                 false,
@@ -1517,9 +1687,17 @@ fn build_controls_bar(
         None,
     );
     let dur = state.duration_secs.max(0.001);
-    let buf_ratio = (state.buffered_secs / dur).clamp(0.0, 1.0) as f32;
+    let buf_ratio = if state.anim.progress_buffer_ratio > 0.0 {
+        state.anim.progress_buffer_ratio.clamp(0.0, 1.0)
+    } else {
+        (state.buffered_secs / dur).clamp(0.0, 1.0) as f32
+    };
     let play_ratio = if state.is_live_stream {
         1.0
+    } else if state.is_dragging_progress {
+        (state.current_secs / dur).clamp(0.0, 1.0) as f32
+    } else if state.anim.progress_fill_ratio > 0.0 {
+        state.anim.progress_fill_ratio.clamp(0.0, 1.0)
     } else {
         (state.current_secs / dur).clamp(0.0, 1.0) as f32
     };
@@ -1615,6 +1793,8 @@ fn build_controls_bar(
             opacity: if state.hover_thumb_loading { 0.62 } else { 1.0 },
             key: format!("hover-thumb:{norm:.6}"),
             clip_rect: None,
+            rotation_deg: 0.0,
+            brightness: 1.0,
         });
         if state.hover_thumb_loading {
             b.push_solid(
@@ -2043,11 +2223,42 @@ fn build_controls_bar(
         .unwrap();
 
     let time_node = if bp.show_time_display() {
+        let left_str = UiState::format_time(state.current_secs);
+        let dur_str = if state.is_live_stream {
+            "LIVE".to_string()
+        } else if state.time_remaining_mode && state.duration_secs > 0.0 {
+            format!(
+                "-{}",
+                UiState::format_time((state.duration_secs - state.current_secs).max(0.0))
+            )
+        } else {
+            UiState::format_time(state.duration_secs)
+        };
+        let est_left_w = measure_text_width(
+            &left_str,
+            FontRole::Ui,
+            time_font,
+            500,
+            0.0,
+            state.font_config,
+        );
+        let sep_pad = if bp.max_w_1000 { 4.0 } else { 6.0 };
+        let sep_w = measure_text_width("/", FontRole::Ui, time_font, 500, 0.0, state.font_config);
+        let dur_w = measure_text_width(
+            &dur_str,
+            FontRole::Ui,
+            time_font,
+            500,
+            0.0,
+            state.font_config,
+        )
+        .max(24.0);
+        let dynamic_time_w = est_left_w + sep_pad * 2.0 + sep_w + dur_w + 4.0;
         Some(
             taffy
                 .new_leaf(Style {
                     size: Size {
-                        width: length(110.0),
+                        width: length(dynamic_time_w),
                         height: length(20.0),
                     },
                     margin: Rect {
@@ -2391,7 +2602,7 @@ fn build_controls_bar(
         b.push_text(
             "time-display",
             ctrl_z,
-            rect,
+            RectPx::new(rect.x, rect.y, est_left_w, 20.0),
             left_str,
             FontRole::Ui,
             time_font,
@@ -2498,6 +2709,26 @@ fn build_controls_bar(
                 None,
             );
         } else if item.id == "btnYoutubeQuality" {
+            let label = if state.youtube_quality_label.eq_ignore_ascii_case("audio")
+                || state.youtube_quality_label.eq_ignore_ascii_case("audio only")
+            {
+                "Audio only".to_string()
+            } else if state.youtube_quality_label.eq_ignore_ascii_case("auto") {
+                "Auto".to_string()
+            } else {
+                let mapped = hybrid_core::network::map_quality_label(&state.youtube_quality_label);
+                if mapped != "Auto" {
+                    mapped.to_string()
+                } else if let Ok(stripped) = state
+                    .youtube_quality_label
+                    .trim_end_matches(['p', 'P'])
+                    .parse::<f64>()
+                {
+                    hybrid_core::network::map_quality_label(&stripped.to_string()).to_string()
+                } else {
+                    state.youtube_quality_label.clone()
+                }
+            };
             b.push_text(
                 "btnYoutubeQuality-label",
                 ctrl_z,
@@ -2507,7 +2738,7 @@ fn build_controls_bar(
                     rect.width,
                     16.0,
                 ),
-                state.youtube_quality_label.clone(),
+                label,
                 FontRole::Ui,
                 12.0,
                 600,
@@ -3155,6 +3386,42 @@ fn build_overlays(
         }
     }
 
+    // Network Loading Ring (`main.css:380-425`: 58x58 ring + animated accent arc)
+    if state.network_loading_visible {
+        let rect = RectPx::new((main_w - 58.0) * 0.5, (h - 58.0) * 0.5, 58.0, 58.0);
+        b.push_solid(
+            "network-loading-spinner",
+            ZIndex::NETWORK_LOADING_SPINNER,
+            rect,
+            [0.0, 0.0, 0.0, 0.0],
+            [29.0; 4],
+            3.0,
+            rgba(255, 255, 255, 0.15),
+            None,
+        );
+        let cx = rect.x + rect.width * 0.5;
+        let cy = rect.y + rect.height * 0.5;
+        let base_angle = state.anim.spinner_phase * std::f32::consts::TAU;
+        for step in 0..10 {
+            let t = (step as f32) / 10.0;
+            let angle = base_angle - t * (std::f32::consts::PI * 0.9);
+            let dot_r = 26.0;
+            let dx = cx + angle.cos() * dot_r - 2.5;
+            let dy = cy + angle.sin() * dot_r - 2.5;
+            let alpha = (1.0 - t * 0.9).clamp(0.1, 1.0);
+            b.push_solid(
+                format!("network-loading-dot-{step}"),
+                ZIndex::NETWORK_LOADING_SPINNER,
+                RectPx::new(dx, dy, 5.0, 5.0),
+                with_alpha(theme.accent, alpha),
+                [2.5; 4],
+                0.0,
+                [0.0; 4],
+                None,
+            );
+        }
+    }
+
     // Seek Indicator
     if state.seek_indicator.visible {
         let rect = RectPx::new((main_w - 160.0) * 0.5, h * 0.25, 160.0, 40.0);
@@ -3213,6 +3480,8 @@ fn build_overlays(
             [0.0; 4],
             None,
         );
+        let arrows_r = RectPx::new(badge_r.x + 8.0, badge_r.y + 8.0, 18.0, 18.0);
+        let arrows_cp = b.checkpoint();
         b.push_svg(
             "skip-indicator-arrows",
             ZIndex::SKIP_INDICATOR,
@@ -3222,9 +3491,32 @@ fn build_overlays(
                 SvgId::SkipBackwardArrows
             },
             SvgVariant::Default,
-            RectPx::new(badge_r.x + 8.0, badge_r.y + 8.0, 18.0, 18.0),
+            arrows_r,
             [255; 4],
             None,
+        );
+        // Electron `.skip-arrow-1/-2` run skipArrowWaveForward/Backward (0.6s
+        // staggered). The port uses one combined SVG, so apply the same wave to it.
+        let wave_id = if state.skip_indicator.forward {
+            KeyframeId::SkipArrowWaveForward
+        } else {
+            KeyframeId::SkipArrowWaveBackward
+        };
+        let wave = evaluate_keyframe(
+            wave_id,
+            (state.anim.elapsed_secs / 0.6).fract(),
+            state.motion_profile,
+        );
+        b.apply_subtree_anim(
+            arrows_cp,
+            arrows_r.x + arrows_r.width * 0.5,
+            arrows_r.y + arrows_r.height * 0.5,
+            KeyframeSample {
+                translate_x: wave.translate_x,
+                opacity: wave.opacity,
+                ..Default::default()
+            },
+            false,
         );
         b.push_text(
             "skip-indicator-label",
@@ -3417,11 +3709,17 @@ fn build_overlays(
     match state.recording_indicator {
         RecordingIndicatorMode::Hidden => {}
         RecordingIndicatorMode::BurstActive { count } => {
-            let count_str = count.to_string();
+            let is_flashing = state.anim.recording_digit_t > 0.0;
+            let flash_ratio = (state.anim.recording_digit_t / 0.18).clamp(0.0, 1.0);
+            let count_font = if is_flashing {
+                11.5 + flash_ratio * 1.5
+            } else {
+                11.5
+            };
             let count_w = measure_text_width(
-                &count_str,
-                FontRole::Mono,
-                12.0,
+                &format!("{count}"),
+                FontRole::Ui,
+                count_font,
                 700,
                 0.0,
                 state.font_config,
@@ -3431,10 +3729,18 @@ fn build_overlays(
             let unit_w =
                 measure_text_width(unit, FontRole::Ui, 11.0, 600, 0.0, state.font_config).max(32.0);
             let chip_w = 8.0 + count_w + 4.0 + unit_w + 11.0;
-            let title_w = 64.0;
-            // `.recording-pill-inner` overlaps `.recording-view-saved` in grid slot `1/1`, sizing pill >=229.6px.
-            let pill_w = (12.0 + 14.0 + 18.0 + 55.0 + 9.0 + chip_w + 12.0).max(229.6);
+            let title_txt = "Burst Capturing";
+            let title_w = measure_text_width(title_txt, FontRole::Ui, 12.0, 600, 0.0, state.font_config);
+            let (pts_txt, pts_w) = if let Some(ref p) = state.recording_pts {
+                let t = format!("({p})");
+                let w = measure_text_width(&t, FontRole::Ui, 11.0, 500, 0.0, state.font_config);
+                (Some(t), w + 6.0)
+            } else {
+                (None, 0.0)
+            };
+            let pill_w = (12.0 + 14.0 + 18.0 + title_w + pts_w + 12.0 + chip_w + 12.0).max(229.6);
             let rect = RectPx::new((main_w - pill_w) * 0.5, 48.0, pill_w, 30.0);
+            let pill_cp = b.checkpoint();
             b.push_glass(
                 "recording-burst-pill",
                 ZIndex::RECORDING_BURST_PILL,
@@ -3458,8 +3764,8 @@ fn build_overlays(
             b.push_text(
                 "recording-burst-title",
                 ZIndex::RECORDING_BURST_PILL,
-                RectPx::new(rect.x + 44.4, rect.y + 6.0, title_w, 18.0),
-                "Recording",
+                RectPx::new(rect.x + 36.0, rect.y + 6.0, title_w + 2.0, 18.0),
+                title_txt,
                 FontRole::Ui,
                 12.0,
                 600,
@@ -3467,7 +3773,21 @@ fn build_overlays(
                 TextAlign::Left,
                 None,
             );
-            let badge_r = RectPx::new(rect.x + 109.0, rect.y + 5.0, chip_w, 20.0);
+            if let Some(pts) = pts_txt {
+                b.push_text(
+                    "recording-burst-pts",
+                    ZIndex::RECORDING_BURST_PILL,
+                    RectPx::new(rect.x + 36.0 + title_w + 6.0, rect.y + 6.5, pts_w, 18.0),
+                    pts,
+                    FontRole::Ui,
+                    11.0,
+                    500,
+                    rgba(255, 255, 255, 0.65),
+                    TextAlign::Left,
+                    None,
+                );
+            }
+            let badge_r = RectPx::new(rect.x + rect.width - chip_w - 12.0, rect.y + 5.0, chip_w, 20.0);
             b.push_solid(
                 "recording-burst-badge-bg",
                 ZIndex::RECORDING_BURST_PILL,
@@ -3478,13 +3798,27 @@ fn build_overlays(
                 rgba(255, 255, 255, 0.10),
                 None,
             );
+            if is_flashing {
+                b.push_text(
+                    "recording-burst-count-flash",
+                    ZIndex::RECORDING_BURST_PILL,
+                    RectPx::new(badge_r.x + 8.0, badge_r.y + 2.0, count_w, 16.0),
+                    format!("{count}"),
+                    FontRole::Ui,
+                    count_font,
+                    700,
+                    [1.0, 0.25, 0.25, flash_ratio.clamp(0.4, 1.0)],
+                    TextAlign::Right,
+                    None,
+                );
+            }
             b.push_text(
                 "recording-burst-count",
                 ZIndex::RECORDING_BURST_PILL,
                 RectPx::new(badge_r.x + 8.0, badge_r.y + 2.0, count_w, 16.0),
                 format!("{count}"),
                 FontRole::Ui,
-                11.5,
+                count_font,
                 700,
                 [1.0; 4],
                 TextAlign::Right,
@@ -3507,6 +3841,21 @@ fn build_overlays(
                 TextAlign::Left,
                 None,
             );
+            // Electron `.recording-indicator` entrance: recordingPillIn.
+            if state.anim.recording_pill_t < 0.999 {
+                let kf = evaluate_keyframe(
+                    KeyframeId::RecordingPillIn,
+                    state.anim.recording_pill_t,
+                    state.motion_profile,
+                );
+                b.apply_subtree_anim(
+                    pill_cp,
+                    rect.x + rect.width * 0.5,
+                    rect.y + rect.height * 0.5,
+                    kf,
+                    false,
+                );
+            }
         }
         RecordingIndicatorMode::ClipActive { elapsed_ds } => {
             // Flush top-center bezel tab (`border-radius: 0 0 10px 10px`, `main.css:768-860`)
@@ -3567,6 +3916,7 @@ fn build_overlays(
                 None,
             );
             let stop_rect = RectPx::new(rect.x + rect.width - 30.0, 4.0, 20.0, 20.0);
+            let stop_cp = b.checkpoint();
             let stop_alpha = rec_breath.opacity.clamp(0.65, 1.0);
             b.push_solid(
                 "recording-stop-btn-bg",
@@ -3593,9 +3943,30 @@ fn build_overlays(
                 stop_rect.expanded(6.0),
                 CursorHint::Pointer,
             );
+            // Electron `.recording-stop-btn.btn-pop` spring (recordingBtnPop).
+            if state.anim.clip_stop_pop_t > 0.0 {
+                let t = 1.0 - (state.anim.clip_stop_pop_t / 0.4).clamp(0.0, 1.0);
+                let kf = evaluate_keyframe(
+                    KeyframeId::RecordingBtnPop,
+                    t,
+                    state.motion_profile,
+                );
+                b.apply_subtree_anim(
+                    stop_cp,
+                    stop_rect.x + stop_rect.width * 0.5,
+                    stop_rect.y + stop_rect.height * 0.5,
+                    kf,
+                    false,
+                );
+            }
         }
         RecordingIndicatorMode::ClipSaving => {
-            let rect = RectPx::new((main_w - 124.0) * 0.5, 0.0, 124.0, 28.0);
+            let exit_y = if state.anim.clip_exit_t > 0.0 {
+                -(1.0 - (state.anim.clip_exit_t / 0.35).clamp(0.0, 1.0)) * 32.0
+            } else {
+                0.0
+            };
+            let rect = RectPx::new((main_w - 110.0) * 0.5, exit_y, 110.0, 28.0);
             let mut glass =
                 GlassRect::new(rect.x, rect.y, rect.width, rect.height, 0.0, theme.mode)
                     .with_chameleon_skin(ChameleonSkin::None, theme.mode)
@@ -3612,14 +3983,14 @@ fn build_overlays(
             b.push_solid(
                 "recording-clip-bezel-bg",
                 ZIndex::MODAL_OVERLAY,
-                RectPx::new(rect.x, -1.0, rect.width, rect.height + 1.0),
+                RectPx::new(rect.x, rect.y - 1.0, rect.width, rect.height + 1.0),
                 rgba(10, 12, 18, 0.92),
                 [0.0, 0.0, 10.0, 10.0],
                 1.0,
                 rgba(255, 255, 255, 0.15),
                 Some(RectPx::new(
                     rect.x - 1.0,
-                    0.0,
+                    rect.y,
                     rect.width + 2.0,
                     rect.height + 1.0,
                 )),
@@ -3627,15 +3998,54 @@ fn build_overlays(
             b.push_text(
                 "recording-clip-saving-lbl",
                 ZIndex::MODAL_OVERLAY,
-                RectPx::new(rect.x + 8.0, 5.0, rect.width - 16.0, 18.0),
+                RectPx::new(rect.x + 8.0, rect.y + 5.0, 70.0, 18.0),
                 "Saving clip...",
                 FontRole::Ui,
                 11.5,
                 600,
                 [1.0; 4],
-                TextAlign::Center,
+                TextAlign::Left,
                 None,
             );
+            let stop_rect = RectPx::new(rect.x + rect.width - 30.0, rect.y + 4.0, 20.0, 20.0);
+            let morph_t = (1.0 - (state.anim.clip_folder_t / 0.35)).clamp(0.0, 1.0);
+            let stop_color = [
+                0.88 * (1.0 - morph_t) + 0.16 * morph_t,
+                0.12 * (1.0 - morph_t) + 0.75 * morph_t,
+                0.28 * (1.0 - morph_t) + 0.36 * morph_t,
+                1.0,
+            ];
+            b.push_solid(
+                "recording-stop-btn-bg",
+                ZIndex::RECORDING_STOP_BTN,
+                stop_rect,
+                stop_color,
+                [5.0; 4],
+                0.0,
+                [0.0; 4],
+                None,
+            );
+            if morph_t < 0.5 {
+                b.push_svg(
+                    "recording-stop-square",
+                    ZIndex::RECORDING_STOP_BTN,
+                    SvgId::RecordingStopSquare,
+                    SvgVariant::Default,
+                    RectPx::new(stop_rect.x + 5.0, stop_rect.y + 5.0, 10.0, 10.0),
+                    [255; 4],
+                    None,
+                );
+            } else {
+                b.push_svg(
+                    "recording-stop-folder",
+                    ZIndex::RECORDING_STOP_BTN,
+                    SvgId::RecordingStopFolder,
+                    SvgVariant::Default,
+                    RectPx::new(stop_rect.x + 4.0, stop_rect.y + 4.0, 12.0, 12.0),
+                    [255; 4],
+                    None,
+                );
+            }
         }
         RecordingIndicatorMode::Saved { label_frames } => {
             if label_frames {
@@ -3801,17 +4211,49 @@ fn build_overlays(
                 "screenshot-preview",
                 ZIndex::SCREENSHOT_PREVIEW,
                 rect,
-                RootTokens::RADIUS_MD,
+                12.0,
                 None,
                 ChameleonSkin::None,
                 theme,
                 None,
             );
+            let is_restored_badge = state
+                .screenshot_badge
+                .as_ref()
+                .is_some_and(|(_, is_del)| !*is_del);
+            if let Some(last) = b.glass_panels.last_mut() {
+                last.glass.fill_color_0 = [18.0 / 255.0, 18.0 / 255.0, 18.0 / 255.0, 0.96];
+                last.glass.fill_color_1 = [18.0 / 255.0, 18.0 / 255.0, 18.0 / 255.0, 0.96];
+                last.glass.shadow_blur = 36.0;
+                last.glass.shadow_offset = [0.0, 12.0];
+                if state.anim.screenshot_deleting {
+                    last.glass.border_width = 2.0;
+                    last.glass.border_color_0 = [1.0, 77.0 / 255.0, 77.0 / 255.0, 1.0];
+                    last.glass.border_color_1 = [1.0, 77.0 / 255.0, 77.0 / 255.0, 1.0];
+                    last.glass.border_color_2 = [1.0, 77.0 / 255.0, 77.0 / 255.0, 1.0];
+                    last.glass.outer_ring_width = 2.0;
+                    last.glass.outer_ring_color = [1.0, 77.0 / 255.0, 77.0 / 255.0, 1.0];
+                    last.glass.shadow_color = [1.0, 77.0 / 255.0, 77.0 / 255.0, 0.4];
+                } else if is_restored_badge {
+                    last.glass.border_width = 2.0;
+                    last.glass.border_color_0 = [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 1.0];
+                    last.glass.border_color_1 = [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 1.0];
+                    last.glass.border_color_2 = [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 1.0];
+                    last.glass.outer_ring_width = 2.0;
+                    last.glass.outer_ring_color = [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 1.0];
+                    last.glass.shadow_color = [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 0.35];
+                } else {
+                    last.glass.border_width = 1.0;
+                    last.glass.outer_ring_width = 1.0;
+                    last.glass.outer_ring_color = [1.0, 1.0, 1.0, 0.18];
+                    last.glass.shadow_color = [0.0, 0.0, 0.0, 0.75];
+                }
+            }
             b.image_slots.push(UiImageSlot {
                 id: "screenshot-preview-img".to_string(),
                 z_index: ZIndex::SCREENSHOT_PREVIEW,
                 rect: RectPx::new(rect.x + 4.0, rect.y + 4.0, preview_img_w, preview_img_h),
-                corner_radius: RootTokens::RADIUS_SM,
+                corner_radius: 8.0,
                 opacity: 1.0,
                 key: if state.anim.screenshot_deleting {
                     format!("screenshot-deleted:{}", state.carousel_index)
@@ -3819,8 +4261,11 @@ fn build_overlays(
                     format!("screenshot:{}", state.carousel_index)
                 },
                 clip_rect: Some(rect),
+                rotation_deg: 0.0,
+                brightness: 1.0,
             });
             if let Some((badge_text, is_deleted)) = &state.screenshot_badge {
+                let badge_cp = b.checkpoint();
                 let badge_upper = badge_text.to_uppercase();
                 let bw = (measure_text_width(
                     &badge_upper,
@@ -3868,8 +4313,23 @@ fn build_overlays(
                     TextAlign::Center,
                     Some(rect),
                 );
+                let parent_dur = if state.anim.screenshot_deleting { 0.45 } else { 0.40 };
+                let badge_t = (state.anim.screenshot_t * parent_dur / 0.20).min(1.0);
+                if badge_t < 0.999 {
+                    let badge_kf = evaluate_keyframe(KeyframeId::BadgePopIn, badge_t, state.motion_profile);
+                    b.apply_subtree_anim(
+                        badge_cp,
+                        badge_r.x + badge_r.width * 0.5,
+                        badge_r.y + badge_r.height * 0.5,
+                        badge_kf,
+                        false,
+                    );
+                }
             }
-            if !state.anim.screenshot_deleting {
+            let is_hovered = !state.anim.screenshot_deleting
+                && !state.anim.screenshot_hiding
+                && b.is_hovered(HitTarget::SinglePreviewOpenFolder);
+            if !state.anim.screenshot_deleting && !state.anim.screenshot_hiding {
                 b.push_hit(
                     HitTarget::SinglePreviewOpenFolder,
                     ZIndex::SCREENSHOT_PREVIEW,
@@ -3877,21 +4337,110 @@ fn build_overlays(
                     CursorHint::Pointer,
                 );
             }
-            if state.anim.screenshot_t < 0.999 {
-                let kf_id = if state.anim.screenshot_deleting {
-                    KeyframeId::PreviewDeletePop
-                } else if state.screenshot_badge.is_some() {
-                    KeyframeId::PreviewRestorePop
-                } else {
-                    KeyframeId::SlideUp
-                };
-                let kf = evaluate_keyframe(kf_id, state.anim.screenshot_t, state.motion_profile);
+            if state.anim.screenshot_deleting {
+                let kf = evaluate_keyframe(
+                    KeyframeId::PreviewDeletePop,
+                    state.anim.screenshot_t,
+                    state.motion_profile,
+                );
                 b.apply_subtree_anim(
                     preview_cp,
                     rect.x + rect.width * 0.5,
                     rect.y + rect.height * 0.5,
                     kf,
-                    state.anim.screenshot_deleting,
+                    true,
+                );
+            } else if state.screenshot_badge.is_some() {
+                if state.anim.screenshot_t < 0.999 {
+                    let kf = evaluate_keyframe(
+                        KeyframeId::PreviewRestorePop,
+                        state.anim.screenshot_t,
+                        state.motion_profile,
+                    );
+                    b.apply_subtree_anim(
+                        preview_cp,
+                        rect.x + rect.width * 0.5,
+                        rect.y + rect.height * 0.5,
+                        kf,
+                        false,
+                    );
+                } else if state.anim.screenshot_hiding {
+                    let e = cubic_bezier(0.16, 1.0, 0.3, 1.0, state.anim.screenshot_exit_t);
+                    let kf = KeyframeSample {
+                        opacity: 1.0 - e,
+                        translate_y: lerp(0.0, -8.0, e),
+                        scale_x: lerp(1.0, 0.96, e),
+                        scale_y: lerp(1.0, 0.96, e),
+                        ..Default::default()
+                    };
+                    b.apply_subtree_anim(
+                        preview_cp,
+                        rect.x + rect.width * 0.5,
+                        rect.y + rect.height * 0.5,
+                        kf,
+                        false,
+                    );
+                } else if is_hovered {
+                    let kf = KeyframeSample {
+                        scale_x: 1.03,
+                        scale_y: 1.03,
+                        opacity: 1.0,
+                        ..Default::default()
+                    };
+                    b.apply_subtree_anim(
+                        preview_cp,
+                        rect.x + rect.width * 0.5,
+                        rect.y + rect.height * 0.5,
+                        kf,
+                        false,
+                    );
+                }
+            } else if state.anim.screenshot_t < 0.999 {
+                let e = cubic_bezier(0.16, 1.0, 0.3, 1.0, state.anim.screenshot_t);
+                let target_scale = if is_hovered { 1.03 } else { 1.0 };
+                let kf = KeyframeSample {
+                    opacity: e,
+                    translate_y: lerp(-8.0, 0.0, e),
+                    scale_x: lerp(0.96, target_scale, e),
+                    scale_y: lerp(0.96, target_scale, e),
+                    ..Default::default()
+                };
+                b.apply_subtree_anim(
+                    preview_cp,
+                    rect.x + rect.width * 0.5,
+                    rect.y + rect.height * 0.5,
+                    kf,
+                    false,
+                );
+            } else if state.anim.screenshot_hiding {
+                let e = cubic_bezier(0.16, 1.0, 0.3, 1.0, state.anim.screenshot_exit_t);
+                let kf = KeyframeSample {
+                    opacity: 1.0 - e,
+                    translate_y: lerp(0.0, -8.0, e),
+                    scale_x: lerp(1.0, 0.96, e),
+                    scale_y: lerp(1.0, 0.96, e),
+                    ..Default::default()
+                };
+                b.apply_subtree_anim(
+                    preview_cp,
+                    rect.x + rect.width * 0.5,
+                    rect.y + rect.height * 0.5,
+                    kf,
+                    false,
+                );
+            } else if is_hovered {
+                let kf = KeyframeSample {
+                    scale_x: 1.03,
+                    scale_y: 1.03,
+                    opacity: 1.0,
+                    ..Default::default()
+                };
+                b.apply_subtree_anim(
+                    preview_cp,
+                    rect.x + rect.width * 0.5,
+                    rect.y + rect.height * 0.5,
+                    kf,
+                    false,
                 );
             }
         }
@@ -3903,21 +4452,27 @@ fn build_overlays(
             let ch = preview_card_h;
             let rect = RectPx::new(24.0, top, cw, ch);
             notice_anchor_y = Some(rect.y + ch + 10.0);
-            let carousel_hovered = matches!(
-                state.hovered_target,
-                Some(
-                    HitTarget::CarouselPrev
-                        | HitTarget::CarouselNext
-                        | HitTarget::CarouselConfirm
-                        | HitTarget::CarouselClose
-                )
-            );
-            let carousel_opacity = if carousel_hovered { 1.0 } else { 0.82 };
+            let is_restoring_carousel = state.carousel_mode == CarouselMode::RestoreCarousel
+                && state.screenshot_badge.as_ref().is_some_and(|(_, del)| !*del);
+            let is_action_animating = state.anim.screenshot_deleting
+                || is_restoring_carousel
+                || state.anim.screenshot_hiding;
+            let carousel_hovered = !is_action_animating
+                && matches!(
+                    state.hovered_target,
+                    Some(
+                        HitTarget::CarouselPrev
+                            | HitTarget::CarouselNext
+                            | HitTarget::CarouselConfirm
+                            | HitTarget::CarouselClose
+                    )
+                );
+            let carousel_opacity = if carousel_hovered || is_action_animating { 1.0 } else { 0.82 };
             b.push_glass(
                 "screenshot-carousel",
                 ZIndex::SCREENSHOT_CAROUSEL,
                 rect,
-                RootTokens::RADIUS_MD,
+                12.0,
                 Some(CssBackdropRule::CarouselMode),
                 ChameleonSkin::None,
                 theme,
@@ -3926,156 +4481,236 @@ fn build_overlays(
             if let Some(last) = b.glass_panels.last_mut() {
                 last.glass.opacity *= carousel_opacity;
                 last.glass.shadow_color[3] *= carousel_opacity;
+                if state.anim.screenshot_deleting {
+                    last.glass.border_width = 2.0;
+                    last.glass.border_color_0 = [1.0, 77.0 / 255.0, 77.0 / 255.0, 1.0];
+                    last.glass.border_color_1 = [1.0, 77.0 / 255.0, 77.0 / 255.0, 1.0];
+                    last.glass.border_color_2 = [1.0, 77.0 / 255.0, 77.0 / 255.0, 1.0];
+                    last.glass.outer_ring_width = 2.0;
+                    last.glass.outer_ring_color = [1.0, 77.0 / 255.0, 77.0 / 255.0, 1.0];
+                    last.glass.shadow_color = [1.0, 77.0 / 255.0, 77.0 / 255.0, 0.4];
+                } else if is_restoring_carousel {
+                    last.glass.border_width = 2.0;
+                    last.glass.border_color_0 = [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 1.0];
+                    last.glass.border_color_1 = [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 1.0];
+                    last.glass.border_color_2 = [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 1.0];
+                    last.glass.outer_ring_width = 2.0;
+                    last.glass.outer_ring_color = [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 1.0];
+                    last.glass.shadow_color = [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 0.35];
+                }
             }
             b.image_slots.push(UiImageSlot {
                 id: "screenshot-carousel-img".to_string(),
                 z_index: ZIndex::SCREENSHOT_CAROUSEL,
                 rect: RectPx::new(rect.x + 4.0, rect.y + 4.0, cw - 8.0, ch - 8.0),
-                corner_radius: RootTokens::RADIUS_SM,
+                corner_radius: 8.0,
                 opacity: carousel_opacity,
                 key: format!("carousel:{}:{}", state.carousel_index, state.carousel_total),
                 clip_rect: Some(rect),
+                rotation_deg: 0.0,
+                brightness: 1.0,
             });
-            // Floating dark pill badge "N / M" at top-left of preview image
-            let badge_r = RectPx::new(rect.x + 10.0, rect.y + 10.0, 44.0, 20.0);
-            b.push_solid(
-                "carousel-badge-bg",
-                ZIndex::SCREENSHOT_CAROUSEL + 1,
-                badge_r,
-                rgba(10, 12, 18, 0.72 * carousel_opacity),
-                [10.0; 4],
-                0.0,
-                [0.0; 4],
-                Some(rect),
-            );
-            b.push_text(
-                "carousel-badge",
-                ZIndex::SCREENSHOT_CAROUSEL + 1,
-                RectPx::new(badge_r.x + 2.0, badge_r.y + 1.0, badge_r.width - 4.0, 18.0),
-                format!(
-                    "{} / {}",
-                    state.carousel_index + 1,
-                    state.carousel_total.max(1)
-                ),
-                FontRole::Mono,
-                11.0,
-                600,
-                [1.0, 1.0, 1.0, carousel_opacity],
-                TextAlign::Center,
-                Some(rect),
-            );
-            let prev_r = RectPx::new(rect.x + 10.0, rect.y + ch * 0.5 - 11.0, 22.0, 22.0);
-            let next_r = RectPx::new(rect.x + cw - 32.0, rect.y + ch * 0.5 - 11.0, 22.0, 22.0);
-            let close_r = RectPx::new(rect.x + cw - 30.0, rect.y + 8.0, 22.0, 22.0);
-            for (bg_id, r) in [
-                ("carousel-prev-bg", prev_r),
-                ("carousel-next-bg", next_r),
-                ("carousel-close-bg", close_r),
-            ] {
+            if state.anim.screenshot_deleting {
+                // In Electron: .screenshot-preview.carousel-mode .screenshot-preview-badge.deleted (main.css:1280)
+                let badge_r = RectPx::new(rect.x + 10.0, rect.y + 10.0, 68.0, 22.0);
                 b.push_solid(
-                    bg_id,
+                    "carousel-badge-bg",
                     ZIndex::SCREENSHOT_CAROUSEL + 1,
-                    r,
-                    rgba(10, 12, 18, 0.68 * carousel_opacity),
-                    [11.0; 4],
+                    badge_r,
+                    rgba(220, 38, 38, 0.92),
+                    [6.0; 4],
+                    1.0,
+                    rgba(255, 77, 77, 0.8),
+                    Some(rect),
+                );
+                b.push_text_spaced(
+                    "carousel-badge",
+                    ZIndex::SCREENSHOT_CAROUSEL + 1,
+                    badge_r,
+                    "DELETED".to_string(),
+                    FontRole::Ui,
+                    11.0,
+                    600,
+                    0.5,
+                    [1.0, 1.0, 1.0, 1.0],
+                    TextAlign::Center,
+                    Some(rect),
+                );
+            } else if is_restoring_carousel {
+                // In Electron: .screenshot-preview.carousel-mode .screenshot-preview-badge.restored (main.css:1289)
+                let badge_r = RectPx::new(rect.x + 10.0, rect.y + 10.0, 78.0, 22.0);
+                b.push_solid(
+                    "carousel-badge-bg",
+                    ZIndex::SCREENSHOT_CAROUSEL + 1,
+                    badge_r,
+                    rgba(10, 36, 20, 0.94),
+                    [6.0; 4],
+                    1.0,
+                    rgba(52, 211, 153, 0.8),
+                    Some(rect),
+                );
+                b.push_text_spaced(
+                    "carousel-badge",
+                    ZIndex::SCREENSHOT_CAROUSEL + 1,
+                    badge_r,
+                    "RESTORED".to_string(),
+                    FontRole::Ui,
+                    11.0,
+                    600,
+                    0.5,
+                    rgba8(0x34, 0xd3, 0x99, 255),
+                    TextAlign::Center,
+                    Some(rect),
+                );
+            } else {
+                // Floating dark pill badge "N / M" at top-left of preview image
+                let badge_r = RectPx::new(rect.x + 10.0, rect.y + 10.0, 44.0, 20.0);
+                b.push_solid(
+                    "carousel-badge-bg",
+                    ZIndex::SCREENSHOT_CAROUSEL + 1,
+                    badge_r,
+                    rgba(10, 12, 18, 0.72 * carousel_opacity),
+                    [10.0; 4],
                     0.0,
                     [0.0; 4],
                     Some(rect),
                 );
+                b.push_text_spaced(
+                    "carousel-badge",
+                    ZIndex::SCREENSHOT_CAROUSEL + 1,
+                    RectPx::new(badge_r.x + 2.0, badge_r.y + 1.0, badge_r.width - 4.0, 18.0),
+                    format!(
+                        "{} / {}",
+                        state.carousel_index + 1,
+                        state.carousel_total.max(1)
+                    ),
+                    FontRole::Ui,
+                    10.0,
+                    600,
+                    0.5,
+                    [1.0, 1.0, 1.0, carousel_opacity],
+                    TextAlign::Center,
+                    Some(rect),
+                );
             }
-            let svg_tint_alpha = (255.0 * carousel_opacity).round() as u8;
-            b.push_svg(
-                "carousel-prev",
-                ZIndex::SCREENSHOT_CAROUSEL + 1,
-                SvgId::CarouselPrevArrow,
-                SvgVariant::Default,
-                RectPx::new(prev_r.x + 3.0, prev_r.y + 3.0, 16.0, 16.0),
-                [255, 255, 255, svg_tint_alpha],
-                Some(rect),
-            );
-            b.push_svg(
-                "carousel-next",
-                ZIndex::SCREENSHOT_CAROUSEL + 1,
-                SvgId::CarouselNextArrow,
-                SvgVariant::Default,
-                RectPx::new(next_r.x + 3.0, next_r.y + 3.0, 16.0, 16.0),
-                [255, 255, 255, svg_tint_alpha],
-                Some(rect),
-            );
-            b.push_svg(
-                "carousel-close",
-                ZIndex::SCREENSHOT_CAROUSEL + 1,
-                SvgId::ModalCloseSubtitle,
-                SvgVariant::Default,
-                RectPx::new(close_r.x + 5.0, close_r.y + 5.0, 12.0, 12.0),
-                [255, 255, 255, svg_tint_alpha],
-                Some(rect),
-            );
-            // Clickable action confirm pill ("Delete" / "Restore")
-            let is_restore = state.carousel_mode == CarouselMode::RestoreCarousel;
-            let confirm_lbl = if is_restore { "Restore" } else { "Delete" };
-            let confirm_r = RectPx::new(rect.x + cw - 72.0, rect.y + ch - 30.0, 62.0, 22.0);
-            let confirm_bg = if is_restore {
-                rgba(34, 197, 94, 0.90 * carousel_opacity)
-            } else {
-                rgba(229, 9, 20, 0.90 * carousel_opacity)
-            };
-            b.push_solid(
-                "carousel-confirm-bg",
-                ZIndex::SCREENSHOT_CAROUSEL + 1,
-                confirm_r,
-                confirm_bg,
-                [11.0; 4],
-                0.0,
-                [0.0; 4],
-                Some(rect),
-            );
-            b.push_text(
-                "carousel-confirm-text",
-                ZIndex::SCREENSHOT_CAROUSEL + 1,
-                confirm_r,
-                confirm_lbl,
-                FontRole::Ui,
-                11.0,
-                700,
-                [1.0, 1.0, 1.0, carousel_opacity],
-                TextAlign::Center,
-                Some(rect),
-            );
-            b.push_hit(
-                HitTarget::CarouselPrev,
-                ZIndex::SCREENSHOT_CAROUSEL + 1,
-                prev_r,
-                CursorHint::Pointer,
-            );
-            b.push_hit(
-                HitTarget::CarouselNext,
-                ZIndex::SCREENSHOT_CAROUSEL + 1,
-                next_r,
-                CursorHint::Pointer,
-            );
-            b.push_hit(
-                HitTarget::CarouselConfirm,
-                ZIndex::SCREENSHOT_CAROUSEL + 1,
-                confirm_r,
-                CursorHint::Pointer,
-            );
-            b.push_hit(
-                HitTarget::CarouselClose,
-                ZIndex::SCREENSHOT_CAROUSEL + 1,
-                close_r,
-                CursorHint::Pointer,
-            );
-            if state.anim.screenshot_t < 0.999 {
+            if !is_action_animating {
+                let prev_r = RectPx::new(rect.x + 10.0, rect.y + ch * 0.5 - 11.0, 22.0, 22.0);
+                let next_r = RectPx::new(rect.x + cw - 32.0, rect.y + ch * 0.5 - 11.0, 22.0, 22.0);
+                let close_r = RectPx::new(rect.x + cw - 30.0, rect.y + 8.0, 22.0, 22.0);
+                for (bg_id, r) in [
+                    ("carousel-prev-bg", prev_r),
+                    ("carousel-next-bg", next_r),
+                    ("carousel-close-bg", close_r),
+                ] {
+                    b.push_solid(
+                        bg_id,
+                        ZIndex::SCREENSHOT_CAROUSEL + 1,
+                        r,
+                        rgba(10, 12, 18, 0.68 * carousel_opacity),
+                        [11.0; 4],
+                        0.0,
+                        [0.0; 4],
+                        Some(rect),
+                    );
+                }
+                let svg_tint_alpha = (255.0 * carousel_opacity).round() as u8;
+                b.push_svg(
+                    "carousel-prev",
+                    ZIndex::SCREENSHOT_CAROUSEL + 1,
+                    SvgId::CarouselPrevArrow,
+                    SvgVariant::Default,
+                    RectPx::new(prev_r.x + 3.0, prev_r.y + 3.0, 16.0, 16.0),
+                    [255, 255, 255, svg_tint_alpha],
+                    Some(rect),
+                );
+                b.push_svg(
+                    "carousel-next",
+                    ZIndex::SCREENSHOT_CAROUSEL + 1,
+                    SvgId::CarouselNextArrow,
+                    SvgVariant::Default,
+                    RectPx::new(next_r.x + 3.0, next_r.y + 3.0, 16.0, 16.0),
+                    [255, 255, 255, svg_tint_alpha],
+                    Some(rect),
+                );
+                b.push_svg(
+                    "carousel-close",
+                    ZIndex::SCREENSHOT_CAROUSEL + 1,
+                    SvgId::ModalCloseSubtitle,
+                    SvgVariant::Default,
+                    RectPx::new(close_r.x + 5.0, close_r.y + 5.0, 12.0, 12.0),
+                    [255, 255, 255, svg_tint_alpha],
+                    Some(rect),
+                );
+                // Electron's carousel has no visible confirm pill (keyboard-driven:
+                // Enter / D / Z), so no action button is mounted here.
+                b.push_hit(
+                    HitTarget::CarouselPrev,
+                    ZIndex::SCREENSHOT_CAROUSEL + 1,
+                    prev_r,
+                    CursorHint::Pointer,
+                );
+                b.push_hit(
+                    HitTarget::CarouselNext,
+                    ZIndex::SCREENSHOT_CAROUSEL + 1,
+                    next_r,
+                    CursorHint::Pointer,
+                );
+                b.push_hit(
+                    HitTarget::CarouselClose,
+                    ZIndex::SCREENSHOT_CAROUSEL + 1,
+                    close_r,
+                    CursorHint::Pointer,
+                );
+            }
+            if state.anim.screenshot_deleting {
                 let kf = evaluate_keyframe(
-                    if state.anim.screenshot_deleting {
-                        KeyframeId::PreviewDeletePop
-                    } else {
-                        KeyframeId::PreviewRestorePop
-                    },
+                    KeyframeId::PreviewDeletePop,
                     state.anim.screenshot_t,
                     state.motion_profile,
                 );
+                b.apply_subtree_anim(
+                    carousel_cp,
+                    rect.x + rect.width * 0.5,
+                    rect.y + rect.height * 0.5,
+                    kf,
+                    true,
+                );
+            } else if is_restoring_carousel && state.anim.screenshot_t < 0.999 {
+                let kf = evaluate_keyframe(
+                    KeyframeId::PreviewRestorePop,
+                    state.anim.screenshot_t,
+                    state.motion_profile,
+                );
+                b.apply_subtree_anim(
+                    carousel_cp,
+                    rect.x + rect.width * 0.5,
+                    rect.y + rect.height * 0.5,
+                    kf,
+                    false,
+                );
+            } else if state.anim.screenshot_hiding {
+                let e = cubic_bezier(0.16, 1.0, 0.3, 1.0, state.anim.screenshot_exit_t);
+                let kf = KeyframeSample {
+                    opacity: 1.0 - e,
+                    translate_y: lerp(0.0, -8.0, e),
+                    scale_x: lerp(1.0, 0.96, e),
+                    scale_y: lerp(1.0, 0.96, e),
+                    ..Default::default()
+                };
+                b.apply_subtree_anim(
+                    carousel_cp,
+                    rect.x + rect.width * 0.5,
+                    rect.y + rect.height * 0.5,
+                    kf,
+                    false,
+                );
+            } else if carousel_hovered {
+                let kf = KeyframeSample {
+                    scale_x: 1.02,
+                    scale_y: 1.02,
+                    opacity: 1.0,
+                    ..Default::default()
+                };
                 b.apply_subtree_anim(
                     carousel_cp,
                     rect.x + rect.width * 0.5,
@@ -4097,10 +4732,10 @@ fn build_overlays(
             "screenshot-notice",
             ZIndex::SCREENSHOT_NOTICE,
             nrect,
-            theme.bg_glass_heavy,
+            rgba(14, 16, 22, 0.85),
             [9.0; 4],
             1.0,
-            theme.border_color,
+            rgba(255, 255, 255, 0.16),
             None,
         );
         b.push_text_spaced(
@@ -4117,16 +4752,32 @@ fn build_overlays(
             12.0,
             500,
             0.2,
-            theme.text_primary,
+            [1.0, 1.0, 1.0, 0.95],
             TextAlign::Left,
             None,
         );
-        if state.anim.screenshot_t < 0.999 {
+        if state.anim.screenshot_notice_t < 0.999 {
             let kf = evaluate_keyframe(
                 KeyframeId::ScreenshotNoticeIn,
-                MotionProfile::ease_emphasized(state.anim.screenshot_t),
+                state.anim.screenshot_notice_t,
                 state.motion_profile,
             );
+            b.apply_subtree_anim(
+                notice_cp,
+                nrect.x + nrect.width * 0.5,
+                nrect.y + nrect.height * 0.5,
+                kf,
+                false,
+            );
+        } else if state.anim.screenshot_notice_hiding {
+            let e = cubic_bezier(0.25, 0.1, 0.25, 1.0, state.anim.screenshot_notice_exit_t);
+            let kf = KeyframeSample {
+                opacity: 1.0 - e,
+                translate_y: lerp(0.0, -6.0, e),
+                scale_x: lerp(1.0, 0.96, e),
+                scale_y: lerp(1.0, 0.96, e),
+                ..Default::default()
+            };
             b.apply_subtree_anim(
                 notice_cp,
                 nrect.x + nrect.width * 0.5,
@@ -4232,6 +4883,31 @@ fn build_overlays(
                 rgba_f32_to_u8(theme.accent),
                 Some(rect),
             );
+            // Electron `.toast-pulse-dot` (2s pulseToastDot).
+            let dot_r = RectPx::new(badge_r.x + badge_r.width - 2.0, badge_r.y - 2.0, 6.0, 6.0);
+            let dot_cp = b.checkpoint();
+            b.push_solid(
+                format!("toast-pulse-dot-{}", toast.id),
+                ZIndex::TOAST_CONTAINER + 1,
+                dot_r,
+                rgba8(0x38, 0xbd, 0xf8, 255),
+                [3.0; 4],
+                0.0,
+                [0.0; 4],
+                Some(rect),
+            );
+            let dot_kf = evaluate_keyframe(
+                KeyframeId::PulseToastDot,
+                (state.anim.elapsed_secs / 2.0).fract(),
+                state.motion_profile,
+            );
+            b.apply_subtree_anim(
+                dot_cp,
+                dot_r.x + 3.0,
+                dot_r.y + 3.0,
+                dot_kf,
+                false,
+            );
             let close_r = RectPx::new(rect.x + rect.width - 28.0, rect.y + 9.0, 22.0, 22.0);
             let act_r = RectPx::new(close_r.x - 6.0 - action_w, rect.y + 7.0, action_w, 26.0);
             let msg_max_w = (act_r.x - (badge_r.x + badge_r.width + 8.0) - ver_w - 6.0).max(40.0);
@@ -4295,15 +4971,46 @@ fn build_overlays(
                 [0.0; 4],
                 Some(rect),
             );
-            b.push_svg(
-                format!("toast-update-ico-{}", toast.id),
-                ZIndex::TOAST_CONTAINER,
-                SvgId::ToastUpdateAction,
-                SvgVariant::Default,
-                RectPx::new(act_r.x + 9.0, act_r.y + 7.0, 12.0, 12.0),
-                [255; 4],
-                Some(rect),
-            );
+            if toast.downloading {
+                let spin_cx = act_r.x + 14.0;
+                let spin_cy = act_r.y + 13.0;
+                b.push_solid(
+                    format!("toast-spinner-{}", toast.id),
+                    ZIndex::TOAST_CONTAINER + 1,
+                    RectPx::new(spin_cx - 5.0, spin_cy - 5.0, 10.0, 10.0),
+                    rgba(255, 255, 255, 0.2),
+                    [5.0; 4],
+                    1.5,
+                    rgba(255, 255, 255, 0.4),
+                    Some(rect),
+                );
+                let angle = state.anim.spinner_phase * std::f32::consts::TAU;
+                b.push_solid(
+                    format!("toast-spinner-head-{}", toast.id),
+                    ZIndex::TOAST_CONTAINER + 1,
+                    RectPx::new(
+                        spin_cx + angle.cos() * 4.0 - 1.5,
+                        spin_cy + angle.sin() * 4.0 - 1.5,
+                        3.0,
+                        3.0,
+                    ),
+                    [1.0, 1.0, 1.0, 1.0],
+                    [1.5; 4],
+                    0.0,
+                    [0.0; 4],
+                    Some(rect),
+                );
+            } else {
+                b.push_svg(
+                    format!("toast-update-ico-{}", toast.id),
+                    ZIndex::TOAST_CONTAINER,
+                    SvgId::ToastUpdateAction,
+                    SvgVariant::Default,
+                    RectPx::new(act_r.x + 9.0, act_r.y + 7.0, 12.0, 12.0),
+                    [255; 4],
+                    Some(rect),
+                );
+            }
             b.push_text(
                 format!("toast-update-lbl-{}", toast.id),
                 ZIndex::TOAST_CONTAINER,
@@ -4376,6 +5083,84 @@ fn build_overlays(
                 ZIndex::TOAST_CONTAINER + 1,
                 close_r,
                 CursorHint::Pointer,
+            );
+        } else if toast.kind == ToastKind::Error || !toast.actions.is_empty() {
+            let close_r = RectPx::new(rect.x + rect.width - 28.0, rect.y + 9.0, 22.0, 22.0);
+            b.push_svg(
+                format!("toast-close-{}", toast.id),
+                ZIndex::TOAST_CONTAINER,
+                SvgId::ToastErrorClose,
+                SvgVariant::Default,
+                RectPx::new(close_r.x + 5.5, close_r.y + 5.5, 11.0, 11.0),
+                rgba_f32_to_u8(fg),
+                Some(rect),
+            );
+            b.push_hit(
+                HitTarget::ToastDismiss(toast.id),
+                ZIndex::TOAST_CONTAINER + 1,
+                close_r,
+                CursorHint::Pointer,
+            );
+            let mut cur_act_x = close_r.x - 6.0;
+            for (idx, act) in toast.actions.iter().enumerate() {
+                let act_lbl_w = measure_text_width(
+                    &act.label,
+                    FontRole::Ui,
+                    11.5,
+                    600,
+                    0.0,
+                    state.font_config,
+                );
+                let aw = (act_lbl_w + 16.0).max(52.0);
+                cur_act_x -= aw;
+                let act_r = RectPx::new(cur_act_x, rect.y + 7.0, aw, 26.0);
+                cur_act_x -= 6.0;
+                let is_hov = b.is_hovered(HitTarget::ToastAction(toast.id, idx));
+                b.push_solid(
+                    format!("toast-action-bg-{}-{idx}", toast.id),
+                    ZIndex::TOAST_CONTAINER,
+                    act_r,
+                    if is_hov {
+                        rgba(244, 63, 94, 0.35)
+                    } else {
+                        rgba(244, 63, 94, 0.2)
+                    },
+                    [6.0; 4],
+                    1.0,
+                    rgba(244, 63, 94, 0.4),
+                    Some(rect),
+                );
+                b.push_text(
+                    format!("toast-action-label-{}-{idx}", toast.id),
+                    ZIndex::TOAST_CONTAINER,
+                    RectPx::new(act_r.x, act_r.y + 4.0, act_r.width, 18.0),
+                    act.label.clone(),
+                    FontRole::Ui,
+                    11.5,
+                    600,
+                    [1.0; 4],
+                    TextAlign::Center,
+                    Some(rect),
+                );
+                b.push_hit(
+                    HitTarget::ToastAction(toast.id, idx),
+                    ZIndex::TOAST_CONTAINER + 1,
+                    act_r,
+                    CursorHint::Pointer,
+                );
+            }
+            let msg_max_w = (cur_act_x - (rect.x + 14.0)).max(40.0);
+            b.push_text(
+                format!("toast-msg-{}", toast.id),
+                ZIndex::TOAST_CONTAINER,
+                RectPx::new(rect.x + 14.0, rect.y + 10.0, text_w.min(msg_max_w), 20.0),
+                toast.message.clone(),
+                FontRole::Ui,
+                13.0,
+                500,
+                fg,
+                TextAlign::Left,
+                Some(rect),
             );
         } else {
             b.push_text_wrapped(
@@ -4643,6 +5428,11 @@ fn build_modal(
             let mh = (h * 0.78).min(234.0);
             RectPx::new((w - mw) * 0.5, (h - mh) * 0.5, mw, mh)
         }
+        ModalId::NetworkConfirmation => {
+            let mw = (w * 0.90).min(520.0);
+            let mh = (h * 0.78).min(234.0);
+            RectPx::new((w - mw) * 0.5, (h - mh) * 0.5, mw, mh)
+        }
         ModalId::BgSettings => {
             let mw = if bp.max_w_950 {
                 (w - 32.0).min(340.0)
@@ -4705,6 +5495,7 @@ fn build_modal(
         ModalId::Subtitles => SvgId::ModalCloseSubtitle,
         ModalId::Settings => SvgId::ModalCloseSettings,
         ModalId::NetworkStream => SvgId::ModalCloseNetworkStream,
+        ModalId::NetworkConfirmation => SvgId::ModalCloseNetworkStream,
         ModalId::BgSettings => SvgId::ModalCloseBgSettings,
         ModalId::Audio => SvgId::ModalCloseSubtitle,
     };
@@ -4715,6 +5506,7 @@ fn build_modal(
         ModalId::Audio => "Audio & Voice",
         ModalId::Settings => "Settings",
         ModalId::NetworkStream => "Open Link",
+        ModalId::NetworkConfirmation => "Open Private Stream?",
         ModalId::BgSettings => "Background",
     };
     let title_x = if modal == ModalId::BgSettings {
@@ -4851,6 +5643,7 @@ fn build_modal(
         Some(panel_rect),
     );
 
+    let mut bg_section_cp = None;
     match modal {
         ModalId::Equalizer => {
             let preset_r = RectPx::new(
@@ -7210,6 +8003,7 @@ fn build_modal(
                                     } else {
                                         rgba(255, 255, 255, 0.14)
                                     };
+                                    let shortcut_key_cp = b.checkpoint();
                                     b.push_solid(
                                         format!("shortcut-key-bg-{id}"),
                                         z,
@@ -7322,6 +8116,22 @@ fn build_modal(
                                         ),
                                         CursorHint::Pointer,
                                     );
+                                    if is_recording {
+                                        // Electron `.shortcut-key-btn.is-recording` -> shortcutPulse (1.1s).
+                                        let kf = evaluate_keyframe(
+                                            KeyframeId::ShortcutPulse,
+                                            (state.anim.elapsed_secs / 1.1).fract(),
+                                            state.motion_profile,
+                                        );
+                                        b.apply_subtree_anim(
+                                            shortcut_key_cp,
+                                            key_r.x + key_r.width * 0.5,
+                                            key_r.y + key_r.height * 0.5,
+                                            kf,
+                                            false,
+                                        );
+                                        b.hit_regions.truncate(shortcut_key_cp.hit);
+                                    }
 
                                     let reset_alpha = if is_customized { 1.0 } else { 0.22 };
                                     b.push_solid(
@@ -7696,6 +8506,7 @@ fn build_modal(
                         },
                         Some(body_clip),
                     );
+                    let yt_dot_cp = b.checkpoint();
                     b.push_solid(
                         "yt-status-dot",
                         z,
@@ -7710,6 +8521,21 @@ fn build_modal(
                         [0.0; 4],
                         Some(body_clip),
                     );
+                    if state.youtube_signed_in {
+                        // Electron `.yt-badge-connected .yt-status-dot` -> yt-pulse (2s).
+                        let kf = evaluate_keyframe(
+                            KeyframeId::YtPulse,
+                            (state.anim.elapsed_secs / 2.0).fract(),
+                            state.motion_profile,
+                        );
+                        b.apply_subtree_anim(
+                            yt_dot_cp,
+                            status_r.x + 13.0,
+                            status_r.y + 11.0,
+                            kf,
+                            false,
+                        );
+                    }
                     b.push_text(
                         "yt-status-lbl",
                         z,
@@ -8029,7 +8855,82 @@ fn build_modal(
             );
             b.push_hit(HitTarget::NetworkStreamOpen, z, play_r, CursorHint::Pointer);
         }
+        ModalId::NetworkConfirmation => {
+            let cx = panel_rect.x + 22.0;
+            let cw = panel_rect.width - 44.0;
+            b.push_text_wrapped(
+                "net-confirm-msg",
+                z,
+                RectPx::new(cx, panel_rect.y + 87.0, cw, 48.0),
+                "This stream points to a local or private network address. Open it only if you trust the source.",
+                FontRole::Ui,
+                13.0,
+                500,
+                theme.text_secondary,
+                TextAlign::Left,
+                Some(panel_rect),
+            );
+            let cancel_r = RectPx::new(cx + cw - 175.0, panel_rect.y + 165.6, 78.0, 35.0);
+            let cancel_hovered = b.is_hovered(HitTarget::NetworkConfirmCancel);
+            b.push_solid(
+                "net-confirm-cancel-bg",
+                z,
+                cancel_r,
+                if cancel_hovered {
+                    if is_light {
+                        rgba(0, 0, 0, 0.08)
+                    } else {
+                        rgba(255, 255, 255, 0.09)
+                    }
+                } else {
+                    theme.bg_tertiary
+                },
+                [10.0; 4],
+                1.0,
+                theme.border_color,
+                Some(panel_rect),
+            );
+            b.push_text(
+                "net-confirm-cancel-lbl",
+                z,
+                RectPx::new(cancel_r.x, cancel_r.y + 7.5, cancel_r.width, 20.0),
+                "Cancel",
+                FontRole::Ui,
+                13.0,
+                600,
+                theme.text_primary,
+                TextAlign::Center,
+                Some(panel_rect),
+            );
+            b.push_hit(HitTarget::NetworkConfirmCancel, z, cancel_r, CursorHint::Pointer);
+
+            let play_r = RectPx::new(cx + cw - 88.0, panel_rect.y + 161.6, 88.0, 43.0);
+            b.push_solid(
+                "net-confirm-open-bg",
+                z,
+                play_r,
+                theme.accent,
+                [12.0; 4],
+                0.0,
+                [0.0; 4],
+                Some(panel_rect),
+            );
+            b.push_text(
+                "net-confirm-open-lbl",
+                z,
+                RectPx::new(play_r.x, play_r.y + 11.5, play_r.width, 20.0),
+                "Open",
+                FontRole::Ui,
+                13.0,
+                700,
+                [1.0; 4],
+                TextAlign::Center,
+                Some(panel_rect),
+            );
+            b.push_hit(HitTarget::NetworkConfirmOpen, z, play_r, CursorHint::Pointer);
+        }
         ModalId::BgSettings => {
+            bg_section_cp = Some(b.checkpoint());
             let chameleon = ChameleonTokens::resolve(
                 state.welcome_background,
                 theme,
@@ -8778,6 +9679,8 @@ fn build_modal(
                                     opacity: 1.0,
                                     key: format!("bg-thumb:{idx}"),
                                     clip_rect: Some(body_clip),
+                                    rotation_deg: 0.0,
+                                    brightness: 1.0,
                                 });
                                 let rm_r =
                                     RectPx::new(tr.x + tr.width - 18.0, tr.y + 2.0, 16.0, 16.0);
@@ -9118,50 +10021,61 @@ fn build_modal(
                                 (rgba(5, 5, 8, 1.0), rgba(5, 5, 8, 1.0), 135.0)
                             }
                         };
-                        b.push_gradient(
-                            format!("bg-accordion-preview-{kind:?}"),
-                            ZIndex::BG_ACCORDION_POPOVER,
-                            RectPx::new(
-                                card_rect.x + border_1px,
-                                card_rect.y + border_1px,
-                                (card_rect.width - 2.0 * border_1px).max(1.0),
-                                (card_rect.height - 2.0 * border_1px).max(1.0),
-                            ),
-                            g0,
-                            g1,
-                            angle,
-                            [11.0; 4],
-                            0.0,
-                            [0.0; 4],
-                            Some(pop_rect),
-                        );
+                        // The CSS gradient sits beneath the live canvas; with no canvas
+                        // mounted (non-selected, non-hovered card) Electron's card shows
+                        // only its flat `#050508` frame.
+                        if is_sel || is_hov {
+                            b.push_gradient(
+                                format!("bg-accordion-preview-{kind:?}"),
+                                ZIndex::BG_ACCORDION_POPOVER,
+                                RectPx::new(
+                                    card_rect.x + border_1px,
+                                    card_rect.y + border_1px,
+                                    (card_rect.width - 2.0 * border_1px).max(1.0),
+                                    (card_rect.height - 2.0 * border_1px).max(1.0),
+                                ),
+                                g0,
+                                g1,
+                                angle,
+                                [11.0; 4],
+                                0.0,
+                                [0.0; 4],
+                                Some(pop_rect),
+                            );
+                        }
                         let inner_clip = RectPx::new(
                             card_rect.x + border_1px,
                             card_rect.y + border_1px,
                             (card_rect.width - 2.0 * border_1px).max(1.0),
                             (card_rect.height - 2.0 * border_1px).max(1.0),
                         );
-                        let preview_scale = 1.0 + 0.04 * reveal;
+                        // Electron's accordion preview canvases render at a fixed 400×240
+                        // (`renderWidth/renderHeight` in settings.js) with no extra zoom.
+                        let preview_scale = 1.0_f32;
                         let pw = 400.0 * preview_scale;
                         let ph = 240.0 * preview_scale;
-                        b.shader_slots.push(UiShaderSlot {
-                            id: format!("bg-preview-{kind:?}"),
-                            z_index: ZIndex::BG_ACCORDION_POPOVER + 1,
-                            kind,
-                            rect: RectPx::new(
-                                snap(card_rect.x + (card_rect.width - pw) * 0.5),
-                                snap(
-                                    card_rect.y
-                                        + border_1px
-                                        + ((card_rect.height - 2.0 * border_1px) - ph) * 0.5,
+                        // Electron mounts a live preview only for the hovered/focused card
+                        // (settings.js `_mountAccordionPreview`), and the active background's
+                        // canvas is the one present at rest. Other cards stay flat `#050508`.
+                        if is_sel || is_hov {
+                            b.shader_slots.push(UiShaderSlot {
+                                id: format!("bg-preview-{kind:?}"),
+                                z_index: ZIndex::BG_ACCORDION_POPOVER + 1,
+                                kind,
+                                rect: RectPx::new(
+                                    snap(card_rect.x + (card_rect.width - pw) * 0.5),
+                                    // Electron pins the live canvas to `top: 0` of
+                                    // `.bg-accordion-live-mount` (settings.css:1737), not
+                                    // vertically centered in the card.
+                                    snap(card_rect.y + border_1px),
+                                    pw,
+                                    ph,
                                 ),
-                                pw,
-                                ph,
-                            ),
-                            is_preview: true,
-                            opacity: 0.85 + 0.15 * reveal,
-                            clip_rect: Some(inner_clip),
-                        });
+                                is_preview: true,
+                                opacity: 0.85 + 0.15 * reveal,
+                                clip_rect: Some(inner_clip),
+                            });
+                        }
                         b.push_solid(
                             format!("bg-card-border-{kind:?}"),
                             ZIndex::BG_ACCORDION_POPOVER + 2,
@@ -9292,6 +10206,24 @@ fn build_modal(
             }
         }
     }
+    if modal == ModalId::BgSettings && state.anim.bg_section_t < 0.999 {
+        if let Some(cp) = bg_section_cp {
+            // Electron `.bg-settings-group` -> bgSectionIn on background switch.
+            let kf = evaluate_keyframe(
+                KeyframeId::BgSectionIn,
+                state.anim.bg_section_t,
+                state.motion_profile,
+            );
+            b.apply_subtree_anim(
+                cp,
+                panel_rect.x + panel_rect.width * 0.5,
+                panel_rect.y + 120.0,
+                kf,
+                false,
+            );
+            b.hit_regions.truncate(cp.hit);
+        }
+    }
     if state.anim.modal_closing {
         let eased = MotionProfile::ease_standard(state.anim.modal_t);
         let kf = evaluate_keyframe(KeyframeId::ModalSlideOut, eased, state.motion_profile);
@@ -9397,7 +10329,9 @@ fn build_floating_popovers(
         rgba(255, 255, 255, 0.14)
     };
 
+    let mut dropdown_origin = (0.0_f32, 0.0_f32);
     if let Some(kind) = state.active_dropdown {
+        let dropdown_cp = b.checkpoint();
         let (trigger_target, items, selected_idx): (HitTarget, Vec<String>, usize) = match kind {
             DropdownKind::SettingsTheme => (
                 HitTarget::SettingsThemeSelect,
@@ -9483,16 +10417,32 @@ fn build_floating_popovers(
                     .map(|q| {
                         if q.eq_ignore_ascii_case("auto") {
                             "Auto".to_string()
-                        } else if q.eq_ignore_ascii_case("audio") {
-                            "Audio".to_string()
+                        } else if q.eq_ignore_ascii_case("audio")
+                            || q.eq_ignore_ascii_case("audio only")
+                        {
+                            "Audio only".to_string()
                         } else {
-                            q.clone()
+                            let mapped = hybrid_core::network::map_quality_label(q);
+                            if mapped != "Auto" {
+                                mapped.to_string()
+                            } else if let Ok(stripped) =
+                                q.trim_end_matches(['p', 'P']).parse::<f64>()
+                            {
+                                hybrid_core::network::map_quality_label(&stripped.to_string())
+                                    .to_string()
+                            } else {
+                                q.clone()
+                            }
                         }
                     })
                     .collect();
                 let sel = labels
                     .iter()
-                    .position(|l| l.eq_ignore_ascii_case(&state.youtube_quality_label))
+                    .position(|l| {
+                        l.eq_ignore_ascii_case(&state.youtube_quality_label)
+                            || (state.youtube_quality_label.eq_ignore_ascii_case("audio")
+                                && l == "Audio only")
+                    })
                     .unwrap_or(0);
                 (HitTarget::YoutubeQualityButton, labels, sel)
             }
@@ -9536,6 +10486,7 @@ fn build_floating_popovers(
                 (h - menu_h - 8.0).max(8.0)
             };
             let menu_rect = RectPx::new(mx, my, menu_w, menu_h);
+            dropdown_origin = (menu_rect.x + menu_rect.width * 0.5, menu_rect.y + 10.0);
 
             b.push_solid(
                 "dropdown-menu-shadow",
@@ -9621,6 +10572,22 @@ fn build_floating_popovers(
                 }
                 b.push_hit(HitTarget::DropdownOption(idx), z, r, CursorHint::Pointer);
             }
+        }
+        if state.anim.dropdown_t < 0.999 {
+            // Electron `.custom-select-dropdown` -> dropdownFadeIn.
+            let kf = evaluate_keyframe(
+                KeyframeId::DropdownFadeIn,
+                state.anim.dropdown_t,
+                state.motion_profile,
+            );
+            b.apply_subtree_anim(
+                dropdown_cp,
+                dropdown_origin.0,
+                dropdown_origin.1,
+                kf,
+                false,
+            );
+            b.hit_regions.truncate(dropdown_cp.hit);
         }
     }
 

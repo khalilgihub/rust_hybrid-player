@@ -15,7 +15,8 @@ use hybrid_ui::motion::{
 use hybrid_ui::primitives::{BreakpointState, HitTarget};
 use hybrid_ui::state::{
     AbLoopState, CarouselMode, FocusedTextField, ModalId, PlaylistUiState, RecordingIndicatorMode,
-    ToastItem, ToastKind, TrackOption, UiState, BG_CONTROLS_CATALOG, HOVER_TOOLTIP_DELAY_SECS,
+    ToastAction, ToastItem, ToastKind, TrackOption, UiState, BG_CONTROLS_CATALOG,
+    HOVER_TOOLTIP_DELAY_SECS,
     PLAYLIST_ITEM_HEIGHT, PLAYLIST_OVERSCAN_ROWS, PLAYLIST_VIRTUALIZE_THRESHOLD,
 };
 use hybrid_ui::svg_catalog::SvgId;
@@ -282,8 +283,9 @@ fn responsive_breakpoints_and_hidden_screenshot_btn() {
     assert_eq!(bp_1150_pl.volume_slider_width(), 34.0);
     assert!(!bp_1150_pl.show_eq_and_subs());
     assert!(!bp_1150_pl.show_speed_btn());
-    // Playlist-open no longer suppresses repeat/shuffle/A-B loop/lock.
-    assert!(bp_1150_pl.show_secondary_toggles());
+    // Electron `controls.css:248-256` hides repeat/shuffle/A-B loop/lock/bg-settings
+    // whenever the playlist drawer is open.
+    assert!(!bp_1150_pl.show_secondary_toggles());
 
     // 1151-1280px playlist-open keeps every playback button, using the compact sizing tier.
     let bp_1200_pl = BreakpointState::evaluate(1200.0, 720.0, true);
@@ -292,7 +294,7 @@ fn responsive_breakpoints_and_hidden_screenshot_btn() {
     assert_eq!(bp_1200_pl.ctrl_play_btn_size(), 32.0);
     assert!(bp_1200_pl.show_eq_and_subs());
     assert!(bp_1200_pl.show_speed_btn());
-    assert!(bp_1200_pl.show_secondary_toggles());
+    assert!(!bp_1200_pl.show_secondary_toggles());
     // The welcome screen keeps full-size controls: Electron hides `bgSettingsToggle` there,
     // so the remaining buttons already fit and must not be compacted.
     assert_eq!(bp_1200_pl.ctrl_btn_size_for(true), 40.0);
@@ -532,9 +534,11 @@ fn taffy_layouts_across_three_viewports_osds_bezel_carousel_and_7_modals() {
                 .hit_regions
                 .iter()
                 .any(|h| h.target == HitTarget::OpenFile));
-            // All 4 effect cards in #bgAccordionPopover emit visible previews before hover (settings.js:2569)
+            // Electron mounts a live preview only for the active/hovered accordion card
+            // (settings.js `_mountAccordionPreview`). At rest just the selected effect's
+            // canvas is present; other cards show their procedural CSS gradient only.
             let previews: Vec<_> = mf.shader_slots.iter().filter(|s| s.is_preview).collect();
-            assert_eq!(previews.len(), 4);
+            assert_eq!(previews.len(), 1);
             assert!(previews
                 .iter()
                 .all(|p| p.rect.width >= 400.0 && p.rect.height >= 240.0));
@@ -697,7 +701,10 @@ fn golden_parity_welcome_controls_modals_playlist_and_overlays() {
         ..Default::default()
     };
     let ovf = ui.build_frame(&ov);
-    assert!(ovf.text_runs.iter().any(|t| t.text == "Recording"));
+    assert!(ovf
+        .text_runs
+        .iter()
+        .any(|t| t.text == "Burst Capturing"));
     assert!(ovf
         .text_runs
         .iter()
@@ -850,22 +857,18 @@ fn visual_parity_tasks_1_to_8() {
         .unwrap();
     assert_eq!((pl_svg.rect.width, pl_svg.rect.height), (20.0, 20.0));
 
-    // Regression: playlist-open must keep the playback secondary toggles mounted.
+    // Electron `controls.css:248-256`: playlist-open hides the secondary toggles.
     pb.playlist.open = true;
     let pbf_pl = ui.build_frame(&pb);
-    for visible in [
+    for hidden in [
         HitTarget::RepeatToggle,
         HitTarget::ShuffleToggle,
         HitTarget::AbLoopToggle,
         HitTarget::LockToggle,
+        HitTarget::BgSettingsToggle,
     ] {
-        assert!(pbf_pl.hit_regions.iter().any(|h| h.target == visible));
+        assert!(!pbf_pl.hit_regions.iter().any(|h| h.target == hidden));
     }
-    // BgSettingsToggle remains playback-only, so it is absent here regardless of the playlist.
-    assert!(!pbf_pl
-        .hit_regions
-        .iter()
-        .any(|h| h.target == HitTarget::BgSettingsToggle));
 
     // The secondary toggles still collapse at <=860px where the control bar cannot fit them.
     pb.viewport_w = 860.0;
@@ -890,14 +893,19 @@ fn visual_parity_tasks_1_to_8() {
         HitTarget::EqualizerButton,
         HitTarget::AudioTrackButton,
         HitTarget::SubtitlesButton,
-        HitTarget::RepeatToggle,
-        HitTarget::ShuffleToggle,
-        HitTarget::AbLoopToggle,
-        HitTarget::LockToggle,
         HitTarget::SettingsButton,
         HitTarget::FullscreenToggle,
     ] {
         assert!(pbf_tight.hit_regions.iter().any(|h| h.target == visible));
+    }
+    // Electron `controls.css:248-256`: secondary toggles are hidden while the drawer is open.
+    for hidden in [
+        HitTarget::RepeatToggle,
+        HitTarget::ShuffleToggle,
+        HitTarget::AbLoopToggle,
+        HitTarget::LockToggle,
+    ] {
+        assert!(!pbf_tight.hit_regions.iter().any(|h| h.target == hidden));
     }
     let fullscreen = pbf_tight
         .hit_regions
@@ -1662,7 +1670,7 @@ fn workstream_c_welcome_playlist_recording_preview_settings_and_toasts() {
     assert!(bg_empty
         .solid_rects
         .iter()
-        .any(|r| r.id == "bg-accordion-preview-Dither" && r.gradient.is_some()));
+        .any(|r| r.id == "bg-accordion-preview-Gridmotion" && r.gradient.is_some()));
     s.gridmotion_custom_pictures = vec!["C:/img1.png".into(), "C:/img2.png".into()];
     s.bg_settings_scroll_y = 260.0;
     let bg_pics = ui.build_frame(&s);
@@ -1780,10 +1788,7 @@ fn parity_fixes_1_to_7_ui_animations_previews_toasts_notices() {
         .iter()
         .filter(|slot| slot.is_preview)
         .collect();
-    assert_eq!(open_previews.len(), 4);
-    assert!(open_previews
-        .iter()
-        .any(|p| p.kind == WelcomeBackgroundKind::Particles && (p.opacity - 0.85).abs() < 1e-3));
+    assert_eq!(open_previews.len(), 1);
     assert!(open_previews
         .iter()
         .any(|p| p.kind == WelcomeBackgroundKind::Dither && (p.opacity - 1.0).abs() < 1e-3));
@@ -1803,6 +1808,13 @@ fn parity_fixes_1_to_7_ui_animations_previews_toasts_notices() {
         rev_particles > 0.01 && rev_particles < 0.99,
         "hovered card reveal should smoothly interpolate, got {rev_particles}"
     );
+    let hovered_frame = ui.build_frame(&s);
+    let hovered_previews: Vec<_> = hovered_frame
+        .shader_slots
+        .iter()
+        .filter(|slot| slot.is_preview)
+        .collect();
+    assert_eq!(hovered_previews.len(), 2, "selected + hovered cards mount previews");
 
     // Close popover: shader preview opacity must attenuate smoothly (< 0.85) instead of staying 1.0.
     s.bg_accordion_open = false;
@@ -1815,7 +1827,7 @@ fn parity_fixes_1_to_7_ui_animations_previews_toasts_notices() {
         .iter()
         .filter(|slot| slot.is_preview)
         .collect();
-    assert_eq!(closing_previews.len(), 4);
+    assert_eq!(closing_previews.len(), 2);
     assert!(closing_previews
         .iter()
         .all(|p| p.opacity < 0.85 && p.opacity > 0.0));
@@ -1988,7 +2000,8 @@ fn regression_hover_thumb_default_modal_accordion_and_titlebar_contrast() {
         .unwrap();
     assert!(min_hov.color[0] < 0.05 && min_hov.color[3] >= 0.45);
 
-    // 4. Narrow viewport #bgAccordionPopover centers preview vertically inside card_rect.
+    // 4. Narrow viewport #bgAccordionPopover pins the preview to the card top
+    //    (Electron `.bg-accordion-live-mount canvas { top: 0 }`, settings.css:1737).
     let narrow = UiState {
         viewport_w: 880.0,
         viewport_h: 720.0,
@@ -2009,9 +2022,355 @@ fn regression_hover_thumb_default_modal_accordion_and_titlebar_contrast() {
         .iter()
         .find(|sl| sl.id == "bg-preview-Dither")
         .unwrap();
-    let card_center_y = card.rect.y + card.rect.height * 0.5;
-    let slot_center_y = slot.rect.y + slot.rect.height * 0.5;
-    assert!((card_center_y - slot_center_y).abs() <= 1.5);
+    assert!(
+        (slot.rect.y - card.rect.y).abs() <= 2.0,
+        "accordion preview must be pinned to the card top"
+    );
+}
+
+#[test]
+fn item10_unlock_overlay_activity_hover_and_exact_geometry() {
+    let ui = HybridUi::new();
+    let mut s = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        welcome_active: false,
+        ..Default::default()
+    };
+    s.set_locked_ui(true);
+    assert!(ui.build_frame(&s).svg_quads.iter().all(|q| q.id != "unlock-icon"));
+
+    s.notify_activity();
+    for _ in 0..16 {
+        s.step_animations(1.0 / 60.0);
+    }
+    let shown = ui.build_frame(&s);
+    let bg = shown
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "unlock-overlay")
+        .unwrap();
+    assert_eq!(bg.rect.y, 54.0);
+    assert!((bg.rect.x + bg.rect.width - (1280.0 - 18.0)).abs() < 0.01);
+    assert!(shown
+        .svg_quads
+        .iter()
+        .any(|q| q.id == "unlock-icon" && q.rect.width == 18.0));
+    assert!(shown
+        .text_runs
+        .iter()
+        .any(|t| t.id == "unlock-label" && t.text == "Unlock"));
+
+    for _ in 0..100 {
+        s.step_animations(1.0 / 60.0);
+    }
+    assert!(s.anim.unlock_t > 0.9);
+    s.set_unlock_hovered(true);
+    for _ in 0..180 {
+        s.step_animations(1.0 / 60.0);
+    }
+    assert_eq!(s.anim.unlock_t, 1.0);
+    s.set_unlock_hovered(false);
+    for _ in 0..140 {
+        s.step_animations(1.0 / 60.0);
+    }
+    assert_eq!(s.anim.unlock_t, 0.0);
+    assert!(!ui
+        .build_frame(&s)
+        .hit_regions
+        .iter()
+        .any(|r| r.target == HitTarget::UnlockControls));
+
+    s.notify_activity();
+    s.step_animations(0.1);
+    let midway = ui.build_frame(&s);
+    let midway_bg = midway
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "unlock-overlay")
+        .unwrap();
+    assert!(midway_bg.color[3] > 0.0 && midway_bg.color[3] < 0.88);
+    assert!(midway_bg.rect.y < 54.0);
+    s.show_unlock_button = false;
+    s.step_animations(1.0 / 60.0);
+    assert_eq!(s.anim.unlock_t, 0.0);
+}
+
+#[test]
+fn item31_burst_pts_title_and_digit_flash() {
+    let ui = HybridUi::new();
+    let mut s = UiState {
+        welcome_active: false,
+        ..Default::default()
+    };
+    s.set_burst_capture(4, Some("PTS 123.45".into()));
+    let initial = ui.build_frame(&s);
+    assert!(initial
+        .text_runs
+        .iter()
+        .any(|t| t.id == "recording-burst-title" && t.text == "Burst Capturing"));
+    assert!(initial
+        .text_runs
+        .iter()
+        .any(|t| t.id == "recording-burst-pts" && t.text == "(PTS 123.45)"));
+    let initial_count = initial
+        .text_runs
+        .iter()
+        .find(|t| t.id == "recording-burst-count-flash")
+        .unwrap();
+    assert!(initial_count.color[1] < 0.4, "{initial_count:?} timer={}", s.anim.recording_digit_t);
+    s.step_animations(0.05);
+    let flashing = ui.build_frame(&s);
+    assert!(
+        flashing
+            .text_runs
+            .iter()
+            .find(|t| t.id == "recording-burst-count")
+            .unwrap()
+            .font_size_px
+            > 11.5,
+    );
+    // Step past both the 180ms digit flash and the 300ms pill entrance so
+    // scale/font-size settle back to their resting values.
+    for _ in 0..24 {
+        s.step_animations(1.0 / 60.0);
+    }
+    assert_eq!(s.anim.recording_digit_t, 0.0);
+    let settled = ui.build_frame(&s);
+    assert_eq!(
+        settled
+            .text_runs
+            .iter()
+            .find(|t| t.id == "recording-burst-count")
+            .unwrap()
+            .font_size_px,
+        11.5
+    );
+
+    s.set_burst_capture(4, Some("PTS 123.45".into()));
+    assert_eq!(s.anim.recording_digit_t, 0.0);
+    s.set_burst_capture(9, None);
+    assert!(s.anim.recording_digit_t > 0.0);
+    assert!(!ui
+        .build_frame(&s)
+        .text_runs
+        .iter()
+        .any(|t| t.id == "recording-burst-pts"));
+}
+
+#[test]
+fn item32_clip_stop_save_morph_hold_and_exit() {
+    let ui = HybridUi::new();
+    let mut s = UiState {
+        welcome_active: false,
+        ..Default::default()
+    };
+    s.begin_clip_stop_save(42);
+    assert_eq!(s.recording_indicator, RecordingIndicatorMode::ClipSaving);
+    let start = ui.build_frame(&s);
+    let stop = start
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "recording-stop-btn-bg")
+        .unwrap();
+    assert!(stop.color[0] > 0.7);
+    let square = start
+        .svg_quads
+        .iter()
+        .find(|q| q.id == "recording-stop-square")
+        .unwrap();
+    assert_eq!(square.tint_rgba[3], 255);
+
+    for _ in 0..25 {
+        s.step_animations(1.0 / 60.0);
+    }
+    let morphed = ui.build_frame(&s);
+    let stop = morphed
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "recording-stop-btn-bg")
+        .unwrap();
+    assert!(stop.color[1] > stop.color[0] * 2.0);
+    let folder = morphed
+        .svg_quads
+        .iter()
+        .find(|q| q.id == "recording-stop-folder")
+        .unwrap();
+    assert_eq!(folder.tint_rgba[3], 255);
+    assert_eq!(folder.rotation_deg, 0.0);
+    assert!(s.recording_indicator == RecordingIndicatorMode::ClipSaving);
+
+    for _ in 0..36 {
+        s.step_animations(1.0 / 60.0);
+    }
+    assert!(s.anim.clip_exit_t > 0.0);
+    for _ in 0..22 {
+        s.step_animations(1.0 / 60.0);
+    }
+    assert_eq!(s.recording_indicator, RecordingIndicatorMode::Hidden);
+}
+
+#[test]
+fn item39_error_toast_actions_close_and_item40_updating_spinner() {
+    let ui = HybridUi::new();
+    let mut s = UiState {
+        welcome_active: false,
+        ..Default::default()
+    };
+    s.push_toast(
+        ToastItem::new(77, ToastKind::Error, "Network failed").with_actions([
+            ToastAction::new("retry", "Retry"),
+            ToastAction::new("settings", "Settings"),
+            ToastAction::new("ignored", "Ignored"),
+        ]),
+    );
+    assert_eq!(s.toasts[0].actions.len(), 2);
+    let error = ui.build_frame(&s);
+    assert!(error
+        .svg_quads
+        .iter()
+        .any(|q| q.id == "toast-close-77" && q.svg == SvgId::ToastErrorClose));
+    for idx in 0..2 {
+        assert!(error
+            .hit_regions
+            .iter()
+            .any(|r| r.target == HitTarget::ToastAction(77, idx)));
+        assert!(error
+            .text_runs
+            .iter()
+            .any(|t| t.id == format!("toast-action-label-77-{idx}")));
+    }
+    assert!(!error
+        .hit_regions
+        .iter()
+        .any(|r| r.target == HitTarget::ToastAction(77, 2)));
+    assert!(!error
+        .hit_regions
+        .iter()
+        .any(|r| r.target == HitTarget::ToastDismiss(77) && r.rect.width > 22.0));
+
+    s.push_toast(ToastItem {
+        id: 88,
+        kind: ToastKind::UpdateAvailable,
+        message: "yt-dlp update".into(),
+        downloading: true,
+        ..Default::default()
+    });
+    let updating = ui.build_frame(&s);
+    assert!(updating
+        .solid_rects
+        .iter()
+        .any(|r| r.id == "toast-spinner-88"));
+    assert!(updating
+        .text_runs
+        .iter()
+        .any(|t| t.id == "toast-update-lbl-88" && t.text == "Updating..."));
+    let head = updating
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "toast-spinner-head-88")
+        .unwrap()
+        .rect;
+    s.step_animations(0.1);
+    let moved = ui.build_frame(&s);
+    assert_ne!(
+        moved
+            .solid_rects
+            .iter()
+            .find(|r| r.id == "toast-spinner-head-88")
+            .unwrap()
+            .rect,
+        head
+    );
+}
+
+#[test]
+fn item42_43_44_21_controls_progress_dynamic_time_and_audio_quality() {
+    use hybrid_ui::state::DropdownKind;
+
+    let ui = HybridUi::new();
+    let mut s = UiState {
+        welcome_active: false,
+        is_youtube: true,
+        youtube_quality_label: "audio".into(),
+        youtube_quality_options: vec!["auto".into(), "audio".into(), "1080p".into()],
+        duration_secs: 100.0,
+        buffered_secs: 80.0,
+        ..Default::default()
+    };
+    s.step_animations(0.1);
+    s.step_animations(0.1);
+    let short = ui.build_frame(&s);
+    let short_time = short
+        .text_runs
+        .iter()
+        .find(|t| t.id == "time-display")
+        .unwrap();
+    s.current_secs = 3600.0;
+    s.duration_secs = 7200.0;
+    s.step_animations(0.1);
+    let long = ui.build_frame(&s);
+    let long_time = long
+        .text_runs
+        .iter()
+        .find(|t| t.id == "time-display")
+        .unwrap();
+    assert!(long_time.rect.width > short_time.rect.width);
+    assert_ne!(short_time.rect.width, 110.0);
+    assert!(long
+        .text_runs
+        .iter()
+        .any(|t| t.id == "btnYoutubeQuality-label" && t.text == "Audio only"));
+    s.active_dropdown = Some(DropdownKind::YoutubeQuality);
+    assert!(ui
+        .build_frame(&s)
+        .text_runs
+        .iter()
+        .any(|t| t.id == "dropdown-opt-lbl-1" && t.text == "Audio only"));
+    s.active_dropdown = None;
+
+    s.duration_secs = 100.0;
+    s.current_secs = 10.0;
+    s.step_animations(0.1);
+    s.current_secs = 20.0;
+    s.step_animations(0.01);
+    let fill_mid = s.anim.progress_fill_ratio;
+    assert!(fill_mid > 0.10 && fill_mid < 0.20, "fill_mid={fill_mid}");
+    for _ in 0..5 {
+        s.step_animations(0.01);
+    }
+    assert!((s.anim.progress_fill_ratio - 0.20).abs() < 1e-5);
+    s.current_secs = 80.0;
+    s.step_animations(0.01);
+    assert!((s.anim.progress_fill_ratio - 0.80).abs() < 1e-5);
+
+    s.auto_hide_controls = true;
+    s.anim.controls_t = 1.0;
+    let full = ui.build_frame(&s);
+    let full_bar = full
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "controls-bar-backdrop")
+        .unwrap();
+    let base_y = full_bar.rect.y;
+    s.anim.controls_t = 0.5;
+    let mid = ui.build_frame(&s);
+    let mid_bar = mid
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "controls-bar-backdrop")
+        .unwrap();
+    let expected_y = base_y + 8.0 * (1.0 - s.anim.controls_t);
+    assert!((mid_bar.rect.y - expected_y).abs() < 0.01);
+    s.anim.controls_t = 1.0;
+    for _ in 0..3 {
+        s.step_animations(0.1);
+    }
+    assert!(s.anim.controls_t > 0.0 && s.anim.controls_t < 0.2);
+    for _ in 0..5 {
+        s.step_animations(0.1);
+    }
+    assert_eq!(s.anim.controls_t, 0.0);
 }
 
 #[test]
@@ -2095,5 +2454,550 @@ fn ab_loop_badge_pulses_opacity_without_scaling_or_shifting_text() {
             (peak_label.color[3] - 0.6).abs() < 0.01,
             "the label should fade with the pill ({ab_loop:?})"
         );
+    }
+}
+
+#[test]
+fn screenshot_capture_delete_and_restore_animation_parity_with_electron() {
+    use hybrid_ui::motion::{evaluate_keyframe, KeyframeId, MotionProfile};
+    use hybrid_ui::primitives::HitTarget;
+    use hybrid_ui::state::{CarouselMode, UiState};
+    use hybrid_ui::HybridUi;
+
+    let ui = HybridUi::new();
+
+    // 1. PreviewDeletePop keyframe matches CSS @keyframes previewDeletePop exactly
+    let del_0 = evaluate_keyframe(KeyframeId::PreviewDeletePop, 0.0, MotionProfile::Balanced);
+    assert!((del_0.scale_x - 1.0).abs() < 1e-4);
+    assert!((del_0.rotate_deg - 0.0).abs() < 1e-4);
+    assert!((del_0.opacity - 1.0).abs() < 1e-4);
+
+    let del_30 = evaluate_keyframe(KeyframeId::PreviewDeletePop, 0.30, MotionProfile::Balanced);
+    assert!((del_30.scale_x - 1.04).abs() < 1e-3);
+    assert!((del_30.rotate_deg - (-1.0)).abs() < 1e-3);
+    assert!((del_30.opacity - 1.0).abs() < 1e-3);
+    assert!((del_30.glow - 0.15).abs() < 1e-3);
+
+    let del_100 = evaluate_keyframe(KeyframeId::PreviewDeletePop, 1.0, MotionProfile::Balanced);
+    assert!((del_100.scale_x - 0.75).abs() < 1e-3);
+    assert!((del_100.rotate_deg - 2.0).abs() < 1e-3);
+    assert!((del_100.translate_y - 24.0).abs() < 1e-3);
+    assert!((del_100.opacity - 0.0).abs() < 1e-3);
+    assert!((del_100.glow - (-0.3)).abs() < 1e-3);
+
+    // 2. PreviewRestorePop keyframe matches CSS @keyframes previewRestorePop exactly
+    let res_0 = evaluate_keyframe(KeyframeId::PreviewRestorePop, 0.0, MotionProfile::Balanced);
+    assert!((res_0.scale_x - 0.85).abs() < 1e-3);
+    assert!((res_0.translate_y - 10.0).abs() < 1e-3);
+    assert!((res_0.opacity - 0.0).abs() < 1e-3);
+
+    let res_70 = evaluate_keyframe(KeyframeId::PreviewRestorePop, 0.70, MotionProfile::Balanced);
+    assert!((res_70.scale_x - 1.02).abs() < 1e-3);
+    assert!((res_70.translate_y - (-2.0)).abs() < 1e-3);
+    assert!((res_70.opacity - 1.0).abs() < 1e-3);
+
+    let res_100 = evaluate_keyframe(KeyframeId::PreviewRestorePop, 1.0, MotionProfile::Balanced);
+    assert!((res_100.scale_x - 1.0).abs() < 1e-3);
+    assert!((res_100.translate_y - 0.0).abs() < 1e-3);
+    assert!((res_100.opacity - 1.0).abs() < 1e-3);
+
+    // 3. BadgePopIn matches CSS @keyframes badgePopIn: scale(0.85) -> 1.0, opacity: 0 -> 1
+    let b_0 = evaluate_keyframe(KeyframeId::BadgePopIn, 0.0, MotionProfile::Balanced);
+    assert!((b_0.scale_x - 0.85).abs() < 1e-3);
+    assert!((b_0.opacity - 0.0).abs() < 1e-3);
+    let b_100 = evaluate_keyframe(KeyframeId::BadgePopIn, 1.0, MotionProfile::Balanced);
+    assert!((b_100.scale_x - 1.0).abs() < 1e-3);
+    assert!((b_100.opacity - 1.0).abs() < 1e-3);
+
+    // 4. ScreenshotNoticeIn matches CSS @keyframes screenshotNoticeIn: translateY(-8px) scale(0.94) -> 1.0
+    let n_0 = evaluate_keyframe(KeyframeId::ScreenshotNoticeIn, 0.0, MotionProfile::Balanced);
+    assert!((n_0.translate_y - (-8.0)).abs() < 1e-3);
+    assert!((n_0.scale_x - 0.94).abs() < 1e-3);
+    assert!((n_0.opacity - 0.0).abs() < 1e-3);
+    let n_100 = evaluate_keyframe(KeyframeId::ScreenshotNoticeIn, 1.0, MotionProfile::Balanced);
+    assert!((n_100.translate_y - 0.0).abs() < 1e-3);
+    assert!((n_100.scale_x - 1.0).abs() < 1e-3);
+    assert!((n_100.opacity - 1.0).abs() < 1e-3);
+
+    // 5. Visual Styling: SinglePreview deleting card has red border (2px) and red glow
+    let mut s = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        carousel_mode: CarouselMode::SinglePreview,
+        screenshot_badge: Some(("Deleted".into(), true)),
+        ..Default::default()
+    };
+    s.anim.screenshot_deleting = true;
+    s.anim.screenshot_t = 0.0;
+    let del_frame = ui.build_frame(&s);
+    let del_card = del_frame
+        .glass_panels
+        .iter()
+        .find(|g| g.id == "screenshot-preview")
+        .expect("screenshot-preview glass");
+    assert_eq!(del_card.glass.border_width, 2.0);
+    assert_eq!(
+        del_card.glass.border_color_0,
+        [1.0, 77.0 / 255.0, 77.0 / 255.0, 1.0]
+    );
+    assert_eq!(
+        del_card.glass.shadow_color,
+        [1.0, 77.0 / 255.0, 77.0 / 255.0, 0.4]
+    );
+
+    // 6. Visual Styling: SinglePreview restored card has green border (2px) and green glow
+    s.anim.screenshot_deleting = false;
+    s.screenshot_badge = Some(("Restored".into(), false));
+    s.anim.screenshot_t = 1.0;
+    let res_frame = ui.build_frame(&s);
+    let res_card = res_frame
+        .glass_panels
+        .iter()
+        .find(|g| g.id == "screenshot-preview")
+        .expect("screenshot-preview glass");
+    assert_eq!(res_card.glass.border_width, 2.0);
+    assert_eq!(
+        res_card.glass.border_color_0,
+        [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 1.0]
+    );
+    assert_eq!(
+        res_card.glass.shadow_color,
+        [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 0.35]
+    );
+
+    // 7. Visual Styling: Normal preview has rgba(18, 18, 18, 0.96) background and 1px white border
+    s.screenshot_badge = None;
+    s.anim.screenshot_t = 1.0;
+    let normal_frame = ui.build_frame(&s);
+    let normal_card = normal_frame
+        .glass_panels
+        .iter()
+        .find(|g| g.id == "screenshot-preview")
+        .expect("screenshot-preview glass");
+    assert_eq!(normal_card.glass.border_width, 1.0);
+    assert_eq!(
+        normal_card.glass.fill_color_0,
+        [18.0 / 255.0, 18.0 / 255.0, 18.0 / 255.0, 0.96]
+    );
+    assert_eq!(
+        normal_card.glass.outer_ring_color,
+        [1.0, 1.0, 1.0, 0.18]
+    );
+
+    // 8. Hover state: hovering single preview scales by 1.03; card radius is 12px, img is 8px
+    assert_eq!(normal_card.glass.corner_radii, [12.0; 4]);
+    assert_eq!(
+        normal_frame
+            .image_slots
+            .iter()
+            .find(|i| i.id == "screenshot-preview-img")
+            .unwrap()
+            .corner_radius,
+        8.0
+    );
+    s.hovered_target = Some(HitTarget::SinglePreviewOpenFolder);
+    let hover_frame = ui.build_frame(&s);
+    let hover_card = hover_frame
+        .glass_panels
+        .iter()
+        .find(|g| g.id == "screenshot-preview")
+        .expect("hover screenshot-preview");
+    assert!((hover_card.glass.width - 260.0 * 1.03).abs() < 1.0);
+
+    // 8b. Carousel mode: card radius is 12px, img is 8px, and hovering scales by 1.02
+    let car_s = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        carousel_mode: CarouselMode::DeleteCarousel,
+        carousel_total: 2,
+        carousel_index: 0,
+        hovered_target: Some(HitTarget::CarouselNext),
+        ..Default::default()
+    };
+    let car_frame = ui.build_frame(&car_s);
+    let car_card = car_frame
+        .glass_panels
+        .iter()
+        .find(|g| g.id == "screenshot-carousel")
+        .expect("carousel card");
+    assert_eq!(car_card.glass.corner_radii, [12.0; 4]);
+    assert!((car_card.glass.width - 260.0 * 1.02).abs() < 1.0);
+    assert_eq!(
+        car_frame
+            .image_slots
+            .iter()
+            .find(|i| i.id == "screenshot-carousel-img")
+            .unwrap()
+            .corner_radius,
+        8.0
+    );
+
+    // 9. State Lifecycle: Single screenshot capture entrance (0.3s) -> hold (1.8s) -> exit .hiding (0.3s) -> Hidden
+    let mut live_s = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        carousel_mode: CarouselMode::SinglePreview,
+        ..Default::default()
+    };
+    live_s.anim.trigger_screenshot_in(1.8);
+    assert_eq!(live_s.anim.screenshot_t, 0.0);
+    assert_eq!(live_s.anim.screenshot_ttl_secs, 1.8);
+    assert!(!live_s.anim.screenshot_hiding);
+
+    // Step 0.3s in 0.05s increments: entrance animation settles to 1.0
+    for _ in 0..6 {
+        live_s.step_animations(0.05);
+    }
+    assert!((live_s.anim.screenshot_t - 1.0).abs() < 1e-4);
+    assert!(live_s.anim.screenshot_ttl_secs > 1.4);
+    assert_eq!(live_s.carousel_mode, CarouselMode::SinglePreview);
+
+    // Step remaining hold time (1.55s in 0.05s increments): triggers screenshot_hiding = true
+    for _ in 0..31 {
+        live_s.step_animations(0.05);
+    }
+    assert_eq!(live_s.anim.screenshot_ttl_secs, 0.0);
+    assert!(live_s.anim.screenshot_hiding);
+    assert_eq!(live_s.carousel_mode, CarouselMode::SinglePreview);
+
+    // Step mid-hiding (0.15s in 0.05s increments): card is still visible, exit_t interpolated
+    for _ in 0..3 {
+        live_s.step_animations(0.05);
+    }
+    assert!((live_s.anim.screenshot_exit_t - 0.50).abs() < 1e-2);
+    assert_eq!(live_s.carousel_mode, CarouselMode::SinglePreview);
+
+    // Step remaining exit time (0.20s in 0.05s increments): card is removed and hidden
+    for _ in 0..4 {
+        live_s.step_animations(0.05);
+    }
+    assert_eq!(live_s.carousel_mode, CarouselMode::Hidden);
+    assert!(!live_s.anim.screenshot_hiding);
+
+    // 10. State Lifecycle: Delete screenshot dismisses within 0.45s
+    live_s.carousel_mode = CarouselMode::SinglePreview;
+    live_s.screenshot_badge = Some(("Deleted".into(), true));
+    live_s.anim.trigger_screenshot_delete();
+    assert!(live_s.anim.screenshot_deleting);
+    assert_eq!(live_s.anim.screenshot_t, 0.0);
+    assert_eq!(live_s.anim.screenshot_ttl_secs, 0.45);
+
+    for _ in 0..10 {
+        live_s.step_animations(0.05);
+    }
+    assert_eq!(live_s.carousel_mode, CarouselMode::Hidden);
+    assert!(!live_s.anim.screenshot_deleting);
+
+    // 11. State Lifecycle: Notice pill enters (0.22s) -> holds (1.8s) -> exits .hiding (0.20s) -> None
+    live_s.screenshot_notice = Some("No screenshots to delete".into());
+    live_s.anim.trigger_screenshot_notice();
+    assert_eq!(live_s.anim.screenshot_notice_t, 0.0);
+    assert_eq!(live_s.anim.screenshot_notice_ttl_secs, 1.8);
+    assert!(!live_s.anim.screenshot_notice_hiding);
+
+    for _ in 0..5 {
+        live_s.step_animations(0.05);
+    }
+    assert!((live_s.anim.screenshot_notice_t - 1.0).abs() < 1e-4);
+    assert!(live_s.screenshot_notice.is_some());
+
+    for _ in 0..32 {
+        live_s.step_animations(0.05);
+    }
+    assert!(live_s.anim.screenshot_notice_hiding);
+
+    for _ in 0..5 {
+        live_s.step_animations(0.05);
+    }
+    assert_eq!(live_s.screenshot_notice, None);
+    assert!(!live_s.anim.screenshot_notice_hiding);
+
+    // 12. Carousel Mode: Delete pop styling, overlays suppressed, and lifecycle
+    let mut car_del_s = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        carousel_mode: CarouselMode::DeleteCarousel,
+        carousel_total: 3,
+        carousel_index: 2,
+        ..Default::default()
+    };
+    car_del_s.screenshot_badge = Some(("Deleted".into(), true));
+    car_del_s.anim.trigger_screenshot_delete();
+    let car_del_frame = ui.build_frame(&car_del_s);
+    let car_del_card = car_del_frame
+        .glass_panels
+        .iter()
+        .find(|g| g.id == "screenshot-carousel")
+        .expect("carousel card");
+    assert_eq!(car_del_card.glass.border_width, 2.0);
+    assert_eq!(
+        car_del_card.glass.border_color_0,
+        [1.0, 77.0 / 255.0, 77.0 / 255.0, 1.0]
+    );
+    assert_eq!(
+        car_del_card.glass.shadow_color,
+        [1.0, 77.0 / 255.0, 77.0 / 255.0, 0.4]
+    );
+    // Overlays suppressed during delete animation
+    assert!(!car_del_frame.hit_regions.iter().any(|h| matches!(
+        h.target,
+        HitTarget::CarouselPrev
+            | HitTarget::CarouselNext
+            | HitTarget::CarouselConfirm
+            | HitTarget::CarouselClose
+    )));
+    // Badge shows "DELETED" with red styling
+    let car_badge_text = car_del_frame
+        .text_runs
+        .iter()
+        .find(|t| t.id == "carousel-badge")
+        .expect("carousel-badge");
+    assert_eq!(car_badge_text.text, "DELETED");
+    // Step 0.45s to verify dismissal
+    for _ in 0..10 {
+        car_del_s.step_animations(0.05);
+    }
+    assert_eq!(car_del_s.carousel_mode, CarouselMode::Hidden);
+    assert!(!car_del_s.anim.screenshot_deleting);
+
+    // 13. Carousel Mode: Restore pop styling, overlays suppressed, and lifecycle
+    let mut car_res_s = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        carousel_mode: CarouselMode::RestoreCarousel,
+        carousel_total: 3,
+        carousel_index: 2,
+        ..Default::default()
+    };
+    car_res_s.screenshot_badge = Some(("Restored".into(), false));
+    car_res_s.anim.trigger_screenshot_in(0.40);
+    let car_res_frame = ui.build_frame(&car_res_s);
+    let car_res_card = car_res_frame
+        .glass_panels
+        .iter()
+        .find(|g| g.id == "screenshot-carousel")
+        .expect("carousel card");
+    assert_eq!(car_res_card.glass.border_width, 2.0);
+    assert_eq!(
+        car_res_card.glass.border_color_0,
+        [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 1.0]
+    );
+    // At t=0.0 of PreviewRestorePop, opacity is 0.0, so subtree scales shadow alpha to 0.0
+    assert_eq!(
+        car_res_card.glass.shadow_color,
+        [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 0.0]
+    );
+    assert_eq!(car_res_card.glass.opacity, 0.0);
+    // When settled at t=1.0, opacity is 1.0 and green glow is full 0.35
+    // (Electron `main.css:1139` — `.screenshot-preview.restoring` box-shadow alpha).
+    car_res_s.anim.screenshot_t = 1.0;
+    let car_res_settled = ui.build_frame(&car_res_s);
+    let car_res_card_settled = car_res_settled
+        .glass_panels
+        .iter()
+        .find(|g| g.id == "screenshot-carousel")
+        .expect("carousel card");
+    assert_eq!(
+        car_res_card_settled.glass.shadow_color,
+        [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 0.35]
+    );
+    assert_eq!(car_res_card_settled.glass.opacity, 1.0);
+    car_res_s.anim.screenshot_t = 0.0;
+    assert!(!car_res_frame.hit_regions.iter().any(|h| matches!(
+        h.target,
+        HitTarget::CarouselPrev
+            | HitTarget::CarouselNext
+            | HitTarget::CarouselConfirm
+            | HitTarget::CarouselClose
+    )));
+    let car_res_badge = car_res_frame
+        .text_runs
+        .iter()
+        .find(|t| t.id == "carousel-badge")
+        .expect("carousel-badge");
+    assert_eq!(car_res_badge.text, "RESTORED");
+    // Step 0.40s in 0.05s increments: settles restore pop and triggers hiding
+    for _ in 0..8 {
+        car_res_s.step_animations(0.05);
+    }
+    assert!(car_res_s.anim.screenshot_hiding);
+    // Step 0.30s hiding exit transition: cleanly hides
+    for _ in 0..7 {
+        car_res_s.step_animations(0.05);
+    }
+    assert_eq!(car_res_s.carousel_mode, CarouselMode::Hidden);
+
+    // 14. Screenshot notice exact styling parity
+    let not_s = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        screenshot_notice: Some("No screenshots to delete".into()),
+        ..Default::default()
+    };
+    let not_frame = ui.build_frame(&not_s);
+    let not_rect = not_frame
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "screenshot-notice")
+        .expect("screenshot-notice rect");
+    assert_eq!(not_rect.color, [14.0 / 255.0, 16.0 / 255.0, 22.0 / 255.0, 0.85]);
+    assert_eq!(not_rect.border_color, [1.0, 1.0, 1.0, 0.16]);
+    let not_text = not_frame
+        .text_runs
+        .iter()
+        .find(|t| t.id == "screenshot-notice-text")
+        .expect("screenshot-notice text");
+    assert_eq!(not_text.color, [1.0, 1.0, 1.0, 0.95]);
+}
+
+/// Emits numeric keyframe samples for the Python parity harness and verifies that
+/// rotation + brightness are applied to every visible primitive during delete.
+#[test]
+fn screenshot_delete_keyframe_samples_and_subtree_rotation_parity() {
+    // Machine-readable lines consumed by qa/verify_screenshot_animation.py
+    for t in [0.0_f32, 0.15, 0.3, 0.45, 0.6, 0.85, 1.0] {
+        for (name, id) in [
+            ("DELETE", KeyframeId::PreviewDeletePop),
+            ("RESTORE", KeyframeId::PreviewRestorePop),
+        ] {
+            let k = evaluate_keyframe(id, t, MotionProfile::Balanced);
+            println!(
+                "KFSAMPLE {} t={:.2} scale={:.6} rotate={:.6} tx={:.6} ty={:.6} opacity={:.6} brightness={:.6}",
+                name, t, k.scale_x, k.rotate_deg, k.translate_x, k.translate_y, k.opacity, k.brightness
+            );
+        }
+    }
+
+    let ui = HybridUi::new();
+    let mut s = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        carousel_mode: CarouselMode::SinglePreview,
+        screenshot_badge: Some(("Deleted".into(), true)),
+        ..Default::default()
+    };
+    s.anim.trigger_screenshot_delete();
+
+    // Applied (post-transform) geometry for comparison with real Electron
+    // computed `transform` matrices (CSS scales the translation).
+    for t_applied in [0.0_f32, 0.15, 0.3, 0.45, 0.6, 0.85, 1.0] {
+        s.anim.screenshot_t = t_applied;
+        let af = ui.build_frame(&s);
+        let ai = af
+            .image_slots
+            .iter()
+            .find(|i| i.id == "screenshot-preview-img")
+            .expect("screenshot image");
+        println!(
+            "APPLIED t={:.2} x={:.4} y={:.4} w={:.4} h={:.4} rotate={:.6} brightness={:.6} opacity={:.6}",
+            t_applied, ai.rect.x, ai.rect.y, ai.rect.width, ai.rect.height,
+            ai.rotation_deg, ai.brightness, ai.opacity
+        );
+    }
+
+    // Mid delete (t ~ 0.15): brighten + tilt phase.
+    s.anim.screenshot_t = 0.15;
+    let mid = ui.build_frame(&s);
+    let card = mid
+        .glass_panels
+        .iter()
+        .find(|g| g.id == "screenshot-preview")
+        .expect("screenshot-preview glass");
+    assert!(card.glass.rotation_deg.abs() > 0.1, "glass card must tilt");
+    assert!(card.glass.fill_color_0[0] > 18.0 / 255.0, "glass must brighten");
+    let img = mid
+        .image_slots
+        .iter()
+        .find(|i| i.id == "screenshot-preview-img")
+        .expect("screenshot image");
+    assert!(img.rotation_deg.abs() > 0.1, "image must tilt");
+    assert!(img.brightness > 1.0, "image must brighten");
+    let badge_text = mid
+        .text_runs
+        .iter()
+        .find(|t| t.id == "screenshot-preview-badge-text")
+        .expect("badge text");
+    assert!(badge_text.rotation_deg.abs() > 0.1, "text must tilt");
+    let badge_solid = mid
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "screenshot-preview-badge-bg")
+        .expect("badge bg");
+    assert!(badge_solid.rotation_deg.abs() > 0.1, "badge bg must tilt");
+
+    // Electron carousel has no visible confirm pill.
+    let mut carousel = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        carousel_mode: CarouselMode::DeleteCarousel,
+        ..Default::default()
+    };
+    carousel.anim.screenshot_t = 1.0;
+    let cframe = ui.build_frame(&carousel);
+    assert!(!cframe
+        .solid_rects
+        .iter()
+        .any(|r| r.id.starts_with("carousel-confirm")), "Electron carousel has no confirm pill");
+    assert!(!cframe
+        .text_runs
+        .iter()
+        .any(|t| t.id.starts_with("carousel-confirm")), "Electron carousel has no confirm label");
+}
+
+/// Guards the CSS-equivalent animations wired from the previously dormant keyframes.
+#[test]
+fn dormant_keyframes_are_now_driven_in_the_renderer() {
+    use hybrid_ui::state::RecordingIndicatorMode;
+    let ui = HybridUi::new();
+
+    // Recording pill entrance (recordingPillIn).
+    let mut s = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        welcome_active: false,
+        recording_indicator: RecordingIndicatorMode::BurstActive { count: 1 },
+        ..Default::default()
+    };
+    s.anim.recording_pill_t = 0.3;
+    let f = ui.build_frame(&s);
+    let pill = f.glass_panels.iter().find(|g| g.id == "recording-burst-pill").unwrap();
+    assert!(pill.glass.opacity < 1.0, "recording pill must fade in");
+
+    // Toast pulse dot (pulseToastDot).
+    let mut tstate = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        ..Default::default()
+    };
+    tstate.push_toast(ToastItem::new(
+        1,
+        ToastKind::UpdateAvailable,
+        "Update available",
+    ));
+    tstate.anim.elapsed_secs = 1.0; // 50% of the 2s pulse
+    let tf = ui.build_frame(&tstate);
+    let dot = tf.solid_rects.iter().find(|r| r.id.starts_with("toast-pulse-dot")).unwrap();
+    assert!(dot.color[3] < 1.0, "toast pulse dot must pulse");
+
+    // Welcome entrance (welcomeTitlebarIn / welcomeControlIn).
+    let mut w = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        welcome_active: true,
+        ..Default::default()
+    };
+    w.anim.welcome_t = 0.5;
+    let wf = ui.build_frame(&w);
+    let btn = wf
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "btnOpenFile-bg")
+        .unwrap();
+    assert!(btn.color[3] < 1.0, "welcome controls must fade in");
+
+    // Shadow tokens exist for all three themes.
+    for m in [ThemeMode::Dark, ThemeMode::Oled, ThemeMode::Light] {
+        let tok = ThemeTokens::for_mode(m);
+        assert!(tok.shadow_sm[3] > 0.0 && tok.shadow_lg[3] > tok.shadow_sm[3]);
     }
 }

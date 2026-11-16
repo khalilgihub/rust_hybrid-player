@@ -53,7 +53,8 @@ use hybrid_ui::motion::MotionProfile;
 use hybrid_ui::primitives::HitTarget;
 use hybrid_ui::state::{
     AbLoopState, BgControlInputType, CarouselMode, ColorPickerTarget, DropdownKind, ModalId,
-    RecordingIndicatorMode, RepeatMode as UiRepeatMode, ToastItem, ToastKind, TrackOption, UiState,
+    RecordingIndicatorMode, RepeatMode as UiRepeatMode, ToastAction, ToastItem, ToastKind,
+    TrackOption, UiState, WindowMaximizeState,
     BG_CONTROLS_CATALOG, SPEED_PRESETS,
 };
 use hybrid_win32_shell::{
@@ -98,7 +99,9 @@ pub enum BridgeAsyncMsg {
         result: Result<Box<YoutubeVideoInfo>, String>,
     },
     YoutubePlaylistReady {
-        entries: Vec<String>,
+        request_id: u64,
+        source_url: String,
+        entries: Vec<hybrid_media_services::ytdlp::YoutubePlaylistEntry>,
     },
     YtdlpUpdateChecked(Result<UpdateCheckResult, String>),
     YtdlpBackgroundUpdateChecked(UpdateCheckResult),
@@ -131,6 +134,17 @@ pub enum BridgeAsyncMsg {
     },
     ScreenshotImageFailed {
         key: String,
+    },
+    PausedFrameCaptured {
+        session_id: u64,
+        result: Result<PathBuf, String>,
+    },
+    PausedFrameDecoded {
+        session_id: u64,
+        generation: u64,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
     },
     Toast {
         kind: ToastKind,
@@ -231,6 +245,14 @@ pub struct MediaBridge {
     pub focused_input: Option<FocusedTextField>,
     pub is_dragging_progress: bool,
     pub quit_requested: bool,
+    pub loading_pending: bool,
+    pub loading_started_at: Option<Instant>,
+    pub loading_failsafe_at: Option<Instant>,
+    pub loading_complete_at: Option<Instant>,
+    pub paused_by_offline: bool,
+    pub pending_network_confirmation: Option<String>,
+    pub youtube_playlist_request_id: u64,
+    pub active_youtube_playlist_url: Option<String>,
 
     // Decoded thumbnail & screenshot RGBA caches + GridMotion custom pictures
     decoded_seek_thumbs: HashMap<String, (u32, u32, Vec<u8>)>,
@@ -242,6 +264,14 @@ pub struct MediaBridge {
     pub gridmotion_custom_pictures: Vec<String>,
     pub gridmotion_pictures_gen: u64,
     pub gridmotion_zoom_save_deadline: Option<Instant>,
+    pub sub_delay_persist_deadline: Option<Instant>,
+    pub last_visible_playlist_index: isize,
+    pub paused_frame_capture_in_flight: bool,
+    pub paused_frame_capture_at: Option<Instant>,
+    pub paused_frame_data: Option<(u32, u32, Vec<u8>)>,
+    pub pending_fullscreen_toggle: bool,
+    pub pending_fullscreen_exit: bool,
+    pub pending_mpv_click_deadline: Option<Instant>,
 }
 
 impl MediaBridge {
@@ -313,6 +343,14 @@ impl MediaBridge {
             focused_input: None,
             is_dragging_progress: false,
             quit_requested: false,
+            loading_pending: false,
+            loading_started_at: None,
+            loading_failsafe_at: None,
+            loading_complete_at: None,
+            paused_by_offline: false,
+            pending_network_confirmation: None,
+            youtube_playlist_request_id: 0,
+            active_youtube_playlist_url: None,
             decoded_seek_thumbs: HashMap::new(),
             seek_thumb_order: VecDeque::new(),
             pending_seek_thumbs: HashSet::new(),
@@ -322,6 +360,14 @@ impl MediaBridge {
             gridmotion_custom_pictures: Vec::new(),
             gridmotion_pictures_gen: 0,
             gridmotion_zoom_save_deadline: None,
+            sub_delay_persist_deadline: None,
+            last_visible_playlist_index: -1,
+            paused_frame_capture_in_flight: false,
+            paused_frame_capture_at: None,
+            paused_frame_data: None,
+            pending_fullscreen_toggle: false,
+            pending_fullscreen_exit: false,
+            pending_mpv_click_deadline: None,
         };
 
         bridge.ui.default_screenshot_dir = bridge
@@ -349,6 +395,12 @@ impl MediaBridge {
             });
         }
         if let Some(diag) = loaded.diagnostic {
+            let msg = if !diag.message.trim().is_empty() {
+                diag.message.trim().to_string()
+            } else {
+                "Hybrid Player recovered from a startup issue.".to_string()
+            };
+            bridge.push_toast(ToastKind::Info, msg);
             if let Some(detail) = diag.detail {
                 eprintln!("[hybrid-db] {}: {detail}", diag.code);
             }
@@ -385,8 +437,9 @@ impl MediaBridge {
 
     fn build_mpv_startup_config(&self, libmpv_path: Option<PathBuf>) -> MpvStartupConfig {
         let ytdl_path = self.resolve_ytdlp_bin();
-        let cookies_path = get_cookie_file_path(&self.user_data_dir);
-        let cookies_opt = cookies_path.exists().then_some(cookies_path);
+        let cookies_opt = hybrid_media_services::youtube_auth::resolve_yt_dlp_cookies_path(
+            &self.user_data_dir,
+        );
 
         let screenshot_dir = if !self.db.preferences.screenshot_dir.trim().is_empty() {
             PathBuf::from(&self.db.preferences.screenshot_dir)
@@ -447,6 +500,7 @@ impl MediaBridge {
             Err(lib_err) => {
                 if let Some(hwnd) = wid_hwnd {
                     if self.fallback_to_mpv_subprocess(hwnd).is_ok() {
+                        self.push_toast(ToastKind::Info, "Recovered via native mpv fallback");
                         return Ok(());
                     }
                 }
@@ -512,7 +566,14 @@ impl MediaBridge {
         self.ui.motion_profile = match prefs.motion_profile.as_str() {
             "reduced" => MotionProfile::Reduced,
             "showcase" => MotionProfile::Showcase,
-            _ => MotionProfile::Balanced,
+            "balanced" => MotionProfile::Balanced,
+            _ => {
+                if hybrid_win32_shell::query_os_reduced_motion() {
+                    MotionProfile::Reduced
+                } else {
+                    MotionProfile::Balanced
+                }
+            }
         };
         self.ui.welcome_background = match prefs.welcome_background.as_str() {
             "particles" => WelcomeBackgroundKind::Particles,
@@ -739,10 +800,131 @@ impl MediaBridge {
         let _ = save_database_atomic(&self.db, &self.db_path);
     }
 
+    pub fn begin_loading(&mut self) {
+        self.loading_pending = true;
+        self.loading_started_at = Some(Instant::now());
+        self.loading_failsafe_at = Some(Instant::now() + Duration::from_secs(8));
+        self.loading_complete_at = None;
+        self.ui.loading_visible = true;
+        let is_net = self.current_file.as_ref().is_some_and(|p| {
+            hybrid_core::network::is_private_network_url(p)
+                || p.starts_with("http://")
+                || p.starts_with("https://")
+                || p.starts_with("ytdl://")
+        }) || self.is_youtube;
+        self.ui.network_loading_visible = is_net;
+        self.ui.video_curtain_visible = true;
+    }
+
+    pub fn finish_loading(&mut self, failsafe: bool) {
+        self.loading_failsafe_at = None;
+        if failsafe {
+            self.loading_pending = false;
+            self.loading_started_at = None;
+            self.loading_complete_at = None;
+            self.ui.loading_visible = false;
+            self.ui.network_loading_visible = false;
+            self.ui.video_curtain_visible = false;
+            return;
+        }
+        if !self.loading_pending {
+            self.ui.loading_visible = false;
+            self.ui.network_loading_visible = false;
+            self.ui.video_curtain_visible = false;
+            return;
+        }
+        let elapsed = self.loading_started_at.map_or(Duration::ZERO, |s| s.elapsed());
+        let min_visible = Duration::from_millis(180);
+        if elapsed < min_visible {
+            self.loading_complete_at = Some(Instant::now() + (min_visible - elapsed));
+        } else {
+            self.loading_pending = false;
+            self.loading_started_at = None;
+            self.loading_complete_at = None;
+            self.ui.loading_visible = false;
+            self.ui.network_loading_visible = false;
+            self.ui.video_curtain_visible = false;
+        }
+    }
+
+    pub fn hide_paused_frame(&mut self) {
+        self.ui.paused_frame_visible = false;
+        self.paused_frame_capture_at = None;
+    }
+
+    pub fn schedule_paused_frame_capture(&mut self, delay: Duration) {
+        if self.current_file.is_some() && !self.ui.playing {
+            self.paused_frame_capture_at = Some(Instant::now() + delay);
+        }
+    }
+
+    pub fn capture_paused_frame_async(&mut self) {
+        if self.paused_frame_capture_in_flight || self.current_file.is_none() || self.ui.playing {
+            return;
+        }
+        let Some(mpv) = self.mpv.as_ref().map(Arc::clone) else {
+            return;
+        };
+        self.paused_frame_capture_in_flight = true;
+        self.paused_frame_capture_at = None;
+        let session_id = self.playback_session_id;
+        let tx = self.async_tx.clone();
+        let path = std::env::temp_dir().join(format!(
+            "hybrid-player-paused-frames-{}-{session_id}-{}.jpg",
+            std::process::id(),
+            now_millis()
+        ));
+        self.rt.spawn(async move {
+            let result = mpv.capture_paused_frame(&path).await.map_err(|e| e.to_string());
+            let _ = tx.send(BridgeAsyncMsg::PausedFrameCaptured { session_id, result });
+        });
+    }
+
+    pub fn handle_network_connectivity(&mut self, online: bool) {
+        let is_network = self
+            .current_file
+            .as_deref()
+            .is_some_and(|path| normalize_network_media_url(path).is_some());
+        if !is_network {
+            return;
+        }
+        if online {
+            self.finish_loading(true);
+            self.push_toast(ToastKind::Info, "Network reconnected. Resuming...");
+            if std::mem::take(&mut self.paused_by_offline) && !self.ui.playing {
+                if let Some(mpv) = &self.mpv {
+                    let _ = mpv.play();
+                }
+                self.ui.playing = true;
+            }
+        } else {
+            self.begin_loading();
+            self.push_toast(ToastKind::Info, "Network disconnected. Playback paused.");
+            if self.ui.playing {
+                self.paused_by_offline = true;
+                if let Some(mpv) = &self.mpv {
+                    let _ = mpv.pause();
+                }
+                self.ui.playing = false;
+            }
+        }
+    }
+
     pub fn push_toast(&mut self, kind: ToastKind, message: impl Into<String>) {
         let id = self.next_toast_id;
         self.next_toast_id = self.next_toast_id.saturating_add(1);
         self.ui.push_toast(ToastItem::new(id, kind, message));
+    }
+
+    pub fn push_error_toast_with_actions(
+        &mut self,
+        message: impl Into<String>,
+        actions: Vec<ToastAction>,
+    ) {
+        let id = self.next_toast_id;
+        self.next_toast_id = self.next_toast_id.saturating_add(1);
+        let toast = ToastItem::new(id, ToastKind::Error, message).with_actions(actions);
+        self.ui.push_toast(toast);
     }
 
     pub fn refresh_youtube_cookie_state(&mut self) {
@@ -753,7 +935,9 @@ impl MediaBridge {
 
     /// Opens files or folders (`scan_media_folder` expansion), updates playlist, and starts playback.
     pub fn open_files(&mut self, inputs: &[PathBuf], replace_playlist: bool, play_first: bool) {
+        self.ui.close_modals_animated();
         let mut resolved_items: Vec<(String, bool)> = Vec::new();
+        let mut had_invalid_input = false;
         for path in inputs {
             let raw = path.to_string_lossy().into_owned();
             if is_unc_or_network_path(&raw) {
@@ -776,10 +960,24 @@ impl MediaBridge {
                 }
             } else if path.exists() {
                 resolved_items.push((raw, false));
+            } else {
+                had_invalid_input = true;
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("media")
+                    .to_string();
+                self.push_toast(ToastKind::Error, format!("File not found: {name}"));
             }
         }
 
         if resolved_items.is_empty() {
+            if had_invalid_input {
+                return;
+            }
+            if !inputs.is_empty() {
+                self.push_toast(ToastKind::Error, "No media files found in folder");
+            }
             return;
         }
 
@@ -789,23 +987,56 @@ impl MediaBridge {
             self.playlist.clear();
         }
         let was_empty = self.playlist.items.is_empty();
-        let first_added = self.playlist.add_paths(resolved_items);
+        let had_selection = self.playlist.current_index >= 0;
+        let previous_count = self.playlist.items.len();
+        let added_count = resolved_items.len();
+        let _first_added = self.playlist.add_paths(resolved_items);
         self.sync_playlist_to_ui();
 
-        if play_first || was_empty {
-            let idx = if replace_playlist {
-                Some(0)
-            } else {
-                first_added
-            };
-            if let Some(i) = idx {
-                self.play_playlist_index(i);
+        if replace_playlist {
+            if play_first && !self.playlist.items.is_empty() {
+                self.play_playlist_index(0);
             }
+            if !self.playlist.items.is_empty() {
+                self.push_toast(
+                    ToastKind::Info,
+                    format!("Loaded {} file(s)", self.playlist.items.len()),
+                );
+            }
+        } else if (play_first || (!had_selection && was_empty))
+            && previous_count < self.playlist.items.len()
+        {
+            self.play_playlist_index(previous_count);
+        }
+        if !replace_playlist && added_count > 0 {
+            self.push_toast(ToastKind::Info, format!("Added {added_count} file(s)"));
         }
     }
 
     /// Opens a single HTTP/HTTPS/RTSP/RTMP/SRT/YTDL/YouTube stream URL or media path.
     pub fn open_url_or_path(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if hybrid_core::network::is_private_network_url(trimmed) {
+            self.pending_network_confirmation = Some(trimmed.to_string());
+            self.ui.open_modal_animated(ModalId::NetworkConfirmation);
+            return;
+        }
+        self.open_url_or_path_confirmed(trimmed);
+    }
+
+    pub fn confirm_pending_network_stream(&mut self, confirmed: bool) {
+        let Some(url) = self.pending_network_confirmation.take() else {
+            return;
+        };
+        if confirmed {
+            self.open_url_or_path_confirmed(&url);
+        }
+    }
+
+    fn open_url_or_path_confirmed(&mut self, raw: &str) {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return;
@@ -837,6 +1068,25 @@ impl MediaBridge {
     }
 
     pub fn play_playlist_index(&mut self, index: usize) {
+        if self.playlist.current_index == index as isize
+            && self
+                .playlist
+                .items
+                .get(index)
+                .is_some_and(|item| self.current_file.as_deref() == Some(item.path.as_str()))
+        {
+            if !self.ui.playing
+                || (self.ui.duration_secs > 0.0
+                    && self.ui.current_secs >= self.ui.duration_secs - 0.5)
+            {
+                if let Some(mpv) = &self.mpv {
+                    let _ = mpv.seek(0.0, "absolute+exact");
+                    let _ = mpv.play();
+                }
+                self.ui.current_secs = 0.0;
+            }
+            return;
+        }
         let Some(item) = self.playlist.set_current_index(index).cloned() else {
             return;
         };
@@ -881,6 +1131,9 @@ impl MediaBridge {
         self.video_dimensions = None;
         self.video_fps = None;
         self.ui.video_aspect_ratio = 16.0 / 9.0;
+        self.paused_frame_capture_in_flight = false;
+        self.paused_frame_data = None;
+        self.hide_paused_frame();
         self.ui.welcome_active = false;
         if self.ui.active_modal == Some(ModalId::BgSettings)
             || self.ui.closing_modal == Some(ModalId::BgSettings)
@@ -892,7 +1145,8 @@ impl MediaBridge {
             self.ui.anim.bg_accordion_closing = false;
             self.ui.anim.bg_accordion_t = 1.0;
         }
-        self.ui.loading_visible = true;
+        self.begin_loading();
+        self.ui.video_curtain_visible = true;
         self.ui.center_play_visible = false;
         self.ui.is_live_stream = false;
         self.ui.current_secs = 0.0;
@@ -1005,25 +1259,34 @@ impl MediaBridge {
         });
     }
 
-    fn fetch_youtube_playlist_async(&self, url: String) {
+    fn fetch_youtube_playlist_async(&mut self, url: String) {
         let Some(ytdl_bin) = self.resolve_ytdlp_bin() else {
             return;
         };
+        self.youtube_playlist_request_id = self.youtube_playlist_request_id.wrapping_add(1);
+        let request_id = self.youtube_playlist_request_id;
+        self.active_youtube_playlist_url = Some(url.clone());
         let cookies = get_cookie_file_path(&self.user_data_dir);
         let cookies_opt = cookies.exists().then_some(cookies);
         let tx = self.async_tx.clone();
 
         self.rt.spawn(async move {
             if let Ok(pl) = get_youtube_playlist(&ytdl_bin, cookies_opt.as_deref(), &url).await {
-                let urls: Vec<String> = pl.entries.into_iter().map(|e| e.url).collect();
-                if !urls.is_empty() {
-                    let _ = tx.send(BridgeAsyncMsg::YoutubePlaylistReady { entries: urls });
+                if !pl.entries.is_empty() {
+                    let _ = tx.send(BridgeAsyncMsg::YoutubePlaylistReady {
+                        request_id,
+                        source_url: url,
+                        entries: pl.entries,
+                    });
                 }
             }
         });
     }
 
     pub fn sync_playlist_to_ui(&mut self) {
+        let previous_active = self.last_visible_playlist_index;
+        let active = self.playlist.current_index;
+        self.last_visible_playlist_index = active;
         self.ui.playlist.items = self
             .playlist
             .items
@@ -1045,6 +1308,23 @@ impl MediaBridge {
             CoreRepeatMode::All => UiRepeatMode::All,
             CoreRepeatMode::One => UiRepeatMode::One,
         };
+        if previous_active != active && active >= 0 {
+            let filtered = self.ui.playlist.filtered_items();
+            if let Some(position) = filtered
+                .iter()
+                .position(|(index, _)| *index == active as usize)
+            {
+                let row_h = hybrid_ui::state::PLAYLIST_ITEM_HEIGHT;
+                let client_h = (self.ui.viewport_h - 174.0).max(120.0);
+                let top = position as f32 * row_h;
+                let scroll = self.ui.playlist.scroll_top_px;
+                if top < scroll {
+                    self.ui.playlist.scroll_top_px = top;
+                } else if top + row_h > scroll + client_h {
+                    self.ui.playlist.scroll_top_px = top + row_h - client_h;
+                }
+            }
+        }
         if let Some(smtc) = &self.smtc {
             let len = self.playlist.items.len();
             let idx = self.playlist.current_index;
@@ -1178,17 +1458,59 @@ impl MediaBridge {
             self.last_resume_save = Instant::now();
         }
 
+        if let Some(deadline) = self.pending_mpv_click_deadline {
+            if Instant::now() >= deadline {
+                self.pending_mpv_click_deadline = None;
+                self.toggle_play();
+                dirty = true;
+            }
+        }
+
+        if let Some(deadline) = self.sub_delay_persist_deadline {
+            if Instant::now() >= deadline {
+                self.flush_subtitle_delay_persist();
+                dirty = true;
+            }
+        }
+
+        if self
+            .paused_frame_capture_at
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.capture_paused_frame_async();
+            dirty = true;
+        }
+
+        if self
+            .loading_failsafe_at
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.finish_loading(true);
+            dirty = true;
+        } else if self
+            .loading_complete_at
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.loading_pending = false;
+            self.loading_started_at = None;
+            self.loading_complete_at = None;
+            self.ui.loading_visible = false;
+            self.ui.network_loading_visible = false;
+            self.ui.video_curtain_visible = false;
+            dirty = true;
+        }
+
         dirty
     }
 
     pub fn handle_mpv_event(&mut self, ev: MpvEvent) {
         match ev {
             MpvEvent::FileLoaded => {
-                self.ui.loading_visible = false;
+                self.finish_loading(false);
                 self.try_execute_pending_resume();
             }
             MpvEvent::PlaybackRestart => {
-                self.ui.loading_visible = false;
+                self.finish_loading(false);
                 self.try_execute_pending_resume();
             }
             MpvEvent::EndFile { reason, error } => {
@@ -1198,7 +1520,7 @@ impl MediaBridge {
                 {
                     return;
                 }
-                self.ui.loading_visible = false;
+                self.finish_loading(true);
                 match reason {
                     hybrid_mpv_engine::EndFileReason::Eof => {
                         if let Some(path) = self.current_file.as_deref() {
@@ -1253,7 +1575,13 @@ impl MediaBridge {
                             } else {
                                 format!("YouTube playback failed: {msg}")
                             };
-                            self.push_toast(ToastKind::Error, full);
+                            self.push_error_toast_with_actions(
+                                full,
+                                vec![
+                                    ToastAction::new("retry-youtube", "Retry"),
+                                    ToastAction::new("ytdlp-update", "Update yt-dlp"),
+                                ],
+                            );
                             self.check_ytdlp_update_async();
                         } else {
                             self.push_toast(ToastKind::Error, msg);
@@ -1267,11 +1595,60 @@ impl MediaBridge {
             }
             MpvEvent::Seek => {
                 self.ui.seek_indicator.visible = false;
+                self.hide_paused_frame();
+                self.schedule_paused_frame_capture(Duration::from_millis(140));
             }
-            MpvEvent::VideoReconfig
-            | MpvEvent::ClientMessage { .. }
-            | MpvEvent::LogMessage { .. }
-            | MpvEvent::Shutdown => {}
+            MpvEvent::ClientMessage { args } => self.handle_mpv_client_message(&args),
+            MpvEvent::VideoReconfig | MpvEvent::LogMessage { .. } | MpvEvent::Shutdown => {}
+        }
+    }
+
+    fn handle_mpv_client_message(&mut self, args: &[String]) {
+        let Some(command) = args.first().map(String::as_str) else {
+            return;
+        };
+        match command {
+            "hybrid-toggle-fullscreen" => {
+                self.pending_fullscreen_toggle = true;
+            }
+            "hybrid-exit-fullscreen" => {
+                if self.ui.window_maximize_state == WindowMaximizeState::Fullscreen {
+                    self.pending_fullscreen_exit = true;
+                } else {
+                    self.ui.close_modals_animated();
+                    self.ui.active_dropdown = None;
+                    self.ui.bg_accordion_open = false;
+                }
+            }
+            "hybrid-toggle-play" => self.toggle_play(),
+            "hybrid-seek-back-5" => self.seek_relative(-(self.ui.seek_step_secs as f64)),
+            "hybrid-seek-forward-5" => self.seek_relative(self.ui.seek_step_secs as f64),
+            "hybrid-volume-up" => self.adjust_volume(5),
+            "hybrid-volume-down" => self.adjust_volume(-5),
+            "hybrid-toggle-mute" => self.toggle_mute(),
+            "hybrid-cycle-audio" => self.cycle_audio_track(),
+            "hybrid-screenshot" => self.take_single_screenshot(None),
+            "hybrid-screenshot-png" => self.take_single_screenshot(Some(ScreenshotFormat::Png)),
+            "hybrid-unlock-ui" => self.set_locked(false),
+            "hybrid-mouse-click" if !self.ui.locked => {
+                self.pending_mpv_click_deadline = Some(Instant::now() + Duration::from_millis(160));
+            }
+            "hybrid-mouse-dblclick" if !self.ui.locked => {
+                self.pending_mpv_click_deadline = None;
+                if self.ui.double_click_fullscreen {
+                    self.pending_fullscreen_toggle = true;
+                }
+            }
+            "hybrid-mouse-back" => self.handle_configured_mouse_screenshot(3),
+            "hybrid-mouse-forward" => self.handle_configured_mouse_screenshot(4),
+            "hybrid-mouse-mid" => self.handle_configured_mouse_screenshot(1),
+            _ => {}
+        }
+    }
+
+    fn handle_configured_mouse_screenshot(&mut self, button: i32) {
+        if self.ui.screenshot_mouse_button == button && self.current_file.is_some() {
+            self.take_single_screenshot(None);
         }
     }
 
@@ -1283,6 +1660,11 @@ impl MediaBridge {
                 let (playing, center_play, smtc_status) = resolve_pause_ui_state(has_media, paused);
                 self.ui.playing = playing;
                 self.ui.center_play_visible = center_play;
+                if playing {
+                    self.hide_paused_frame();
+                } else {
+                    self.schedule_paused_frame_capture(Duration::from_millis(120));
+                }
                 if let Some(smtc) = &self.smtc {
                     let _ = smtc.set_playback_status(smtc_status);
                 }
@@ -1633,6 +2015,57 @@ impl MediaBridge {
 
     fn handle_async_msg(&mut self, msg: BridgeAsyncMsg) {
         match msg {
+            BridgeAsyncMsg::PausedFrameCaptured { session_id, result } => {
+                self.paused_frame_capture_in_flight = false;
+                if session_id != self.playback_session_id || self.ui.playing {
+                    if let Ok(path) = result {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    return;
+                }
+                if let Ok(path) = result {
+                    let tx = self.async_tx.clone();
+                    let generation = self.ui.paused_frame_generation.wrapping_add(1);
+                    self.ui.paused_frame_generation = generation;
+                    self.rt.spawn(async move {
+                        let decoded = tokio::task::spawn_blocking(move || {
+                            let bytes = std::fs::read(&path).ok()?;
+                            let _ = std::fs::remove_file(&path);
+                            let image = image::load_from_memory(&bytes).ok()?.to_rgba8();
+                            let (width, height) = image.dimensions();
+                            (width > 0 && height > 0).then_some((width, height, image.into_raw()))
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        if let Some((width, height, rgba)) = decoded {
+                            let _ = tx.send(BridgeAsyncMsg::PausedFrameDecoded {
+                                session_id,
+                                generation,
+                                width,
+                                height,
+                                rgba,
+                            });
+                        }
+                    });
+                }
+            }
+            BridgeAsyncMsg::PausedFrameDecoded {
+                session_id,
+                generation,
+                width,
+                height,
+                rgba,
+            } => {
+                if session_id == self.playback_session_id
+                    && generation == self.ui.paused_frame_generation
+                    && !self.ui.playing
+                    && rgba.len() >= (width as usize) * (height as usize) * 4
+                {
+                    self.paused_frame_data = Some((width, height, rgba));
+                    self.ui.paused_frame_visible = true;
+                }
+            }
             BridgeAsyncMsg::SingleScreenshotCaptured(res) => match res {
                 Ok(path) => {
                     self.push_captured_screenshot(path);
@@ -1644,12 +2077,18 @@ impl MediaBridge {
                 if self.burst_session_id.as_deref() == Some(session_id.as_str()) && result.is_ok() {
                     self.burst_seq = self.burst_seq.saturating_add(1);
                     let count = self.burst_seq as usize;
-                    self.ui.recording_indicator = RecordingIndicatorMode::BurstActive { count };
+                    let pts = self
+                        .ui
+                        .current_secs
+                        .is_finite()
+                        .then(|| UiState::format_time(self.ui.current_secs));
+                    self.ui.set_burst_capture(count, pts);
                 }
             }
             BridgeAsyncMsg::ClipFinished(res) => {
                 self.clip_start_secs = None;
                 self.clip_started_at = None;
+                self.ui.begin_clip_stop_save(0);
                 self.ui.recording_indicator = RecordingIndicatorMode::Saved {
                     label_frames: false,
                 };
@@ -1688,10 +2127,62 @@ impl MediaBridge {
                     self.ui.window_title = self.formatted_window_title();
                 }
             }
-            BridgeAsyncMsg::YoutubePlaylistReady { entries } => {
-                let pairs: Vec<(String, bool)> = entries.into_iter().map(|u| (u, true)).collect();
-                self.playlist.add_paths(pairs);
+            BridgeAsyncMsg::YoutubePlaylistReady {
+                request_id,
+                source_url,
+                entries,
+            } => {
+                if request_id != self.youtube_playlist_request_id
+                    || self.active_youtube_playlist_url.as_deref() != Some(source_url.as_str())
+                    || !self.is_youtube
+                {
+                    return;
+                }
+                let current_id = extract_youtube_id(&source_url);
+                let mut items: Vec<PlaylistItem> = entries
+                    .into_iter()
+                    .map(|entry| {
+                        let mut item = PlaylistItem::from_path(&entry.url, true);
+                        item.title = entry
+                            .title
+                            .filter(|title| !title.trim().is_empty())
+                            .unwrap_or_else(|| entry.id.clone());
+                        item.duration = entry
+                            .duration
+                            .filter(|d| d.is_finite() && *d >= 0.0)
+                            .map(|d| d as u64);
+                        item
+                    })
+                    .collect();
+                if let Some(id) = current_id.as_deref() {
+                    if !items
+                        .iter()
+                        .any(|item| extract_youtube_id(&item.path).as_deref() == Some(id))
+                    {
+                        items.insert(0, PlaylistItem::from_path(&source_url, true));
+                    }
+                }
+                if items.is_empty() {
+                    return;
+                }
+                self.playlist.items = items;
+                self.playlist.current_index = current_id
+                    .and_then(|id| {
+                        self.playlist.items.iter().position(|item| {
+                            extract_youtube_id(&item.path).as_deref() == Some(id.as_str())
+                        })
+                    })
+                    .unwrap_or(0) as isize;
+                self.playlist.set_shuffle(self.playlist.shuffle);
                 self.sync_playlist_to_ui();
+                let count = self.playlist.items.len();
+                self.push_toast(
+                    ToastKind::Info,
+                    format!(
+                        "Loaded {count} playlist item{}",
+                        if count == 1 { "" } else { "s" }
+                    ),
+                );
             }
             BridgeAsyncMsg::YtdlpVersionResolved(ver) => {
                 if let Some(v) = ver.filter(|s| !s.trim().is_empty()) {
@@ -2002,18 +2493,40 @@ impl MediaBridge {
             }
             "volume-up" => self.adjust_volume(5),
             "volume-down" => self.adjust_volume(-5),
-            "toggle-mute" => self.toggle_mute(),
-            "speed-up" => self.set_speed((self.ui.speed + 0.25).min(4.0)),
-            "speed-down" => self.set_speed((self.ui.speed - 0.25).max(0.25)),
+            "toggle-mute" => {
+                self.toggle_mute();
+                self.push_toast(
+                    ToastKind::Info,
+                    if self.ui.muted {
+                        "🔇 Muted"
+                    } else {
+                        "🔊 Unmuted"
+                    },
+                );
+            }
+            "speed-up" => {
+                let speed = (self.ui.speed + 0.25).min(4.0);
+                self.set_speed(speed);
+                self.push_toast(ToastKind::Info, format!("Speed: {speed}x"));
+            }
+            "speed-down" => {
+                let speed = (self.ui.speed - 0.25).max(0.25);
+                self.set_speed(speed);
+                self.push_toast(ToastKind::Info, format!("Speed: {speed}x"));
+            }
             "frame-forward" => {
                 if let Some(mpv) = &self.mpv {
                     let _ = mpv.frame_step();
                 }
+                self.schedule_paused_frame_capture(Duration::from_millis(40));
+                self.push_toast(ToastKind::Info, "Frame →");
             }
             "frame-backward" => {
                 if let Some(mpv) = &self.mpv {
                     let _ = mpv.frame_back_step();
                 }
+                self.schedule_paused_frame_capture(Duration::from_millis(40));
+                self.push_toast(ToastKind::Info, "← Frame");
             }
             "toggle-stats" => {
                 self.ui.stats_overlay.visible = !self.ui.stats_overlay.visible;
@@ -2035,8 +2548,14 @@ impl MediaBridge {
             "unlock-ui" => self.set_locked(false),
             "toggle-lock" => self.set_locked(!self.ui.locked),
             "toggle-repeat" => {
-                self.playlist.cycle_repeat();
+                let mode = self.playlist.cycle_repeat();
                 self.sync_playlist_to_ui();
+                let label = match mode {
+                    CoreRepeatMode::None => "Repeat off",
+                    CoreRepeatMode::One => "Repeat one",
+                    CoreRepeatMode::All => "Repeat all",
+                };
+                self.push_toast(ToastKind::Info, label);
             }
             "toggle-ab-loop" => self.cycle_ab_loop(),
             "toggle-time-format" => {
@@ -2053,8 +2572,8 @@ impl MediaBridge {
                     self.set_focused_input(Some(FocusedTextField::NetworkStreamUrl));
                 }
             }
-            "open-file" => self.open_file_dialog(false, true),
-            "open-multiple-files" => self.open_file_dialog(true, true),
+            "open-file" => self.open_file_dialog(false, false),
+            "open-multiple-files" => self.open_file_dialog(true, false),
             "open-folder" => self.open_folder_dialog(),
             "show-shortcuts" => {
                 let binding_for = |id: &str| {
@@ -2212,7 +2731,7 @@ impl MediaBridge {
         }
 
         match target {
-            HitTarget::OpenFile => self.open_file_dialog(false, true),
+            HitTarget::OpenFile => self.open_file_dialog(false, false),
             HitTarget::OpenLink => {
                 self.toggle_modal(ModalId::NetworkStream);
                 if self.ui.active_modal == Some(ModalId::NetworkStream) {
@@ -2254,12 +2773,22 @@ impl MediaBridge {
                 self.set_focused_input(Some(FocusedTextField::PlaylistSearch));
             }
             HitTarget::PlaylistShuffle | HitTarget::ShuffleToggle => {
-                self.playlist.toggle_shuffle();
+                let enabled = self.playlist.toggle_shuffle();
                 self.sync_playlist_to_ui();
+                self.push_toast(
+                    ToastKind::Info,
+                    if enabled { "Shuffle on" } else { "Shuffle off" },
+                );
             }
             HitTarget::PlaylistRepeat | HitTarget::RepeatToggle => {
-                self.playlist.cycle_repeat();
+                let mode = self.playlist.cycle_repeat();
                 self.sync_playlist_to_ui();
+                let label = match mode {
+                    CoreRepeatMode::None => "Repeat off",
+                    CoreRepeatMode::One => "Repeat one",
+                    CoreRepeatMode::All => "Repeat all",
+                };
+                self.push_toast(ToastKind::Info, label);
             }
             HitTarget::PlaylistClear => {
                 let had_items = !self.playlist.items.is_empty();
@@ -2297,6 +2826,9 @@ impl MediaBridge {
             HitTarget::BgSettingsToggle => self.toggle_modal(ModalId::BgSettings),
             HitTarget::ModalClose | HitTarget::ModalBackdrop => {
                 self.flush_eq_debounce();
+                if self.ui.active_modal == Some(ModalId::NetworkConfirmation) {
+                    self.confirm_pending_network_stream(false);
+                }
                 self.ui.close_modals_animated();
                 if matches!(
                     self.focused_input,
@@ -2552,8 +3084,38 @@ impl MediaBridge {
             HitTarget::ToastDismiss(id) => {
                 self.ui.toasts.retain(|t| t.id != *id);
             }
+            HitTarget::ToastAction(id, index) => {
+                let action = self
+                    .ui
+                    .toasts
+                    .iter()
+                    .find(|t| t.id == *id)
+                    .and_then(|t| t.actions.get(*index))
+                    .map(|action| action.id.clone());
+                if let Some(action) = action {
+                    self.ui.toasts.retain(|t| t.id != *id);
+                    match action.as_str() {
+                        "retry-youtube" => {
+                            if let Some(url) = self.last_failed_load_url.clone() {
+                                self.open_url_or_path(&url);
+                            }
+                        }
+                        "ytdlp-update" => self.perform_ytdlp_update_async(),
+                        _ => {}
+                    }
+                }
+            }
             HitTarget::ToastUpdateNow => self.perform_ytdlp_update_async(),
             HitTarget::NetworkStreamInput => {
+                self.set_focused_input(Some(FocusedTextField::NetworkStreamUrl));
+            }
+            HitTarget::NetworkConfirmOpen => {
+                self.confirm_pending_network_stream(true);
+                self.ui.close_modals_animated();
+            }
+            HitTarget::NetworkConfirmCancel => {
+                self.confirm_pending_network_stream(false);
+                self.ui.close_modals_animated();
                 self.set_focused_input(Some(FocusedTextField::NetworkStreamUrl));
             }
             HitTarget::NetworkStreamOpen => {
@@ -2581,10 +3143,24 @@ impl MediaBridge {
         if let Some(mpv) = &self.mpv {
             let _ = mpv.set_sub_delay(next);
         }
-        if let Some(path) = self.current_file.as_deref() {
-            self.db
-                .save_subtitle_delay(path, subtitle_sec_to_ms(next) as f64);
-            self.save_db();
+        if self.current_file.is_some() {
+            self.schedule_subtitle_delay_persist();
+        }
+    }
+
+    fn schedule_subtitle_delay_persist(&mut self) {
+        self.sub_delay_persist_deadline = Some(Instant::now() + Duration::from_millis(120));
+    }
+
+    pub fn flush_subtitle_delay_persist(&mut self) {
+        if self.sub_delay_persist_deadline.take().is_some() {
+            if let Some(path) = self.current_file.as_deref() {
+                self.db.save_subtitle_delay(
+                    path,
+                    subtitle_sec_to_ms(self.ui.subtitle_delay_secs) as f64,
+                );
+                self.save_db();
+            }
         }
     }
 
@@ -2618,17 +3194,10 @@ impl MediaBridge {
             .youtube_heights
             .iter()
             .filter(|h| **h > 0)
-            .map(|h| format!("{h}p"))
+            .map(|h| h.to_string())
             .collect();
         if options.is_empty() {
-            options = vec![
-                "auto".to_string(),
-                "1080p".to_string(),
-                "720p".to_string(),
-                "480p".to_string(),
-                "360p".to_string(),
-                "audio".to_string(),
-            ];
+            options = vec!["auto".to_string(), "audio".to_string()];
         } else {
             if !options.iter().any(|o| o.eq_ignore_ascii_case("auto")) {
                 options.insert(0, "auto".to_string());
@@ -2653,16 +3222,11 @@ impl MediaBridge {
     pub fn apply_youtube_quality(&mut self, quality: &str) {
         let next = quality.to_string();
         self.current_youtube_quality = next.clone();
-        self.ui.youtube_quality_label = if next.eq_ignore_ascii_case("auto") {
-            "Auto".to_string()
-        } else if next.eq_ignore_ascii_case("audio") {
-            "Audio".to_string()
-        } else {
-            next.clone()
-        };
+        self.ui.youtube_quality_label = hybrid_core::network::map_quality_label(&next).to_string();
 
         let fmt = build_ytdl_format(&next, self.current_file.as_deref(), self.video_dimensions);
-        if let Some(mpv) = &self.mpv {
+        let mpv_for_quality = self.mpv.as_ref().map(Arc::clone);
+        if let Some(mpv) = mpv_for_quality {
             let playback_time = mpv
                 .get_property_json("time-pos")
                 .ok()
@@ -2671,8 +3235,8 @@ impl MediaBridge {
                 .unwrap_or(self.ui.current_secs);
             let _ = mpv.set_property_string("ytdl-format", &fmt);
             if let Some(target_url) = self.current_file.clone() {
-                self.ui.loading_visible = true;
-                let mpv_clone = Arc::clone(mpv);
+                self.begin_loading();
+                let mpv_clone = Arc::clone(&mpv);
                 let tx = self.async_tx.clone();
                 self.rt.spawn(async move {
                     if let Err(err) = mpv_clone
@@ -3193,7 +3757,8 @@ impl MediaBridge {
         };
         let paths = pick_native_paths(kind, self.owner_hwnd);
         if !paths.is_empty() {
-            self.open_files(&paths, replace_playlist, replace_playlist);
+            self.ui.close_modals_animated();
+            self.open_files(&paths, replace_playlist, true);
         }
     }
 
@@ -3234,15 +3799,16 @@ impl MediaBridge {
 
     pub fn set_locked(&mut self, locked: bool) {
         let was_locked = self.ui.locked;
-        self.ui.locked = locked;
+        self.ui.set_locked_ui(locked);
         if locked {
             self.flush_eq_debounce();
             self.ui.close_modals();
             self.set_focused_input(None);
-            self.ui.playlist.open = false;
-            self.ui.anim.playlist_closing = false;
-            self.ui.anim.playlist_t = 1.0;
             if !was_locked {
+                self.ui.playlist_was_open_before_lock = self.ui.playlist.open;
+                self.ui.playlist.open = false;
+                self.ui.anim.playlist_closing = false;
+                self.ui.anim.playlist_t = 1.0;
                 let raw_combo = self
                     .ui
                     .custom_shortcuts
@@ -3271,6 +3837,11 @@ impl MediaBridge {
                 self.push_toast(ToastKind::Info, msg);
             }
         } else if was_locked {
+            if self.ui.playlist_was_open_before_lock {
+                self.ui.playlist_was_open_before_lock = false;
+                self.ui.playlist.open = true;
+                self.ui.anim.trigger_playlist_in();
+            }
             self.push_toast(ToastKind::Info, "Controls unlocked");
         }
     }
@@ -3283,6 +3854,12 @@ impl MediaBridge {
         self.ui.playing = false;
         self.ui.center_play_visible = false;
         self.ui.loading_visible = false;
+        self.loading_started_at = None;
+        self.loading_failsafe_at = None;
+        self.pending_network_confirmation = None;
+        self.paused_by_offline = false;
+        self.active_youtube_playlist_url = None;
+        self.youtube_playlist_request_id = self.youtube_playlist_request_id.wrapping_add(1);
         self.ui.welcome_active = true;
         self.ui.is_live_stream = false;
         self.ui.audio_delay_secs = 0.0;
@@ -3370,18 +3947,15 @@ impl MediaBridge {
     }
 
     pub fn seek_relative(&mut self, delta: f64) {
-        if self.ui.is_live_stream && delta > 0.0 && self.ui.duration_secs > 0.0 {
-            let target = (self.ui.current_secs + delta).min(self.ui.duration_secs);
-            let clamped_delta = (target - self.ui.current_secs).max(0.0);
-            if clamped_delta <= 0.01 {
-                return;
-            }
-            if let Some(mpv) = &self.mpv {
-                let _ = mpv.seek(target, "absolute");
-            }
-            self.ui.current_secs = target;
-            self.record_skip_osd(clamped_delta);
+        if self.ui.is_live_stream && delta > 0.0 {
             return;
+        }
+        let is_network = self
+            .current_file
+            .as_deref()
+            .is_some_and(|path| normalize_network_media_url(path).is_some());
+        if is_network {
+            self.begin_loading();
         }
         if let Some(mpv) = &self.mpv {
             let _ = mpv.seek_relative(delta);
@@ -3435,6 +4009,13 @@ impl MediaBridge {
         if self.ui.duration_secs > 0.0 {
             let target = clamped * self.ui.duration_secs;
             self.ui.current_secs = target;
+            if self
+                .current_file
+                .as_deref()
+                .is_some_and(|path| normalize_network_media_url(path).is_some())
+            {
+                self.begin_loading();
+            }
             if let Some(mpv) = &self.mpv {
                 let _ = mpv.seek(target, "absolute+exact");
             }
@@ -3449,6 +4030,15 @@ impl MediaBridge {
         };
         let next = (self.ui.volume_pct as i32 + delta).clamp(0, max_vol) as u32;
         self.set_volume_pct(next);
+    }
+
+    pub fn set_volume_boost(&mut self, enabled: bool) {
+        self.ui.volume_boost_enabled = enabled;
+        self.db.preferences.set("volumeBoost", &json!(enabled));
+        if !enabled && self.ui.volume_pct > 100 {
+            self.set_volume_pct(100);
+        }
+        self.save_db();
     }
 
     pub fn set_volume_pct(&mut self, pct: u32) {
@@ -3862,19 +4452,35 @@ impl MediaBridge {
     }
 
     pub fn cycle_audio_track(&mut self) {
+        if self.audio_tracks.is_empty() {
+            self.push_toast(ToastKind::Info, "No audio tracks found");
+            return;
+        }
+        if self.audio_tracks.len() == 1 && !self.subtitle_tracks.is_empty() {
+            let visible = !self.sub_visible;
+            self.sub_visible = visible;
+            if let Some(mpv) = &self.mpv {
+                let _ = mpv.set_sub_visibility(visible);
+            }
+            self.push_toast(
+                ToastKind::Info,
+                if visible {
+                    "Subtitles On (Subs)"
+                } else {
+                    "Subtitles Off"
+                },
+            );
+            return;
+        }
+        if self.audio_tracks.len() == 1 && self.subtitle_tracks.is_empty() {
+            self.push_toast(ToastKind::Info, "No alternate audio or subtitle tracks found");
+            return;
+        }
         if let Some(next) = next_audio_track(&self.audio_tracks, self.current_aid).cloned() {
             self.current_aid = Some(next.id);
             if let Some(mpv) = &self.mpv {
                 let _ = mpv.set_audio(&next.id.to_string());
             }
-            let label = if !next.title.is_empty() {
-                next.title
-            } else if !next.lang.is_empty() {
-                next.lang
-            } else {
-                format!("Track {}", next.id)
-            };
-            self.push_toast(ToastKind::Info, format!("Audio: {label}"));
         }
     }
 
@@ -3934,14 +4540,14 @@ impl MediaBridge {
     pub fn adjust_subtitle_delay(&mut self, delta_sec: f64) {
         let next = (self.ui.subtitle_delay_secs + delta_sec)
             .clamp(SUBTITLE_SYNC_MIN_SEC, SUBTITLE_SYNC_MAX_SEC);
+        let rounded = (next * 100.0).round() / 100.0;
+        self.push_toast(ToastKind::Info, format!("Subtitle delay: {rounded:+.1}s"));
         self.ui.subtitle_delay_secs = next;
         if let Some(mpv) = &self.mpv {
             let _ = mpv.set_sub_delay(next);
         }
-        if let Some(path) = self.current_file.as_deref() {
-            self.db
-                .save_subtitle_delay(path, subtitle_sec_to_ms(next) as f64);
-            self.save_db();
+        if self.current_file.is_some() {
+            self.schedule_subtitle_delay_persist();
         }
     }
 
@@ -4046,7 +4652,7 @@ impl MediaBridge {
         self.burst_session_id = Some(session_id);
         self.burst_seq = 0;
         self.burst_in_flight = false;
-        self.ui.recording_indicator = RecordingIndicatorMode::BurstActive { count: 0 };
+        self.ui.set_burst_capture(0, None);
         self.burst_tick_frame();
     }
 
@@ -4208,7 +4814,11 @@ impl MediaBridge {
         self.ui.carousel_mode = desired;
         self.ui.screenshot_badge = None;
         self.ui.screenshot_notice = None;
-        self.ui.anim.trigger_screenshot_in(0.0);
+        self.ui.anim.screenshot_t = 1.0;
+        self.ui.anim.screenshot_deleting = false;
+        self.ui.anim.screenshot_hiding = false;
+        self.ui.anim.screenshot_exit_t = 0.0;
+        self.ui.anim.screenshot_ttl_secs = 0.0;
     }
 
     pub fn navigate_carousel(&mut self, delta: i32) {
@@ -4315,6 +4925,7 @@ impl MediaBridge {
                 self.push_toast(ToastKind::Error, "ffmpeg binary not found");
                 return;
             };
+            self.ui.begin_clip_stop_save(((end_secs - start_secs) * 10.0).floor() as u64);
             self.ui.recording_indicator = RecordingIndicatorMode::ClipSaving;
             self.push_toast(ToastKind::Info, "Stop Recording");
             let tx = self.async_tx.clone();
@@ -4659,15 +5270,46 @@ impl MediaBridge {
         idx: usize,
         restore_mode: bool,
     ) -> Option<(u32, u32, Vec<u8>)> {
-        let path = if restore_mode {
-            self.deleted_screenshot_stack
-                .get(idx)
-                .map(|r| r.staged_path.clone())
+        let (path, orig_path_fallback) = if restore_mode {
+            let rec = self.deleted_screenshot_stack.get(idx)?;
+            (rec.staged_path.clone(), Some(rec.original_path.clone()))
         } else {
-            self.session_screenshots
-                .get(idx)
-                .map(|s| s.file_path.clone())
-        }?;
+            let s = self.session_screenshots.get(idx)?;
+            (s.file_path.clone(), None)
+        };
+
+        let cache_key = format!("{}|{}", slot_key, path.to_string_lossy());
+        if let Some(cached) = self.decoded_screenshots.get(&cache_key) {
+            return Some(cached.clone());
+        }
+        let target_str = path.to_string_lossy();
+        if let Some(existing) = self
+            .decoded_screenshots
+            .iter()
+            .find(|(k, _)| k.ends_with(target_str.as_ref()))
+            .map(|(_, v)| v.clone())
+        {
+            if !self.decoded_screenshots.contains_key(&cache_key) {
+                self.screenshot_order.push_back(cache_key.clone());
+            }
+            self.decoded_screenshots.insert(cache_key.clone(), existing.clone());
+            return Some(existing);
+        }
+        if let Some(orig) = orig_path_fallback {
+            let orig_str = orig.to_string_lossy();
+            if let Some(existing) = self
+                .decoded_screenshots
+                .iter()
+                .find(|(k, _)| k.ends_with(orig_str.as_ref()))
+                .map(|(_, v)| v.clone())
+            {
+                if !self.decoded_screenshots.contains_key(&cache_key) {
+                    self.screenshot_order.push_back(cache_key.clone());
+                }
+                self.decoded_screenshots.insert(cache_key.clone(), existing.clone());
+                return Some(existing);
+            }
+        }
         self.resolve_or_request_image_path_rgba(slot_key, path)
     }
 
@@ -4957,10 +5599,11 @@ fn build_ytdl_format(
     if selected.eq_ignore_ascii_case("audio") {
         return "bestaudio/best".to_string();
     }
-    if let Some(h) = selected
-        .strip_suffix('p')
-        .and_then(|digits| digits.parse::<u32>().ok())
-    {
+    if let Some(h) = selected.parse::<u32>().ok().or_else(|| {
+        selected
+            .strip_suffix('p')
+            .and_then(|digits| digits.parse::<u32>().ok())
+    }) {
         let is_shorts = stream_url.is_some_and(|u| u.contains("/shorts/"))
             || video_dimensions.is_some_and(|(w, vh)| w > 0 && vh > w);
         let dim = if is_shorts { "width" } else { "height" };
@@ -5097,6 +5740,144 @@ mod tests {
         ));
         assert!(bridge.session_screenshots.is_empty());
         assert!(bridge.single_screenshot_stack.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loading_lifecycle_min_180ms_display_and_8s_failsafe() {
+        let rt = Arc::new(Runtime::new().unwrap());
+        let dir = std::env::temp_dir().join(format!(
+            "hybrid-loading-test-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut bridge = MediaBridge::new(dir.clone(), rt);
+
+        // 1. Begin loading
+        bridge.begin_loading();
+        assert!(bridge.loading_pending);
+        assert!(bridge.ui.loading_visible);
+        assert!(bridge.ui.video_curtain_visible);
+        assert!(bridge.loading_failsafe_at.is_some());
+        assert!(bridge.loading_complete_at.is_none());
+
+        // 2. Finish loading early (< 180ms) -> Must NOT hide immediately, but schedule completion
+        bridge.finish_loading(false);
+        assert!(bridge.ui.loading_visible);
+        assert!(bridge.ui.video_curtain_visible);
+        assert!(bridge.loading_complete_at.is_some());
+
+        // 3. Poll tick before deadline -> Still visible
+        let _ = bridge.poll_events();
+        assert!(bridge.ui.loading_visible);
+
+        // 4. Advance time past complete deadline -> Poll tick hides loading
+        bridge.loading_complete_at = Some(Instant::now() - Duration::from_millis(1));
+        let dirty = bridge.poll_events();
+        assert!(dirty);
+        assert!(!bridge.ui.loading_visible);
+        assert!(!bridge.ui.video_curtain_visible);
+        assert!(!bridge.loading_pending);
+
+        // 5. Finish loading after > 180ms -> Hides immediately
+        bridge.begin_loading();
+        bridge.loading_started_at = Some(Instant::now() - Duration::from_millis(250));
+        bridge.finish_loading(false);
+        assert!(!bridge.ui.loading_visible);
+        assert!(!bridge.ui.video_curtain_visible);
+
+        // 6. Failsafe (> 8s) -> Poll tick clears
+        bridge.begin_loading();
+        bridge.loading_failsafe_at = Some(Instant::now() - Duration::from_secs(1));
+        let dirty = bridge.poll_events();
+        assert!(dirty);
+        assert!(!bridge.ui.loading_visible);
+        assert!(!bridge.ui.video_curtain_visible);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_track_cycling_and_single_track_feedback_parity() {
+        let rt = Arc::new(Runtime::new().unwrap());
+        let dir = std::env::temp_dir().join(format!(
+            "hybrid-audio-test-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut bridge = MediaBridge::new(dir.clone(), rt);
+
+        // Case 1: 0 audio tracks -> "No audio tracks found"
+        bridge.audio_tracks.clear();
+        bridge.subtitle_tracks.clear();
+        bridge.ui.toasts.clear();
+        bridge.cycle_audio_track();
+        assert_eq!(bridge.ui.toasts.len(), 1);
+        assert_eq!(bridge.ui.toasts[0].message, "No audio tracks found");
+
+        // Case 2: 1 audio track and 0 subtitles -> "No alternate audio or subtitle tracks found"
+        bridge.ui.toasts.clear();
+        bridge.audio_tracks = vec![MediaTrack {
+            id: 1,
+            title: "Stereo".into(),
+            lang: "eng".into(),
+            selected: true,
+            external: false,
+        }];
+        bridge.subtitle_tracks.clear();
+        bridge.cycle_audio_track();
+        assert_eq!(bridge.ui.toasts.len(), 1);
+        assert_eq!(
+            bridge.ui.toasts[0].message,
+            "No alternate audio or subtitle tracks found"
+        );
+
+        // Case 3: 1 audio track and subtitle tracks present -> Toggles subtitle visibility
+        bridge.ui.toasts.clear();
+        bridge.sub_visible = false;
+        bridge.subtitle_tracks = vec![MediaTrack {
+            id: 1,
+            title: "English".into(),
+            lang: "eng".into(),
+            selected: true,
+            external: false,
+        }];
+        bridge.cycle_audio_track();
+        assert!(bridge.sub_visible);
+        assert_eq!(bridge.ui.toasts.len(), 1);
+        assert_eq!(bridge.ui.toasts[0].message, "Subtitles On (Subs)");
+
+        bridge.ui.toasts.clear();
+        bridge.cycle_audio_track();
+        assert!(!bridge.sub_visible);
+        assert_eq!(bridge.ui.toasts.len(), 1);
+        assert_eq!(bridge.ui.toasts[0].message, "Subtitles Off");
+
+        // Case 4: Multiple audio tracks -> Cycles without emitting "Audio: <label>" toast
+        bridge.ui.toasts.clear();
+        bridge.audio_tracks = vec![
+            MediaTrack {
+                id: 1,
+                title: "English".into(),
+                lang: "eng".into(),
+                selected: true,
+                external: false,
+            },
+            MediaTrack {
+                id: 2,
+                title: "Japanese".into(),
+                lang: "jpn".into(),
+                selected: false,
+                external: false,
+            },
+        ];
+        bridge.current_aid = Some(1);
+        bridge.cycle_audio_track();
+        assert_eq!(bridge.current_aid, Some(2));
+        assert!(bridge.ui.toasts.is_empty(), "Normal audio cycling must NOT emit toast");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

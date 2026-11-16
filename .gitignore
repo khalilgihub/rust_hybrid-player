@@ -7,6 +7,10 @@ inspect_windows.ps1
 
 test-results/
 
+# Native packaging outputs
+packaging/dist/
+packaging/staging/
+
 # Rust build artifacts (root workspace + qa harness)
 target/
 **/target/

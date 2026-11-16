@@ -6,6 +6,7 @@ pub mod config;
 pub mod dx_bridge;
 pub mod error;
 pub mod ffi;
+pub mod input_conf;
 pub mod thumbnailer;
 
 use std::sync::Arc;
@@ -23,6 +24,7 @@ pub use config::{
 pub use dx_bridge::{DxBridge, FrameReadyCallback, ImportedVideoFrame, NUM_BUFFERS};
 pub use error::{MpvError, Result};
 pub use ffi::MpvApi;
+pub use input_conf::{TempInputConf, INPUT_CONF_CONTENT};
 pub use thumbnailer::{SeekThumbnailer, ThumbnailPayload, THUMB_CACHE_MAX_ENTRIES};
 
 /// Extracts display width and height from a `video-params` JSON object, accounting

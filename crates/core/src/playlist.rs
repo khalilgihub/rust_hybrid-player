@@ -117,18 +117,13 @@ impl PlaylistState {
         Self::default()
     }
 
-    /// Adds non-subtitle items, deduplicating by path unless already present.
-    /// Returns the index of the first added item (or first matching item if already present).
+    /// Adds non-subtitle items, deduplicating by path within this batch only.
+    /// Returns the index of the first added item.
     pub fn add_paths(&mut self, paths: impl IntoIterator<Item = (String, bool)>) -> Option<usize> {
         let mut first_idx = None;
+        let mut batch_paths = HashSet::new();
         for (path, is_url) in paths {
-            if !is_url && is_subtitle_file_path(&path) {
-                continue;
-            }
-            if let Some(existing) = self.items.iter().position(|item| item.path == path) {
-                if first_idx.is_none() {
-                    first_idx = Some(existing);
-                }
+            if (!is_url && is_subtitle_file_path(&path)) || !batch_paths.insert(path.clone()) {
                 continue;
             }
             let idx = self.items.len();
@@ -143,9 +138,6 @@ impl PlaylistState {
     pub fn add_item(&mut self, item: PlaylistItem) -> Option<usize> {
         if !item.is_url && is_subtitle_file_path(&item.path) {
             return None;
-        }
-        if let Some(existing) = self.items.iter().position(|i| i.path == item.path) {
-            return Some(existing);
         }
         let idx = self.items.len();
         self.items.push(item);
@@ -262,7 +254,7 @@ impl PlaylistState {
         };
 
         if current >= len {
-            if self.repeat == RepeatMode::All || !auto_advance {
+            if self.repeat == RepeatMode::All {
                 self.current_index = 0;
                 NavigationAction::PlayIndex(0)
             } else {

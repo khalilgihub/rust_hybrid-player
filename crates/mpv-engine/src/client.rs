@@ -37,6 +37,7 @@ use crate::ffi::{
     MPV_EVENT_SET_PROPERTY_REPLY, MPV_EVENT_SHUTDOWN, MPV_EVENT_VIDEO_RECONFIG, MPV_FORMAT_FLAG,
     MPV_FORMAT_NODE, MPV_FORMAT_STRING,
 };
+use crate::input_conf::TempInputConf;
 
 #[derive(Debug, Clone)]
 pub enum EndFileReason {
@@ -311,6 +312,7 @@ pub struct MpvClient {
     screenshot_format: Mutex<ScreenshotFormat>,
     auto_organize_screenshots: AtomicBool,
     burst_sessions: Mutex<HashMap<String, BurstSession>>,
+    _input_conf: Option<TempInputConf>,
     user_agent: String,
 }
 
@@ -318,6 +320,7 @@ impl MpvClient {
     /// Creates and initializes a `libmpv` instance with the exact startup options
     /// from `mpv-process.js:216-298` (or a headless configuration).
     pub fn new(api: Arc<MpvApi>, config: &MpvStartupConfig) -> Result<Arc<Self>> {
+        let input_conf = TempInputConf::create()?;
         let handle = unsafe { (api.create)() };
         if handle.is_null() {
             return Err(MpvError::CreateFailed);
@@ -331,7 +334,7 @@ impl MpvClient {
             );
         }
 
-        for (name, val) in config.build_option_pairs() {
+        for (name, val) in config.build_option_pairs_with_input_conf(Some(input_conf.path())) {
             let c_name = to_cstring(&name)?;
             let c_val = to_cstring(&val)?;
             let code = unsafe { (api.set_option_string)(handle, c_name.as_ptr(), c_val.as_ptr()) };
@@ -355,7 +358,7 @@ impl MpvClient {
             });
         }
 
-        Self::from_initialized_handle(api, handle, config, true)
+        Self::from_initialized_handle(api, handle, config, true, Some(input_conf))
     }
 
     /// Creates a headless secondary `libmpv` instance (used by `SeekThumbnailer`).
@@ -417,7 +420,7 @@ impl MpvClient {
             screenshot_format: ScreenshotFormat::Jpg,
             ..Default::default()
         };
-        Self::from_initialized_handle(api, handle, &cfg, false)
+        Self::from_initialized_handle(api, handle, &cfg, false, None)
     }
 
     fn from_initialized_handle(
@@ -425,6 +428,7 @@ impl MpvClient {
         handle: *mut mpv_handle,
         config: &MpvStartupConfig,
         observe_defaults: bool,
+        input_conf: Option<TempInputConf>,
     ) -> Result<Arc<Self>> {
         let signal = WakeupSignal::new()?;
         let signal_raw = Arc::into_raw(signal.clone());
@@ -466,6 +470,7 @@ impl MpvClient {
             screenshot_format: Mutex::new(config.screenshot_format),
             auto_organize_screenshots: AtomicBool::new(config.auto_organize_screenshots),
             burst_sessions: Mutex::new(HashMap::new()),
+            _input_conf: input_conf,
             user_agent: config.user_agent.clone(),
         });
 
@@ -504,9 +509,14 @@ impl MpvClient {
             );
         }
 
+        let input_conf = TempInputConf::create()?;
         let nonce: u32 = rand::rng().random();
         let pipe_name = format!(r"\\.\pipe\hybrid-mpv-{}-{nonce:08x}", std::process::id());
-        let args = config.build_subprocess_args(&pipe_name, wid_hwnd);
+        let args = config.build_subprocess_args_with_input_conf(
+            &pipe_name,
+            wid_hwnd,
+            Some(input_conf.path()),
+        );
 
         let mut cmd = Command::new(mpv_exe);
         cmd.args(&args)
@@ -573,6 +583,7 @@ impl MpvClient {
             screenshot_format: Mutex::new(config.screenshot_format),
             auto_organize_screenshots: AtomicBool::new(config.auto_organize_screenshots),
             burst_sessions: Mutex::new(HashMap::new()),
+            _input_conf: Some(input_conf),
             user_agent: config.user_agent.clone(),
         });
 
@@ -1404,6 +1415,18 @@ impl MpvClient {
         base
     }
 
+    /// Captures a subtitle-inclusive paused frame to a caller-owned temporary path.
+    /// Unlike `screenshot`, this never applies media folder organization or gallery naming.
+    pub async fn capture_paused_frame(&self, path: &Path) -> Result<PathBuf> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let path_str = path.to_string_lossy().into_owned();
+        self.command_async(&["screenshot-to-file", &path_str, ScreenshotMode::Subtitles.as_str()])
+            .await?;
+        Ok(path.to_path_buf())
+    }
+
     pub async fn screenshot(
         &self,
         mode: ScreenshotMode,
@@ -1670,14 +1693,41 @@ mod workstream_d_tests {
     #[test]
     fn subprocess_args_and_ipc_line_parsing_work() {
         let cfg = MpvStartupConfig::default();
-        let wid_args = cfg.build_subprocess_args(r"\\.\pipe\hybrid-test-ipc", Some(0x1234));
+        let input_conf = Path::new(r"C:\Temp\hybrid player input\input.conf");
+        let wid_args = cfg.build_subprocess_args_with_input_conf(
+            r"\\.\pipe\hybrid-test-ipc",
+            Some(0x1234),
+            Some(input_conf),
+        );
         assert!(wid_args.contains(&"--input-ipc-server=\\\\.\\pipe\\hybrid-test-ipc".to_string()));
+        assert_eq!(
+            wid_args
+                .iter()
+                .filter(|arg| arg.starts_with("--input-conf="))
+                .collect::<Vec<_>>(),
+            vec![&format!("--input-conf={}", input_conf.display())]
+        );
+        assert!(wid_args.contains(&"--no-config".to_string()));
         assert!(wid_args.contains(&"--vo=gpu".to_string()));
         assert!(wid_args.contains(&"--wid=4660".to_string()));
 
-        let null_args = cfg.build_subprocess_args(r"\\.\pipe\hybrid-test-ipc", None);
+        let null_args = cfg.build_subprocess_args_with_input_conf(
+            r"\\.\pipe\hybrid-test-ipc",
+            None,
+            Some(input_conf),
+        );
         assert!(null_args.contains(&"--vo=null".to_string()));
         assert!(null_args.contains(&"--force-window=no".to_string()));
+        assert!(null_args.contains(&format!("--input-conf={}", input_conf.display())));
+
+        let libmpv_opts = cfg.build_option_pairs_with_input_conf(Some(input_conf));
+        assert_eq!(
+            libmpv_opts
+                .iter()
+                .find(|(name, _)| name == "input-conf")
+                .map(|(_, value)| value.as_str()),
+            Some(input_conf.to_string_lossy().as_ref())
+        );
 
         match parse_subprocess_ipc_line(r#"{"request_id":7,"error":"success","data":42}"#) {
             Some(ParsedIpcLine::Reply {
@@ -1697,6 +1747,15 @@ mod workstream_d_tests {
                 assert_eq!(e, "property unavailable");
             }
             other => panic!("unexpected error reply: {other:?}"),
+        }
+
+        match parse_subprocess_ipc_line(
+            r#"{"event":"client-message","args":["hybrid-toggle-fullscreen"]}"#,
+        ) {
+            Some(ParsedIpcLine::Event(MpvEvent::ClientMessage { args })) => {
+                assert_eq!(args, vec!["hybrid-toggle-fullscreen"]);
+            }
+            other => panic!("unexpected client-message event: {other:?}"),
         }
 
         match parse_subprocess_ipc_line(

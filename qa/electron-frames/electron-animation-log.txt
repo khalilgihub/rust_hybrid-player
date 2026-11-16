@@ -1,0 +1,23 @@
+=== Electron previewDeletePop real-render capture ===
+CSS source: hybrid-player/src/renderer/styles/main.css:1132-1147
+t=0.00 transform=matrix(1, 0, 0, 1, 0, 0) opacity=1 filter=brightness(1)
+        boxShadow=rgb(255, 77, 77) 0px 0px 0px 2px, rgba(255, 77, 77, 0.4) 0px 12px 36px 0px
+        animations=["previewDeletePop","badgePopIn"]
+t=0.15 transform=matrix(1.03872, -0.0176192, 0.0176192, 1.03872, 0, 0) opacity=0.353591 filter=brightness(1.14577)
+        boxShadow=rgb(255, 77, 77) 0px 0px 0px 2px, rgba(255, 77, 77, 0.4) 0px 12px 36px 0px
+        animations=["previewDeletePop","badgePopIn"]
+t=0.30 transform=matrix(1.03984, -0.0181505, 0.0181505, 1.03984, 0, 0) opacity=0.122826 filter=brightness(1.15)
+        boxShadow=rgb(255, 77, 77) 0px 0px 0px 2px, rgba(255, 77, 77, 0.4) 0px 12px 36px 0px
+        animations=["previewDeletePop","badgePopIn"]
+t=0.45 transform=matrix(0.814773, 0.0188835, -0.0188835, 0.814773, 0, 15.1763) opacity=0.0415782 filter=brightness(0.800849)
+        boxShadow=rgb(255, 77, 77) 0px 0px 0px 2px, rgba(255, 77, 77, 0.4) 0px 12px 36px 0px
+        animations=["previewDeletePop","badgePopIn"]
+t=0.60 transform=matrix(0.763759, 0.0247164, -0.0247164, 0.763759, 0, 17.4444) opacity=0.0120351 filter=brightness(0.721971)
+        boxShadow=rgb(255, 77, 77) 0px 0px 0px 2px, rgba(255, 77, 77, 0.4) 0px 12px 36px 0px
+        animations=["previewDeletePop"]
+t=0.85 transform=matrix(0.749948, 0.0261341, -0.0261341, 0.749948, 0, 17.9846) opacity=0.000437568 filter=brightness(0.700626)
+        boxShadow=rgb(255, 77, 77) 0px 0px 0px 2px, rgba(255, 77, 77, 0.4) 0px 12px 36px 0px
+        animations=["previewDeletePop"]
+t=1.00 transform=matrix(0.749543, 0.0261746, -0.0261746, 0.749543, 0, 18) opacity=0 filter=brightness(0.7)
+        boxShadow=rgb(255, 77, 77) 0px 0px 0px 2px, rgba(255, 77, 77, 0.4) 0px 12px 36px 0px
+        animations=["previewDeletePop"]

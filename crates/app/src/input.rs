@@ -267,6 +267,7 @@ pub struct InputController {
     last_burst_tick: Option<Instant>,
     pub burst_interval: Duration,
     pub burst_in_flight: bool,
+    pub burst_seq: usize,
 }
 
 impl InputController {
@@ -284,6 +285,7 @@ impl InputController {
             last_burst_tick: None,
             burst_interval: BURST_FRAME_INTERVAL,
             burst_in_flight: false,
+            burst_seq: 0,
         }
     }
 
@@ -365,6 +367,12 @@ impl InputController {
             return Vec::new();
         }
 
+        // Active-media guard (`shortcuts.js:846-876`). Keep this after carousel/Escape handling
+        // and before screenshot hold processing so only resolved shortcut actions are gated.
+        if !ctx.has_active_media && ShortcutManager::requires_media(&action_id) {
+            return Vec::new();
+        }
+
         if action_id == "screenshot" {
             if !ctx.has_active_media {
                 return Vec::new();
@@ -420,6 +428,7 @@ impl InputController {
             let was_pressed = matches_active;
             self.active_hold = None;
             self.burst_active = false;
+            self.burst_seq = 0;
             self.last_burst_tick = None;
             if was_burst {
                 return vec![InputAction::StopBurstCapture];
@@ -514,6 +523,7 @@ impl InputController {
                 && now.saturating_duration_since(started_at) >= BURST_HOLD_THRESHOLD
             {
                 self.burst_active = true;
+                self.burst_seq = 0;
                 self.last_burst_tick = Some(now);
                 actions.push(InputAction::StartBurstCapture);
             } else if self.burst_active {
@@ -522,7 +532,10 @@ impl InputController {
                         .last_burst_tick
                         .map(|t| now.saturating_duration_since(t) >= self.burst_interval)
                         .unwrap_or(true);
-                if due {
+                // Electron pauses the burst after frame 1 while mpv is paused; avoid writing
+                // duplicate static frames and matching disk churn.
+                if due && (self.burst_seq == 0 || ctx.is_playing) {
+                    self.burst_seq += 1;
                     self.last_burst_tick = Some(now);
                     actions.push(InputAction::BurstTickCapture);
                 }
@@ -539,6 +552,7 @@ impl InputController {
         self.active_hold = None;
         if self.burst_active {
             self.burst_active = false;
+            self.burst_seq = 0;
             self.last_burst_tick = None;
             return vec![InputAction::StopBurstCapture];
         }
@@ -548,6 +562,7 @@ impl InputController {
     fn cancel_burst(&mut self) {
         self.active_hold = None;
         self.burst_active = false;
+        self.burst_seq = 0;
         self.last_burst_tick = None;
     }
 

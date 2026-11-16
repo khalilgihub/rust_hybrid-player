@@ -45,6 +45,8 @@ struct GlassInstanceInput {
     @location(12) ring_color: vec4<f32>,
     // [x, y, w, h] clip rect in target px (w <= 0 disables fragment clip)
     @location(13) clip_rect: vec4<f32>,
+    // x = rotation in radians; yzw reserved
+    @location(14) rotation: vec4<f32>,
 };
 
 struct GlassVertexOut {
@@ -79,7 +81,16 @@ fn vs_sdf_glass(in: GlassInstanceInput) -> GlassVertexOut {
     let corner = corners[in.vertex_index % 6u];
     let pad = max(in.shadow_geom.z * 1.5 + abs(in.shadow_geom.w) + max(abs(in.shadow_geom.x), abs(in.shadow_geom.y)), in.extra.z) + 4.0;
     let local_px = corner * (in.rect.zw + vec2<f32>(pad));
-    let screen_px = in.rect.xy + local_px;
+    let rot = in.rotation.x;
+    let rc = cos(rot);
+    let rs = sin(rot);
+    // Rotate only the screen-space placement. `local_px` stays unrotated so the
+    // SDF rounded-box, radii, gradients and border math remain axis-aligned.
+    let rotated_local = vec2<f32>(
+        local_px.x * rc - local_px.y * rs,
+        local_px.x * rs + local_px.y * rc
+    );
+    let screen_px = in.rect.xy + rotated_local;
     let vp = max(u_glass.viewport_time.xy, vec2<f32>(1.0));
     let ndc = vec2<f32>(
         (screen_px.x / vp.x) * 2.0 - 1.0,
@@ -97,7 +108,13 @@ fn vs_sdf_glass(in: GlassInstanceInput) -> GlassVertexOut {
     out.border_color_0 = in.border_color_0;
     out.border_color_1 = in.border_color_1;
     out.border_color_2 = in.border_color_2;
-    out.shadow_geom = in.shadow_geom;
+    let shadow_off = in.shadow_geom.xy;
+    out.shadow_geom = vec4<f32>(
+        shadow_off.x * rc - shadow_off.y * rs,
+        shadow_off.x * rs + shadow_off.y * rc,
+        in.shadow_geom.z,
+        in.shadow_geom.w
+    );
     out.shadow_color = in.shadow_color;
     out.inset_highlight = in.inset_highlight;
     out.extra = in.extra;

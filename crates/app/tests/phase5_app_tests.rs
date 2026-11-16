@@ -157,6 +157,299 @@ fn input_screenshot_tap_vs_hold_to_burst_and_mouse_button() {
 }
 
 #[test]
+fn input_welcome_blocks_every_media_required_shortcut_family() {
+    let custom = BTreeMap::from([
+        ("stop".to_string(), "KeyX".to_string()),
+        ("toggle-lock".to_string(), "KeyQ".to_string()),
+    ]);
+    let mut input = InputController::new(custom, 3);
+    let welcome = InputContext::default();
+    let now = Instant::now();
+
+    let cases = [
+        ("Space", KeyModifiers::default(), "toggle-play"),
+        ("KeyA", KeyModifiers::default(), "cycle-audio"),
+        ("KeyX", KeyModifiers::default(), "stop"),
+        ("ArrowLeft", KeyModifiers::default(), "seek-back-5"),
+        ("ArrowRight", KeyModifiers::default(), "seek-forward-5"),
+        ("Digit0", KeyModifiers::default(), "seek-0"),
+        ("Digit9", KeyModifiers::default(), "seek-90"),
+        ("BracketRight", KeyModifiers::default(), "speed-up"),
+        ("Period", KeyModifiers::default(), "frame-forward"),
+        ("KeyI", KeyModifiers::default(), "toggle-stats"),
+        ("KeyC", KeyModifiers::default(), "toggle-subtitles"),
+        ("KeyE", KeyModifiers::default(), "toggle-equalizer"),
+        ("KeyG", KeyModifiers::default(), "sub-delay-down"),
+        (
+            "KeyS",
+            KeyModifiers {
+                shift: true,
+                ..Default::default()
+            },
+            "screenshot-png",
+        ),
+        ("KeyD", KeyModifiers::default(), "delete-latest-screenshot"),
+        ("KeyZ", KeyModifiers::default(), "restore-latest-screenshot"),
+        ("KeyT", KeyModifiers::default(), "toggle-time-format"),
+        ("KeyR", KeyModifiers::default(), "toggle-ab-loop"),
+        ("KeyQ", KeyModifiers::default(), "toggle-lock"),
+    ];
+
+    for (index, (code, mods, action)) in cases.into_iter().enumerate() {
+        assert!(
+            input
+                .on_key_down(now, code, index as u32, mods, false, &welcome)
+                .is_empty(),
+            "{action} must not run without active media"
+        );
+    }
+
+    // Screenshot has its own hold path, but it must obey the same central media guard.
+    assert!(input
+        .on_key_down(now, "KeyS", 100, KeyModifiers::default(), false, &welcome)
+        .is_empty());
+    assert!(input
+        .on_key_up("KeyS", 100, KeyModifiers::default(), &welcome)
+        .is_empty());
+    let (ticks, _, _) = input.tick(now + BURST_HOLD_THRESHOLD, &welcome);
+    assert!(ticks.is_empty());
+    assert!(!input.is_burst_active());
+}
+
+#[test]
+fn input_welcome_allows_non_media_shortcuts_and_preserves_escape_carousel() {
+    let mut input = InputController::new(BTreeMap::new(), 3);
+    let welcome = InputContext::default();
+    let now = Instant::now();
+
+    let allowed = [
+        ("ArrowUp", KeyModifiers::default(), "volume-up"),
+        ("ArrowDown", KeyModifiers::default(), "volume-down"),
+        ("KeyM", KeyModifiers::default(), "toggle-mute"),
+        ("KeyF", KeyModifiers::default(), "toggle-fullscreen"),
+        (
+            "KeyL",
+            KeyModifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            "toggle-playlist",
+        ),
+        ("KeyB", KeyModifiers::default(), "toggle-bg-settings"),
+        (
+            "KeyU",
+            KeyModifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            "unlock-ui",
+        ),
+        (
+            "KeyO",
+            KeyModifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            "open-file",
+        ),
+        (
+            "KeyO",
+            KeyModifiers {
+                ctrl: true,
+                shift: true,
+                ..Default::default()
+            },
+            "open-multiple-files",
+        ),
+        (
+            "KeyF",
+            KeyModifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            "open-folder",
+        ),
+        (
+            "KeyN",
+            KeyModifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            "open-network-stream",
+        ),
+        (
+            "Comma",
+            KeyModifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            "toggle-settings",
+        ),
+        (
+            "KeyQ",
+            KeyModifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            "quit",
+        ),
+        (
+            "KeyD",
+            KeyModifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            "toggle-screenshot-carousel",
+        ),
+        (
+            "KeyZ",
+            KeyModifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            "toggle-restore-carousel",
+        ),
+    ];
+
+    for (index, (code, mods, action)) in allowed.into_iter().enumerate() {
+        assert_eq!(
+            input.on_key_down(now, code, index as u32, mods, false, &welcome),
+            vec![InputAction::ShortcutAction(action.to_string())]
+        );
+    }
+
+    assert_eq!(
+        input.on_key_down(
+            now,
+            "Escape",
+            100,
+            KeyModifiers::default(),
+            false,
+            &InputContext {
+                dropdown_open: true,
+                ..welcome
+            }
+        ),
+        vec![InputAction::DismissModalOrPopover]
+    );
+    assert_eq!(
+        input.on_key_down(now, "Escape", 101, KeyModifiers::default(), false, &welcome),
+        vec![InputAction::ExitFullscreen]
+    );
+
+    // Carousel navigation and confirmation are intercepted before media gating.
+    let carousel = InputContext {
+        carousel_open: true,
+        ..welcome
+    };
+    assert_eq!(
+        input.on_key_down(
+            now,
+            "ArrowLeft",
+            102,
+            KeyModifiers::default(),
+            false,
+            &carousel
+        ),
+        vec![InputAction::CarouselNavigate(-1)]
+    );
+    assert_eq!(
+        input.on_key_down(now, "KeyD", 103, KeyModifiers::default(), false, &carousel),
+        vec![InputAction::CarouselConfirmAction]
+    );
+    assert_eq!(
+        input.on_key_down(
+            now,
+            "Escape",
+            104,
+            KeyModifiers::default(),
+            false,
+            &carousel
+        ),
+        vec![InputAction::CarouselClose]
+    );
+}
+
+#[test]
+fn input_media_gate_preserves_screenshot_hold_and_lock_unlock_ordering() {
+    let custom = BTreeMap::from([("toggle-lock".to_string(), "KeyQ".to_string())]);
+    let mut input = InputController::new(custom, 3);
+    let now = Instant::now();
+    let media = InputContext {
+        has_active_media: true,
+        ..Default::default()
+    };
+
+    // Existing screenshot hold behavior remains intact when media is active.
+    assert!(input
+        .on_key_down(now, "KeyS", 1, KeyModifiers::default(), false, &media)
+        .is_empty());
+    let (start, _, _) = input.tick(now + BURST_HOLD_THRESHOLD, &media);
+    assert_eq!(start, vec![InputAction::StartBurstCapture]);
+    assert_eq!(
+        input.on_key_up("KeyS", 1, KeyModifiers::default(), &media),
+        vec![InputAction::StopBurstCapture]
+    );
+
+    // The media guard follows the lock guard, allowing only the configured unlock action.
+    let locked_without_media = InputContext {
+        is_locked: true,
+        ..Default::default()
+    };
+    assert!(input
+        .on_key_down(
+            now,
+            "KeyQ",
+            2,
+            KeyModifiers::default(),
+            false,
+            &locked_without_media
+        )
+        .is_empty());
+    assert!(input
+        .on_key_down(
+            now,
+            "Space",
+            3,
+            KeyModifiers::default(),
+            false,
+            &locked_without_media
+        )
+        .is_empty());
+    assert_eq!(
+        input.on_key_down(
+            now,
+            "KeyU",
+            4,
+            KeyModifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            false,
+            &locked_without_media
+        ),
+        vec![InputAction::ShortcutAction("unlock-ui".to_string())]
+    );
+
+    // Modal Escape must still dismiss UI even without active media.
+    let modal_without_media = InputContext {
+        modal_open: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        input.on_key_down(
+            now,
+            "Escape",
+            5,
+            KeyModifiers::default(),
+            false,
+            &modal_without_media
+        ),
+        vec![InputAction::DismissModalOrPopover]
+    );
+}
+
+#[test]
 fn input_escape_priority_wheel_gestures_and_drop_routing() {
     let mut input = InputController::new(BTreeMap::new(), 3);
 
@@ -1081,8 +1374,10 @@ fn workstream_b_live_seek_skip_lock_eq_debounce_subtitles_and_resume() {
     bridge.play_playlist_index(0);
     assert!(bridge.pending_resume_seek.is_none());
 
-    // Single-item playlist queues resume seek
+    // Single-item playlist queues resume seek after the previous multi-item selection is cleared.
     bridge.playlist.items.truncate(1);
+    bridge.current_file = None;
+    bridge.ui.playing = false;
     bridge.play_playlist_index(0);
     assert!(bridge.pending_resume_seek.is_some());
 

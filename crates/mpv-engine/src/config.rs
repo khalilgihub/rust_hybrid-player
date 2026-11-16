@@ -1,7 +1,7 @@
 //! Startup configuration, observed property list, and libmpv path resolution.
 //!
-//! Mirrors `hybrid-player/src/main/mpv-process.js:216-298` and `:703-725` without
-//! `--wid` or `input.conf` hacks.
+//! Mirrors `hybrid-player/src/main/mpv-process.js:216-298` and `:703-725`.
+//! The client owns the per-process `input.conf` referenced by these options.
 
 use std::path::{Path, PathBuf};
 
@@ -119,6 +119,14 @@ impl MpvStartupConfig {
     /// Returns the exact ordered `(name, value)` option pairs from
     /// `mpv-process.js:216-298` for offscreen `vo=libmpv` rendering.
     pub fn build_option_pairs(&self) -> Vec<(String, String)> {
+        self.build_option_pairs_with_input_conf(None)
+    }
+
+    /// Builds libmpv options, optionally pointing at the client-owned input bindings.
+    pub fn build_option_pairs_with_input_conf(
+        &self,
+        input_conf_path: Option<&Path>,
+    ) -> Vec<(String, String)> {
         let mut opts = Vec::with_capacity(36);
         let push = |opts: &mut Vec<(String, String)>, k: &str, v: &str| {
             opts.push((k.to_owned(), v.to_owned()));
@@ -172,6 +180,9 @@ impl MpvStartupConfig {
         push(&mut opts, "demuxer-max-back-bytes", "50MiB");
 
         push(&mut opts, "input-default-bindings", "no");
+        if let Some(path) = input_conf_path {
+            push(&mut opts, "input-conf", &path.to_string_lossy());
+        }
         push(&mut opts, "cursor-autohide", "no");
         push(&mut opts, "hr-seek", "yes");
         push(&mut opts, "volume-max", "200");
@@ -210,6 +221,16 @@ impl MpvStartupConfig {
 
     /// Returns CLI flags for launching external `mpv.exe --wid=<hwnd>` fallback (`mpv-process.js:420-506`).
     pub fn build_subprocess_args(&self, pipe_name: &str, wid_hwnd: Option<isize>) -> Vec<String> {
+        self.build_subprocess_args_with_input_conf(pipe_name, wid_hwnd, None)
+    }
+
+    /// Builds subprocess arguments, optionally including the client-owned input bindings.
+    pub fn build_subprocess_args_with_input_conf(
+        &self,
+        pipe_name: &str,
+        wid_hwnd: Option<isize>,
+        input_conf_path: Option<&Path>,
+    ) -> Vec<String> {
         let safe_ua: String = self
             .user_agent
             .chars()
@@ -236,7 +257,6 @@ impl MpvStartupConfig {
             "--osd-level=0".to_owned(),
             format!("--input-ipc-server={pipe_name}"),
             format!("--hwdec={}", self.hwdec),
-            format!("--hwdec-codecs={}", self.hwdec_codecs),
             if wid_hwnd.is_some() {
                 "--vo=gpu".to_owned()
             } else {
@@ -264,14 +284,18 @@ impl MpvStartupConfig {
             "--demuxer-max-back-bytes=50MiB".to_owned(),
             "--no-config".to_owned(),
             "--input-default-bindings=no".to_owned(),
-            "--input-vo-keyboard=no".to_owned(),
+        ];
+        if let Some(path) = input_conf_path {
+            args.push(format!("--input-conf={}", path.to_string_lossy()));
+        }
+        args.extend([
             "--cursor-autohide=no".to_owned(),
             "--hr-seek=yes".to_owned(),
             "--hr-seek-framedrop=no".to_owned(),
             "--volume-max=200".to_owned(),
             "--sub-codepage=auto".to_owned(),
             format!("--user-agent={safe_ua}"),
-        ];
+        ]);
         if self.mute_audio_output {
             args.push("--ao=null".to_owned());
         }
@@ -297,6 +321,8 @@ impl MpvStartupConfig {
         } else {
             args.push("--force-window=no".to_owned());
             args.push("--mute=yes".to_owned());
+            args.push("--pause=yes".to_owned());
+            args.push("--audio=no".to_owned());
         }
         args
     }

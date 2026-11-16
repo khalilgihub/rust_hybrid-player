@@ -21,6 +21,8 @@ impl ZIndex {
     pub const ACCORDION_CONTENT: i32 = 5;
     /// `main.css:400, 1160, 1365, 2591`; `controls.css:525` — curtain, subtitle overlay, chapter markers, carousel nav.
     pub const VIDEO_OVERLAY_BASE: i32 = 10;
+    pub const PAUSED_FRAME_OVERLAY: i32 = 1;
+    pub const VIDEO_CURTAIN: i32 = 10;
     /// `animations.css:555`; `main.css:1258, 1303` — loading spinner, carousel badge/close button.
     pub const LOADING_SPINNER: i32 = 12;
     /// `animations.css:532`; `main.css:1482` — `.center-play-overlay`, `.welcome-screen`.
@@ -173,6 +175,43 @@ pub struct ThemeTokens {
     pub volume_osd_border: [f32; 4],
     pub volume_osd_fg: [f32; 4],
     pub volume_osd_pct: [f32; 4],
+    // `--shadow-sm/md/lg/glow` (`themes.css:164-167`) — RGBA where A is the
+    // CSS shadow alpha; blur/offset are fixed by the CSS declarations.
+    pub shadow_sm: [f32; 4],
+    pub shadow_md: [f32; 4],
+    pub shadow_lg: [f32; 4],
+    pub shadow_glow: [f32; 4],
+}
+
+impl ThemeTokens {
+    /// `box-shadow` blur radius for each baseline shadow token.
+    pub const fn shadow_blur(token: ShadowToken) -> f32 {
+        match token {
+            ShadowToken::Sm => 8.0,
+            ShadowToken::Md => 20.0,
+            ShadowToken::Lg => 40.0,
+            ShadowToken::Glow => 20.0,
+        }
+    }
+
+    /// `box-shadow` Y offset for each baseline shadow token.
+    pub const fn shadow_offset_y(token: ShadowToken) -> f32 {
+        match token {
+            ShadowToken::Sm => 2.0,
+            ShadowToken::Md => 4.0,
+            ShadowToken::Lg => 8.0,
+            ShadowToken::Glow => 0.0,
+        }
+    }
+}
+
+/// The four CSS shadow tokens (blur/offset are fixed; color varies per theme).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShadowToken {
+    Sm,
+    Md,
+    Lg,
+    Glow,
 }
 
 impl ThemeTokens {
@@ -214,6 +253,10 @@ impl ThemeTokens {
                 glass_blur_px: 20.0,
                 glass_border: rgba(255, 255, 255, 0.06),
                 brand_glass_opacity: 0.62,
+                shadow_sm: rgba(0, 0, 0, 0.30),
+                shadow_md: rgba(0, 0, 0, 0.50),
+                shadow_lg: rgba(0, 0, 0, 0.70),
+                shadow_glow: rgba(229, 9, 20, 0.30),
                 brand_text_high: rgba8(0xe8, 0xed, 0xf6, 255),
                 brand_text_mid: rgba8(0xb8, 0xc3, 0xd6, 255),
                 brand_card_bg: rgba8(0x11, 0x19, 0x23, 255),
@@ -263,6 +306,10 @@ impl ThemeTokens {
                 glass_blur_px: 25.0,
                 glass_border: rgba(255, 255, 255, 0.04),
                 brand_glass_opacity: 0.56,
+                shadow_sm: rgba(0, 0, 0, 0.50),
+                shadow_md: rgba(0, 0, 0, 0.70),
+                shadow_lg: rgba(0, 0, 0, 0.90),
+                shadow_glow: rgba(229, 9, 20, 0.25),
                 brand_text_high: rgba8(0xe8, 0xed, 0xf6, 255),
                 brand_text_mid: rgba8(0xa4, 0xb1, 0xc7, 255),
                 brand_card_bg: rgba8(0x0d, 0x14, 0x1d, 255),
@@ -312,6 +359,10 @@ impl ThemeTokens {
                 glass_blur_px: 20.0,
                 glass_border: rgba(0, 0, 0, 0.06),
                 brand_glass_opacity: 0.75,
+                shadow_sm: rgba(0, 0, 0, 0.08),
+                shadow_md: rgba(0, 0, 0, 0.12),
+                shadow_lg: rgba(0, 0, 0, 0.18),
+                shadow_glow: rgba(229, 9, 20, 0.15),
                 brand_text_high: rgba8(0x1d, 0x24, 0x30, 255),
                 brand_text_mid: rgba8(0x42, 0x54, 0x70, 255),
                 brand_card_bg: rgba8(0xf3, 0xf7, 0xfd, 255),

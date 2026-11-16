@@ -18,7 +18,7 @@ use hybrid_ui::fonts::{FontRole, TextEngine};
 use hybrid_ui::icons::{SvgRasterizer, SvgVariant};
 use hybrid_ui::primitives::{CursorHint, HitTarget, RectPx, TextAlign, UiFrameOutput, UiTextRun};
 use hybrid_ui::state::{
-    BgControlInputType, CarouselMode, ModalId, RecordingIndicatorMode, ToastItem, ToastKind,
+    BgControlInputType, CarouselMode, DropdownKind, ModalId, RecordingIndicatorMode, ToastItem, ToastKind,
     UiState, WindowMaximizeState, BG_CONTROLS_CATALOG, PLAYLIST_ITEM_HEIGHT,
 };
 use hybrid_ui::svg_catalog::SvgId;
@@ -31,7 +31,7 @@ use hybrid_win32_shell::{
 use tokio::runtime::Runtime;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
@@ -42,6 +42,7 @@ use crate::input::{
     InputController, KeyModifiers,
 };
 use crate::media_bridge::{FocusedTextField, MediaBridge};
+use crate::network_monitor::{has_online_network_adapter, spawn_network_change_listener};
 
 #[inline]
 fn rect_arr(r: RectPx) -> [f32; 4] {
@@ -365,7 +366,8 @@ impl UiGpuBridge {
                 UiTexturedQuad::solid(r.z_index, rect_arr(r.rect), r.color)
             }
             .with_corner_radii(r.corner_radii)
-            .with_border(r.border_width, r.border_color);
+            .with_border(r.border_width, r.border_color)
+            .with_rotation_deg(r.rotation_deg);
             if let Some(clip) = r.clip_rect {
                 q = q.with_clip_rect(rect_arr(clip));
             }
@@ -380,9 +382,11 @@ impl UiGpuBridge {
                     .flatten()
             });
             if let Some(&(tex_id, _, _)) = tex_entry {
+                let b = slot.brightness.clamp(0.0, 1.0);
                 let mut q = UiTexturedQuad::textured(slot.z_index, rect_arr(slot.rect), tex_id)
-                    .with_tint([1.0, 1.0, 1.0, slot.opacity])
-                    .with_corner_radius(slot.corner_radius);
+                    .with_tint([b, b, b, slot.opacity])
+                    .with_corner_radius(slot.corner_radius)
+                    .with_rotation_deg(slot.rotation_deg);
                 if let Some(clip) = slot.clip_rect {
                     q = q.with_clip_rect(rect_arr(clip));
                 }
@@ -509,11 +513,14 @@ impl UiGpuBridge {
 
         if let Some(cached) = self.text_textures.get(&key) {
             let (tex_id, tw, th) = (*cached)?;
-            return Some(UiTexturedQuad::textured(
-                run.z_index,
-                [snapped_x, snapped_y, tw as f32, th as f32],
-                tex_id,
-            ));
+            return Some(
+                UiTexturedQuad::textured(
+                    run.z_index,
+                    [snapped_x, snapped_y, tw as f32, th as f32],
+                    tex_id,
+                )
+                .with_rotation_deg(run.rotation_deg),
+            );
         }
 
         let max_w = if run.rect.width > 1.0 {
@@ -617,11 +624,14 @@ impl UiGpuBridge {
             .upload_rgba8(device, queue, &run.id, box_w_px, box_h_px, &bitmap);
         self.text_textures
             .insert(key, Some((tex_id, box_w_px, box_h_px)));
-        Some(UiTexturedQuad::textured(
-            run.z_index,
-            [snapped_x, snapped_y, box_w_px as f32, box_h_px as f32],
-            tex_id,
-        ))
+        Some(
+            UiTexturedQuad::textured(
+                run.z_index,
+                [snapped_x, snapped_y, box_w_px as f32, box_h_px as f32],
+                tex_id,
+            )
+            .with_rotation_deg(run.rotation_deg),
+        )
     }
 }
 
@@ -943,6 +953,13 @@ pub fn render_headless_snapshot(opts: &HeadlessSnapshotOptions) -> Result<(), St
     };
     ui_state.playlist.open = opts.playlist_open;
 
+    if let Some(t) = opts.screenshot_anim_t {
+        ui_state.carousel_mode = CarouselMode::SinglePreview;
+        ui_state.screenshot_badge = Some(("DELETED".into(), true));
+        ui_state.anim.trigger_screenshot_delete();
+        ui_state.anim.screenshot_t = t;
+    }
+
     match opts.overlay {
         SnapshotOverlayKind::None => {}
         SnapshotOverlayKind::BurstPill => {
@@ -1147,12 +1164,18 @@ struct DesktopApp {
     proxy: EventLoopProxy<AppUserEvent>,
     single_instance: Option<SingleInstanceServer>,
     state: Option<DesktopSurfaceState>,
+    network_rx: std::sync::mpsc::Receiver<()>,
+    last_network_online: bool,
     mods: ModifiersState,
     cursor_dip: (f32, f32),
     mouse_down: bool,
     active_slider_drag: Option<(HitTarget, RectPx)>,
     last_left_release: Option<(Instant, (f32, f32))>,
     pending_video_click: Option<Instant>,
+    pending_drop_paths: Vec<PathBuf>,
+    drop_flush_at: Option<Instant>,
+    pending_companion_subtitles: Vec<PathBuf>,
+    companion_subtitle_flush_at: Option<Instant>,
     started_at: Instant,
     last_tick: Instant,
     last_shell_theme: ThemeMode,
@@ -1265,7 +1288,14 @@ impl DesktopApp {
                 InputAction::TogglePlaylistDrawer => self.bridge.toggle_playlist(),
                 InputAction::ExitFullscreen => {
                     if let Some(st) = &self.state {
-                        let _ = st.subclass.set_fullscreen(false);
+                        if st.subclass.is_fullscreen() {
+                            log_fullscreen_event(
+                                "exit",
+                                "reason=escape_or_shortcut",
+                                &self.bridge.user_data_dir,
+                            );
+                            let _ = st.subclass.set_fullscreen(false);
+                        }
                     }
                     self.sync_window_maximize_state();
                     self.ui_dirty = true;
@@ -1306,6 +1336,11 @@ impl DesktopApp {
             HitTarget::FullscreenToggle => {
                 if let Some(st) = &self.state {
                     let next = !st.subclass.is_fullscreen();
+                    log_fullscreen_event(
+                        "toggle",
+                        &format!("target_fullscreen={next}"),
+                        &self.bridge.user_data_dir,
+                    );
                     let _ = st.subclass.set_fullscreen(next);
                 }
                 self.sync_window_maximize_state();
@@ -1422,6 +1457,18 @@ impl DesktopApp {
         st.accesskit
             .update_if_active(|| scale_a11y_tree_for_window(&frame.a11y_tree, a11y_dpr));
 
+        if !self.bridge.ui.paused_frame_visible {
+            if let Some(key) = st
+                .uploaded_image_sources
+                .keys()
+                .find(|key| key.starts_with("paused-frame:"))
+                .cloned()
+            {
+                st.uploaded_image_sources.remove(&key);
+                st.gpu_bridge.remove_image(&key);
+            }
+        }
+
         let cur_file_prefix = format!("{}|", self.bridge.current_file.as_deref().unwrap_or(""));
         let keep_latest_hover = self.bridge.ui.hover_thumb_has_frame
             && self.bridge.ui.hover_thumb_norm.is_some()
@@ -1439,7 +1486,26 @@ impl DesktopApp {
         }
 
         for slot in &frame.image_slots {
-            if let Some(norm_str) = slot.key.strip_prefix("hover-thumb:") {
+            if let Some(generation_str) = slot.key.strip_prefix("paused-frame:") {
+                let source_id = format!("paused-frame:{generation_str}");
+                let needs_upload = st
+                    .uploaded_image_sources
+                    .get(&slot.key)
+                    .is_none_or(|previous| previous != &source_id);
+                if needs_upload {
+                    if let Some((width, height, rgba)) = self.bridge.paused_frame_data.as_ref() {
+                        st.gpu_bridge.set_image_rgba(
+                            &st.device,
+                            &st.queue,
+                            &slot.key,
+                            *width,
+                            *height,
+                            rgba,
+                        );
+                        st.uploaded_image_sources.insert(slot.key.clone(), source_id);
+                    }
+                }
+            } else if let Some(norm_str) = slot.key.strip_prefix("hover-thumb:") {
                 if let Ok(norm) = norm_str.parse::<f32>() {
                     let src_id = format!(
                         "{}|{}",
@@ -1652,6 +1718,40 @@ impl DesktopApp {
         st.last_frame_output = Some(frame);
         self.ui_dirty = false;
     }
+
+    fn process_drop_batch(&mut self) {
+        let paths = std::mem::take(&mut self.pending_drop_paths);
+        if paths.is_empty() {
+            return;
+        }
+        let has_media = !self.bridge.ui.welcome_active || self.bridge.current_file.is_some();
+        match classify_dropped_files(&paths, has_media) {
+            DroppedFilesPlan::LoadSubtitlesOnly(subs) => {
+                self.bridge.add_companion_subtitles(&subs);
+            }
+            DroppedFilesPlan::SubtitlesWithoutMedia => {
+                self.bridge
+                    .push_toast(ToastKind::Info, "Open a video first before loading subtitles");
+            }
+            DroppedFilesPlan::OpenMedia {
+                media_files,
+                companion_subtitles,
+                replace_playlist,
+            } => {
+                if !companion_subtitles.is_empty() {
+                    self.pending_companion_subtitles.extend(companion_subtitles);
+                    self.companion_subtitle_flush_at =
+                        Some(Instant::now() + Duration::from_millis(300));
+                }
+                self.bridge.open_files(&media_files, replace_playlist, true);
+            }
+            DroppedFilesPlan::Empty => {}
+        }
+        self.ui_dirty = true;
+        if let Some(st) = &self.state {
+            st.window.request_redraw();
+        }
+    }
 }
 
 fn load_app_window_icon() -> Option<winit::window::Icon> {
@@ -1670,6 +1770,41 @@ fn is_network_media_arg(raw: &str) -> bool {
         || lower.starts_with("rtmps://")
         || lower.starts_with("srt://")
         || lower.starts_with("ytdl://")
+}
+
+fn dropdown_meta(kind: DropdownKind, ui: &UiState) -> (HitTarget, usize) {
+    match kind {
+        DropdownKind::SettingsTheme => (HitTarget::SettingsThemeSelect, 3),
+        DropdownKind::SettingsMotion => (HitTarget::SettingsMotionSelect, 3),
+        DropdownKind::SettingsSeekStep => (HitTarget::SettingsSeekStepSelect, 3),
+        DropdownKind::SettingsScreenshotFormat => (HitTarget::SettingsScreenshotFormatSelect, 3),
+        DropdownKind::SettingsMouseScreenshot => (HitTarget::SettingsMouseScreenshotSelect, 4),
+        DropdownKind::EqPreset => (HitTarget::EqPresetSelect, 10),
+        DropdownKind::YoutubeQuality => {
+            (HitTarget::YoutubeQualityButton, ui.youtube_quality_options.len().max(2))
+        }
+        DropdownKind::BgGridmotionAspectRatio => (
+            HitTarget::BgControlInput("bgGridmotionAspectRatio".to_string()),
+            3,
+        ),
+    }
+}
+
+fn log_fullscreen_event(event: &str, details: &str, user_data_dir: &std::path::Path) {
+    if std::env::var("HYBRID_FS_DEBUG").map(|v| v == "1").unwrap_or(false) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let line = format!("[{ts}ms] [FULLSCREEN-LOG] {event} | {details}\n");
+        eprint!("{line}");
+        let log_path = user_data_dir.join("fullscreen-debug.log");
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+    }
 }
 
 impl ApplicationHandler<AppUserEvent> for DesktopApp {
@@ -1958,8 +2093,19 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                         st.window.request_redraw();
                     }
                 }
+                ShellWindowEvent::FullscreenChanged(fs) => {
+                    log_fullscreen_event(
+                        "changed",
+                        &format!("is_fullscreen={fs}"),
+                        &self.bridge.user_data_dir,
+                    );
+                    self.sync_window_maximize_state();
+                    self.ui_dirty = true;
+                    if let Some(st) = &self.state {
+                        st.window.request_redraw();
+                    }
+                }
                 ShellWindowEvent::MaximizedChanged(_)
-                | ShellWindowEvent::FullscreenChanged(_)
                 | ShellWindowEvent::BoundsAnimating(_) => {
                     self.sync_window_maximize_state();
                     self.ui_dirty = true;
@@ -2081,6 +2227,7 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                 self.cursor_dip = ((position.x / dpr) as f32, (position.y / dpr) as f32);
                 self.input.cursor_tracker.record_activity(Instant::now());
                 self.input.chrome_hide.record_activity(Instant::now());
+                self.bridge.ui.notify_activity();
 
                 let mut needs_redraw = false;
 
@@ -2146,7 +2293,13 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                 if self.bridge.ui.hovered_target != next_hover {
                     self.bridge.ui.hovered_target = next_hover.clone();
                     self.bridge.ui.hover_tooltip_elapsed_secs = 0.0;
+                    if next_hover == Some(HitTarget::UnlockControls) {
+                        self.bridge.ui.set_unlock_hovered(true);
+                    }
                     needs_redraw = true;
+                }
+                if self.bridge.ui.hovered_target != Some(HitTarget::UnlockControls) {
+                    self.bridge.ui.set_unlock_hovered(false);
                 }
 
                 let next_grid_card = if self.bridge.ui.welcome_active
@@ -2317,11 +2470,19 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                         if is_slider_target(&region.target) {
                             self.active_slider_drag = Some((region.target.clone(), region.rect));
                             if region.target == HitTarget::ProgressSeek {
+                                let rx = if region.rect.width > 0.0 {
+                                    ((self.cursor_dip.0 - region.rect.x) / region.rect.width).clamp(0.0, 1.0)
+                                } else {
+                                    0.5
+                                };
                                 self.bridge.is_dragging_progress = true;
                                 self.bridge.ui.is_dragging_progress = true;
                                 self.bridge.ui.hover_thumb_norm = None;
                                 self.bridge.ui.hover_thumb_has_frame = false;
                                 self.bridge.ui.hover_thumb_loading = false;
+                                if !self.bridge.ui.is_live_stream && self.bridge.ui.duration_secs > 0.0 {
+                                    self.bridge.seek_normalized(rx as f64);
+                                }
                             }
                             if region.target == HitTarget::VolumeSlider {
                                 self.bridge.ui.volume_spring.dragging = true;
@@ -2640,6 +2801,124 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                         return;
                     }
 
+                    // 1.5. Active dropdown keyboard navigation (`settings.js:1620-1655`)
+                    if let Some(kind) = self.bridge.ui.active_dropdown {
+                        if event.state == ElementState::Pressed {
+                            let (trigger, count) = dropdown_meta(kind, &self.bridge.ui);
+                            match code {
+                                KeyCode::Escape => {
+                                    self.bridge.ui.active_dropdown = None;
+                                    self.bridge.ui.focused_target = Some(trigger);
+                                    self.bridge.ui.focus_visible = true;
+                                    self.ui_dirty = true;
+                                    if let Some(st) = &self.state {
+                                        st.window.request_redraw();
+                                    }
+                                    return;
+                                }
+                                KeyCode::Tab => {
+                                    self.bridge.ui.active_dropdown = None;
+                                    self.bridge.ui.focus_visible = true;
+                                    self.ui_dirty = true;
+                                    if let Some(st) = &self.state {
+                                        st.window.request_redraw();
+                                    }
+                                    return;
+                                }
+                                KeyCode::ArrowDown => {
+                                    let cur = match self.bridge.ui.focused_target {
+                                        Some(HitTarget::DropdownOption(i)) => (i + 1) % count,
+                                        _ => 0,
+                                    };
+                                    self.bridge.ui.focused_target = Some(HitTarget::DropdownOption(cur));
+                                    self.bridge.ui.focus_visible = true;
+                                    self.ui_dirty = true;
+                                    if let Some(st) = &self.state {
+                                        st.window.request_redraw();
+                                    }
+                                    return;
+                                }
+                                KeyCode::ArrowUp => {
+                                    let cur = match self.bridge.ui.focused_target {
+                                        Some(HitTarget::DropdownOption(i)) => {
+                                            if i == 0 { count.saturating_sub(1) } else { i - 1 }
+                                        }
+                                        _ => count.saturating_sub(1),
+                                    };
+                                    self.bridge.ui.focused_target = Some(HitTarget::DropdownOption(cur));
+                                    self.bridge.ui.focus_visible = true;
+                                    self.ui_dirty = true;
+                                    if let Some(st) = &self.state {
+                                        st.window.request_redraw();
+                                    }
+                                    return;
+                                }
+                                KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => {
+                                    if let Some(HitTarget::DropdownOption(idx)) = self.bridge.ui.focused_target {
+                                        self.bridge.apply_dropdown_option(idx);
+                                        self.bridge.ui.focused_target = Some(trigger);
+                                        self.bridge.ui.focus_visible = true;
+                                        self.ui_dirty = true;
+                                        if let Some(st) = &self.state {
+                                            st.window.request_redraw();
+                                        }
+                                        return;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+
+                    // 1.6. Focused slider keyboard adjustment
+                    if let Some(ref target) = self.bridge.ui.focused_target {
+                        if event.state == ElementState::Pressed {
+                            match target {
+                                HitTarget::VolumeSlider => match code {
+                                    KeyCode::ArrowLeft | KeyCode::ArrowDown => {
+                                        self.bridge.adjust_volume(-5);
+                                        self.ui_dirty = true;
+                                        if let Some(st) = &self.state {
+                                            st.window.request_redraw();
+                                        }
+                                        return;
+                                    }
+                                    KeyCode::ArrowRight | KeyCode::ArrowUp => {
+                                        self.bridge.adjust_volume(5);
+                                        self.ui_dirty = true;
+                                        if let Some(st) = &self.state {
+                                            st.window.request_redraw();
+                                        }
+                                        return;
+                                    }
+                                    _ => {}
+                                },
+                                HitTarget::EqBandSlider(idx) => match code {
+                                    KeyCode::ArrowLeft | KeyCode::ArrowDown => {
+                                        let cur = self.bridge.equalizer.bands.get(*idx).copied().unwrap_or(0.0);
+                                        self.bridge.set_eq_band_debounced(*idx, cur - 1.0);
+                                        self.ui_dirty = true;
+                                        if let Some(st) = &self.state {
+                                            st.window.request_redraw();
+                                        }
+                                        return;
+                                    }
+                                    KeyCode::ArrowRight | KeyCode::ArrowUp => {
+                                        let cur = self.bridge.equalizer.bands.get(*idx).copied().unwrap_or(0.0);
+                                        self.bridge.set_eq_band_debounced(*idx, cur + 1.0);
+                                        self.ui_dirty = true;
+                                        if let Some(st) = &self.state {
+                                            st.window.request_redraw();
+                                        }
+                                        return;
+                                    }
+                                    _ => {}
+                                },
+                                _ => {}
+                            }
+                        }
+                    }
+
                     // 2. Modal Tab / Shift+Tab focus trap (`settings.js:382-516`)
                     if code == KeyCode::Tab
                         && event.state == ElementState::Pressed
@@ -2818,30 +3097,138 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
             }
             WindowEvent::DroppedFile(path) => {
                 self.bridge.ui.drop_overlay_active = false;
-                let has_media =
-                    !self.bridge.ui.welcome_active || self.bridge.current_file.is_some();
-                match classify_dropped_files(&[path], has_media) {
-                    DroppedFilesPlan::LoadSubtitlesOnly(subs) => {
-                        self.bridge.add_companion_subtitles(&subs);
-                    }
-                    DroppedFilesPlan::SubtitlesWithoutMedia => {
-                        self.bridge.push_toast(
-                            ToastKind::Info,
-                            "Open a video first before loading subtitles",
-                        );
-                    }
-                    DroppedFilesPlan::OpenMedia {
-                        media_files,
-                        companion_subtitles,
-                        replace_playlist,
-                    } => {
-                        self.bridge.open_files(&media_files, replace_playlist, true);
-                        if !companion_subtitles.is_empty() {
-                            self.bridge.add_companion_subtitles(&companion_subtitles);
+                self.pending_drop_paths.push(path);
+                self.drop_flush_at =
+                    Some(Instant::now() + Duration::from_millis(100));
+                self.ui_dirty = true;
+                if let Some(st) = &self.state {
+                    st.window.request_redraw();
+                }
+            }
+            WindowEvent::Touch(touch) => {
+                let dpr = self
+                    .state
+                    .as_ref()
+                    .map(|s| s.window.scale_factor())
+                    .unwrap_or(1.0);
+                self.cursor_dip = ((touch.location.x / dpr) as f32, (touch.location.y / dpr) as f32);
+                self.input.cursor_tracker.record_activity(Instant::now());
+                self.input.chrome_hide.record_activity(Instant::now());
+                self.bridge.ui.notify_activity();
+                match touch.phase {
+                    TouchPhase::Started => {
+                        self.mouse_down = true;
+                        let hit = self
+                            .state
+                            .as_ref()
+                            .and_then(|s| s.last_frame_output.as_ref())
+                            .and_then(|f| {
+                                self.ui_engine
+                                    .hit_test(f, self.cursor_dip.0, self.cursor_dip.1)
+                                    .cloned()
+                            });
+                        if let Some(region) = hit {
+                            self.pending_video_click = None;
+                            if is_slider_target(&region.target) {
+                                self.active_slider_drag = Some((region.target.clone(), region.rect));
+                                let rx = if region.rect.width > 0.0 {
+                                    ((self.cursor_dip.0 - region.rect.x) / region.rect.width).clamp(0.0, 1.0)
+                                } else {
+                                    0.5
+                                };
+                                let ry = if region.rect.height > 0.0 {
+                                    ((self.cursor_dip.1 - region.rect.y) / region.rect.height).clamp(0.0, 1.0)
+                                } else {
+                                    0.5
+                                };
+                                if region.target == HitTarget::ProgressSeek {
+                                    self.bridge.is_dragging_progress = true;
+                                    self.bridge.ui.is_dragging_progress = true;
+                                    if !self.bridge.ui.is_live_stream && self.bridge.ui.duration_secs > 0.0 {
+                                        self.bridge.seek_normalized(rx as f64);
+                                    }
+                                } else {
+                                    self.bridge.apply_hit_with_ratio(&region.target, Some(rx), Some(ry));
+                                }
+                            }
                         }
                     }
-                    DroppedFilesPlan::Empty => {}
+                    TouchPhase::Moved => {
+                        if let Some((ref slider_target, rect)) = self.active_slider_drag.clone() {
+                            let rx = if rect.width > 0.0 {
+                                ((self.cursor_dip.0 - rect.x) / rect.width).clamp(0.0, 1.0)
+                            } else {
+                                0.5
+                            };
+                            let ry = if rect.height > 0.0 {
+                                ((self.cursor_dip.1 - rect.y) / rect.height).clamp(0.0, 1.0)
+                            } else {
+                                0.5
+                            };
+                            if *slider_target == HitTarget::ProgressSeek {
+                                self.bridge.preview_seek_normalized(rx as f64);
+                            } else {
+                                self.bridge.apply_hit_with_ratio(slider_target, Some(rx), Some(ry));
+                            }
+                        }
+                    }
+                    TouchPhase::Ended => {
+                        self.mouse_down = false;
+                        if let Some((slider_target, rect)) = self.active_slider_drag.take() {
+                            let rx = if rect.width > 0.0 {
+                                ((self.cursor_dip.0 - rect.x) / rect.width).clamp(0.0, 1.0)
+                            } else {
+                                0.5
+                            };
+                            let ry = if rect.height > 0.0 {
+                                ((self.cursor_dip.1 - rect.y) / rect.height).clamp(0.0, 1.0)
+                            } else {
+                                0.5
+                            };
+                            if slider_target == HitTarget::ProgressSeek {
+                                self.bridge.seek_normalized(rx as f64);
+                                self.bridge.is_dragging_progress = false;
+                                self.bridge.ui.is_dragging_progress = false;
+                            } else {
+                                self.bridge.apply_hit_with_ratio(&slider_target, Some(rx), Some(ry));
+                            }
+                        } else {
+                            let hit = self
+                                .state
+                                .as_ref()
+                                .and_then(|s| s.last_frame_output.as_ref())
+                                .and_then(|f| {
+                                    self.ui_engine
+                                        .hit_test(f, self.cursor_dip.0, self.cursor_dip.1)
+                                        .cloned()
+                                });
+                            if let Some(region) = hit {
+                                self.handle_hit_action(
+                                    &region.target,
+                                    Some(region.rect),
+                                    Some(self.cursor_dip),
+                                    event_loop,
+                                );
+                            }
+                        }
+                    }
+                    TouchPhase::Cancelled => {
+                        self.mouse_down = false;
+                        if let Some((slider_target, _)) = self.active_slider_drag.take() {
+                            if slider_target == HitTarget::ProgressSeek {
+                                self.bridge.is_dragging_progress = false;
+                                self.bridge.ui.is_dragging_progress = false;
+                            }
+                        }
+                    }
                 }
+                self.ui_dirty = true;
+                if let Some(st) = &self.state {
+                    st.window.request_redraw();
+                }
+            }
+            WindowEvent::Focused(true) => {
+                self.bridge.schedule_paused_frame_capture(Duration::from_millis(80));
                 self.ui_dirty = true;
                 if let Some(st) = &self.state {
                     st.window.request_redraw();
@@ -2859,8 +3246,16 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                 self.bridge.ui.hover_thumb_has_frame = false;
                 self.bridge.ui.hover_thumb_loading = false;
                 self.pending_video_click = None;
+                self.bridge.schedule_paused_frame_capture(Duration::from_millis(120));
                 let actions = self.input.on_focus_lost();
                 self.dispatch_input_actions(actions, event_loop);
+                self.ui_dirty = true;
+                if let Some(st) = &self.state {
+                    st.window.request_redraw();
+                }
+            }
+            WindowEvent::Occluded(false) => {
+                self.bridge.schedule_paused_frame_capture(Duration::from_millis(120));
                 self.ui_dirty = true;
                 if let Some(st) = &self.state {
                     st.window.request_redraw();
@@ -2875,10 +3270,65 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
-        let dirty_bridge = self.bridge.poll_events();
+        if self.drop_flush_at.is_some_and(|deadline| now >= deadline) {
+            self.drop_flush_at = None;
+            self.process_drop_batch();
+        }
+        if self
+            .companion_subtitle_flush_at
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.companion_subtitle_flush_at = None;
+            let subs = std::mem::take(&mut self.pending_companion_subtitles);
+            if !subs.is_empty() {
+                self.bridge.add_companion_subtitles(&subs);
+            }
+        }
+        let mut dirty_bridge = self.bridge.poll_events();
         if self.bridge.quit_requested {
             event_loop.exit();
             return;
+        }
+
+        if self.bridge.pending_fullscreen_toggle {
+            self.bridge.pending_fullscreen_toggle = false;
+            if let Some(st) = self.state.as_mut() {
+                let next = !st.subclass.is_fullscreen();
+                log_fullscreen_event(
+                    "native_mpv_toggle_fullscreen",
+                    &format!("target_fullscreen={next}"),
+                    &self.bridge.user_data_dir,
+                );
+                let _ = st.subclass.set_fullscreen(next);
+                self.ui_dirty = true;
+            }
+        }
+        if self.bridge.pending_fullscreen_exit {
+            self.bridge.pending_fullscreen_exit = false;
+            if let Some(st) = self.state.as_mut() {
+                if st.subclass.is_fullscreen() {
+                    log_fullscreen_event(
+                        "native_mpv_exit_fullscreen",
+                        "target_fullscreen=false",
+                        &self.bridge.user_data_dir,
+                    );
+                    let _ = st.subclass.set_fullscreen(false);
+                    self.ui_dirty = true;
+                }
+            }
+        }
+
+        let mut network_changed = false;
+        while self.network_rx.try_recv().is_ok() {
+            network_changed = true;
+        }
+        if network_changed {
+            let online = has_online_network_adapter();
+            if online != self.last_network_online {
+                self.bridge.handle_network_connectivity(online);
+                self.last_network_online = online;
+                dirty_bridge = true;
+            }
         }
 
         if let Some(deadline) = self.pending_video_click {
@@ -2979,8 +3429,14 @@ fn has_active_ui_animations(ui: &UiState) -> bool {
             .any(|t| !t.downloading || t.enter_t < 1.0 || t.closing)
         || ui.anim.skip_t < 1.0
         || ui.anim.screenshot_t < 1.0
-        || (ui.carousel_mode == CarouselMode::SinglePreview && ui.anim.screenshot_ttl_secs > 0.0)
-        || (ui.screenshot_notice.is_some() && ui.anim.screenshot_notice_ttl_secs > 0.0)
+        || (ui.carousel_mode != CarouselMode::Hidden
+            && (ui.anim.screenshot_ttl_secs > 0.0
+                || ui.anim.screenshot_hiding
+                || ui.anim.screenshot_deleting))
+        || (ui.screenshot_notice.is_some()
+            && (ui.anim.screenshot_notice_ttl_secs > 0.0
+                || ui.anim.screenshot_notice_t < 1.0
+                || ui.anim.screenshot_notice_hiding))
         || ui.skip_indicator.visible
         || ui.volume_osd.visible
         || ui.loading_visible
@@ -3399,12 +3855,18 @@ pub fn run_desktop_app(
         proxy,
         single_instance: Some(single_instance),
         state: None,
+        network_rx: spawn_network_change_listener(),
+        last_network_online: has_online_network_adapter(),
         mods: ModifiersState::default(),
         cursor_dip: (0.0, 0.0),
         mouse_down: false,
         active_slider_drag: None,
         last_left_release: None,
         pending_video_click: None,
+        pending_drop_paths: Vec::new(),
+        drop_flush_at: None,
+        pending_companion_subtitles: Vec::new(),
+        companion_subtitle_flush_at: None,
         started_at: Instant::now(),
         last_tick: Instant::now(),
         last_shell_theme: initial_theme,

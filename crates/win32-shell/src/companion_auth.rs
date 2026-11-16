@@ -177,10 +177,47 @@ pub fn companion_layout(finishing: bool) -> CompanionLayout {
     }
 }
 
-/// Ease-out curve approximating CSS `cubic-bezier(0.215, 0.61, 0.355, 1)`.
+/// Exact CSS `cubic-bezier(0.215, 0.61, 0.355, 1)` easing used by the
+/// Electron `.pulse-ring` animation (`youtube-auth.js:819`).
 pub fn pulse_ease_out(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(3)
+    const X1: f32 = 0.215;
+    const Y1: f32 = 0.61;
+    const X2: f32 = 0.355;
+    const Y2: f32 = 1.0;
+    let cx = |u: f32| -> f32 {
+        3.0 * X1 * (1.0 - u) * (1.0 - u) * u + 3.0 * X2 * (1.0 - u) * u * u + u * u * u
+    };
+    let dx = |u: f32| -> f32 {
+        3.0 * X1 * (1.0 - u) * (1.0 - u)
+            + 6.0 * (X2 - X1) * (1.0 - u) * u
+            + 3.0 * (1.0 - X2) * u * u
+    };
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    let mut u = t;
+    for _ in 0..8 {
+        let x = cx(u) - t;
+        if x.abs() < 1e-5 {
+            break;
+        }
+        let d = dx(u);
+        if d.abs() < 1e-6 {
+            break;
+        }
+        let next = u - x / d;
+        if next < lo || next > hi {
+            u = (lo + hi) * 0.5;
+        } else {
+            u = next;
+        }
+        if cx(u) < t {
+            lo = u;
+        } else {
+            hi = u;
+        }
+    }
+    3.0 * Y1 * (1.0 - u) * (1.0 - u) * u + 3.0 * Y2 * (1.0 - u) * u * u + u * u * u
 }
 
 fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<resvg::tiny_skia::Path> {
@@ -1388,5 +1425,20 @@ unsafe extern "system" fn companion_wnd_proc(
             DefWindowProcW(hwnd, umsg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, umsg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pulse_ease_out_matches_css_cubic_bezier() {
+        // CSS cubic-bezier(0.215, 0.61, 0.355, 1) sampled values.
+        assert!((pulse_ease_out(0.0) - 0.0).abs() < 1e-3);
+        assert!((pulse_ease_out(1.0) - 1.0).abs() < 1e-3);
+        assert!((pulse_ease_out(0.25) - 0.6003).abs() < 0.02);
+        assert!((pulse_ease_out(0.5) - 0.8751).abs() < 0.02);
+        assert!((pulse_ease_out(0.75) - 0.9760).abs() < 0.02);
     }
 }

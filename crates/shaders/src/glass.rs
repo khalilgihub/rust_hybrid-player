@@ -29,6 +29,8 @@ pub struct GlassInstanceGpu {
     pub extra: [f32; 4],
     pub ring_color: [f32; 4],
     pub clip_rect: [f32; 4],
+    /// x = rotation in radians; yzw reserved.
+    pub rotation: [f32; 4],
 }
 
 /// All 23 active CSS `backdrop-filter` rules and 7 `none` overrides across the stylesheet.
@@ -340,6 +342,9 @@ pub struct GlassRect {
     pub opacity: f32,
     /// Optional fragment clip rectangle `[x, y, width, height]` in target pixel coordinates.
     pub clip_rect: Option<[f32; 4]>,
+    /// Clockwise rotation in degrees, applied to the screen-space quad while the
+    /// SDF rounded-box math stays in unrotated local space.
+    pub rotation_deg: f32,
 }
 
 impl GlassRect {
@@ -373,6 +378,7 @@ impl GlassRect {
             outer_ring_color: [0.0; 4],
             opacity: 1.0,
             clip_rect: None,
+            rotation_deg: 0.0,
         }
     }
 
@@ -588,6 +594,7 @@ impl GlassRect {
             ],
             ring_color: self.outer_ring_color,
             clip_rect: self.clip_rect.unwrap_or([0.0, 0.0, -1.0, -1.0]),
+            rotation: [self.rotation_deg.to_radians(), 0.0, 0.0, 0.0],
         }
     }
 }
@@ -783,6 +790,11 @@ impl SdfGlassPass {
                     format: wgpu::VertexFormat::Float32x4,
                     offset: 208,
                     shader_location: 13,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 224,
+                    shader_location: 14,
                 },
             ],
         };

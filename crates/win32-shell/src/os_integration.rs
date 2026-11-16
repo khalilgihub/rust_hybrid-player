@@ -804,3 +804,31 @@ pub fn cleanup_temp_files(temp_dir: &Path, current_pid: u32, is_shutting_down: b
         }
     }
 }
+
+/// Queries whether the OS requests reduced animations (`SPI_GETCLIENTAREAANIMATION`).
+pub fn query_os_reduced_motion() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION,
+        };
+        let mut animation_enabled: i32 = 1;
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                &mut animation_enabled as *mut _ as *mut std::ffi::c_void,
+                0,
+            )
+        };
+        if ok != 0 {
+            animation_enabled == 0
+        } else {
+            false
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}

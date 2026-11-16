@@ -184,6 +184,20 @@ pub fn get_cookie_file_path(user_data_dir: &Path) -> PathBuf {
     user_data_dir.join("cookies.txt")
 }
 
+/// Resolves the first existing `cookies.txt` across the same candidate set as
+/// Electron's `resolveYtDlpCookiesPath()` (`main.js:511-520`).
+pub fn resolve_yt_dlp_cookies_path(user_data_dir: &Path) -> Option<PathBuf> {
+    let mut candidates = vec![get_cookie_file_path(user_data_dir)];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exec_dir) = exe.parent() {
+            candidates.push(exec_dir.join("resources").join("cookies.txt"));
+            candidates.push(exec_dir.join("cookies.txt"));
+            candidates.push(exec_dir.join("..").join("..").join("cookies.txt"));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
 pub fn get_youtube_dedicated_profile_dir(user_data_dir: &Path) -> PathBuf {
     user_data_dir.join("yt-profile")
 }

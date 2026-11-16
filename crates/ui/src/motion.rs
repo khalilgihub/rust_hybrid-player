@@ -220,6 +220,8 @@ pub struct KeyframeSample {
     pub scale_y: f32,
     pub rotate_deg: f32,
     pub glow: f32,
+    /// CSS `filter: brightness()` multiplier (`1.0` = unchanged).
+    pub brightness: f32,
 }
 
 impl Default for KeyframeSample {
@@ -232,6 +234,7 @@ impl Default for KeyframeSample {
             scale_y: 1.0,
             rotate_deg: 0.0,
             glow: 0.0,
+            brightness: 1.0,
         }
     }
 }
@@ -430,43 +433,52 @@ pub fn evaluate_keyframe(id: KeyframeId, t: f32, profile: MotionProfile) -> Keyf
         KeyframeId::PreviewDeletePop => {
             if t < 0.3 {
                 let u = t / 0.3;
-                let s = lerp(1.0, 1.04, u);
+                let e = cubic_bezier(0.16, 1.0, 0.3, 1.0, u);
+                let s = lerp(1.0, 1.04, e);
                 KeyframeSample {
                     scale_x: s,
                     scale_y: s,
-                    rotate_deg: lerp(0.0, -1.0, u),
+                    rotate_deg: lerp(0.0, -1.0, e),
+                    glow: lerp(0.0, 0.15, e),
+                    brightness: lerp(1.0, 1.15, e),
+                    opacity: 1.0,
                     ..Default::default()
                 }
             } else {
                 let u = (t - 0.3) / 0.7;
-                let s = lerp(1.04, 0.75, u);
+                let e = cubic_bezier(0.16, 1.0, 0.3, 1.0, u);
+                let s = lerp(1.04, 0.75, e);
                 KeyframeSample {
-                    opacity: 1.0 - u,
-                    translate_y: lerp(0.0, 24.0, u),
+                    opacity: 1.0 - e,
+                    translate_y: lerp(0.0, 24.0, e),
                     scale_x: s,
                     scale_y: s,
-                    rotate_deg: lerp(-1.0, 2.0, u),
+                    rotate_deg: lerp(-1.0, 2.0, e),
+                    glow: lerp(0.15, -0.3, e),
+                    brightness: lerp(1.15, 0.7, e),
                     ..Default::default()
                 }
             }
         }
         KeyframeId::PreviewRestorePop => {
-            if t < 0.65 {
-                let u = t / 0.65;
-                let s = lerp(0.85, 1.02, u);
+            if t < 0.70 {
+                let u = t / 0.70;
+                let e = cubic_bezier(0.16, 1.0, 0.3, 1.0, u);
+                let s = lerp(0.85, 1.02, e);
                 KeyframeSample {
-                    opacity: u,
-                    translate_y: lerp(10.0, -2.0, u),
+                    opacity: e,
+                    translate_y: lerp(10.0, -2.0, e),
                     scale_x: s,
                     scale_y: s,
                     ..Default::default()
                 }
             } else {
-                let u = (t - 0.65) / 0.35;
-                let s = lerp(1.02, 1.0, u);
+                let u = (t - 0.70) / 0.30;
+                let e = cubic_bezier(0.16, 1.0, 0.3, 1.0, u);
+                let s = lerp(1.02, 1.0, e);
                 KeyframeSample {
                     opacity: 1.0,
-                    translate_y: lerp(-2.0, 0.0, u),
+                    translate_y: lerp(-2.0, 0.0, e),
                     scale_x: s,
                     scale_y: s,
                     ..Default::default()
@@ -474,24 +486,24 @@ pub fn evaluate_keyframe(id: KeyframeId, t: f32, profile: MotionProfile) -> Keyf
             }
         }
         KeyframeId::BadgePopIn => {
-            let s = if t < 0.6 {
-                lerp(0.6, 1.06, t / 0.6)
-            } else {
-                lerp(1.06, 1.0, (t - 0.6) / 0.4)
-            };
+            let e = cubic_bezier(0.16, 1.0, 0.3, 1.0, t);
+            let s = lerp(0.85, 1.0, e);
             KeyframeSample {
-                opacity: (t * 2.0).min(1.0),
+                opacity: e,
                 scale_x: s,
                 scale_y: s,
                 ..Default::default()
             }
         }
-        KeyframeId::ScreenshotNoticeIn => KeyframeSample {
-            opacity: t,
-            translate_y: lerp(-8.0, 0.0, t),
-            scale_x: lerp(0.94, 1.0, t),
-            scale_y: lerp(0.94, 1.0, t),
-            ..Default::default()
+        KeyframeId::ScreenshotNoticeIn => {
+            let e = cubic_bezier(0.16, 1.0, 0.3, 1.0, t);
+            KeyframeSample {
+                opacity: e,
+                translate_y: lerp(-8.0, 0.0, e),
+                scale_x: lerp(0.94, 1.0, e),
+                scale_y: lerp(0.94, 1.0, e),
+                ..Default::default()
+            }
         },
         KeyframeId::FaultyPickerSweep => KeyframeSample {
             translate_y: lerp(-1.0, 1.0, t),
@@ -699,6 +711,27 @@ pub struct UiAnimationState {
     pub bg_accordion_closing: bool,
     /// Normalized controls bar fade/slide visibility (`0.0` hidden .. `1.0` visible).
     pub controls_t: f32,
+    /// Unlock pill fade/slide visibility; activity starts its two-second hide timer.
+    pub unlock_t: f32,
+    /// Remaining unlock-pill visibility time before its 220ms fade starts.
+    pub unlock_ttl_secs: f32,
+    /// Remaining burst digit-flash time (180ms).
+    pub recording_digit_t: f32,
+    /// Remaining clip stop pop/color morph time (400ms).
+    pub clip_stop_pop_t: f32,
+    /// Remaining clip square-to-folder morph time (350ms).
+    pub clip_folder_t: f32,
+    /// Remaining clip-tab exit glide time (350ms), or 0 before the exit starts.
+    pub clip_exit_t: f32,
+    /// Interpolated normalized progress-fill width (50ms CSS transition).
+    pub progress_fill_ratio: f32,
+    /// Previous target used to detect a discontinuity that must not animate.
+    pub progress_fill_target: f32,
+    pub progress_fill_speed: f32,
+    /// Interpolated normalized buffered width (100ms CSS transition).
+    pub progress_buffer_ratio: f32,
+    pub progress_buffer_target: f32,
+    pub progress_buffer_speed: f32,
     /// Normalized seekbar hover thumbnail pop-in progress (`0.0..=1.0`).
     pub hover_thumb_t: f32,
     /// Normalized toast slide-in progress (`0.0..=1.0`).
@@ -713,10 +746,20 @@ pub struct UiAnimationState {
     pub screenshot_t: f32,
     /// `true` when single-shot screenshot card is playing `PreviewDeletePop`.
     pub screenshot_deleting: bool,
+    /// `true` when single-shot screenshot card is transitioning out via `.hiding` (`0.3s`).
+    pub screenshot_hiding: bool,
+    /// Normalized exit animation progress (`0.0..=1.0`) when hiding.
+    pub screenshot_exit_t: f32,
     /// Remaining visibility time (s) for single-shot screenshot preview (`1.8s` normal/restore, `0.45s` delete).
     pub screenshot_ttl_secs: f32,
     /// Remaining visibility time (s) for `screenshot_notice` (`1.8s` in `player.js:1453`).
     pub screenshot_notice_ttl_secs: f32,
+    /// Normalized entrance progress (`0.0..=1.0`) for `screenshot_notice` (`0.22s` in `main.css:1441`).
+    pub screenshot_notice_t: f32,
+    /// `true` when `screenshot_notice` is transitioning out via `.hiding` (`0.20s`).
+    pub screenshot_notice_hiding: bool,
+    /// Normalized exit progress (`0.0..=1.0`) for `screenshot_notice` when hiding.
+    pub screenshot_notice_exit_t: f32,
     /// Remaining visibility time (s) for `RecordingIndicatorMode::Saved` (`1.8s`).
     pub recording_saved_ttl_secs: f32,
     /// Looping loading spinner phase (`0.0..1.0`, `0.8s` period).
@@ -736,6 +779,20 @@ pub struct UiAnimationState {
     pub accordion_card_to_reveal: [f32; 5],
     pub accordion_card_reveal_t: [f32; 5],
     pub accordion_card_reveal: [f32; 5],
+    /// Monotonic elapsed time (s) driving looping CSS-equivalent keyframes.
+    pub elapsed_secs: f32,
+    /// Recording burst/clip pill entrance progress (`0.0..=1.0`).
+    pub recording_pill_t: f32,
+    pub recording_was_hidden: bool,
+    /// Welcome screen entrance progress (`0.0..=1.0`).
+    pub welcome_t: f32,
+    pub welcome_was_inactive: bool,
+    /// Custom-select dropdown fade progress (`0.0..=1.0`).
+    pub dropdown_t: f32,
+    pub dropdown_was_open: bool,
+    /// Background settings section switch progress (`0.0..=1.0`).
+    pub bg_section_t: f32,
+    pub bg_section_prev: Option<u8>,
 }
 
 impl Default for UiAnimationState {
@@ -748,6 +805,18 @@ impl Default for UiAnimationState {
             bg_accordion_t: 1.0,
             bg_accordion_closing: false,
             controls_t: 1.0,
+            unlock_t: 0.0,
+            unlock_ttl_secs: 0.0,
+            recording_digit_t: 0.0,
+            clip_stop_pop_t: 0.0,
+            clip_folder_t: 0.0,
+            clip_exit_t: 0.0,
+            progress_fill_ratio: 0.0,
+            progress_fill_target: 0.0,
+            progress_fill_speed: 0.0,
+            progress_buffer_ratio: 0.0,
+            progress_buffer_target: 0.0,
+            progress_buffer_speed: 0.0,
             hover_thumb_t: 1.0,
             toast_t: 1.0,
             skip_t: 1.0,
@@ -755,8 +824,13 @@ impl Default for UiAnimationState {
             volume_osd_ttl_secs: 0.0,
             screenshot_t: 1.0,
             screenshot_deleting: false,
+            screenshot_hiding: false,
+            screenshot_exit_t: 0.0,
             screenshot_ttl_secs: 0.0,
             screenshot_notice_ttl_secs: 0.0,
+            screenshot_notice_t: 1.0,
+            screenshot_notice_hiding: false,
+            screenshot_notice_exit_t: 0.0,
             recording_saved_ttl_secs: 0.0,
             spinner_phase: 0.0,
             recording_pulse_phase: 0.0,
@@ -770,6 +844,15 @@ impl Default for UiAnimationState {
             accordion_card_to_reveal: [0.0; 5],
             accordion_card_reveal_t: [1.0; 5],
             accordion_card_reveal: [0.0; 5],
+            elapsed_secs: 0.0,
+            recording_pill_t: 1.0,
+            recording_was_hidden: true,
+            welcome_t: 1.0,
+            welcome_was_inactive: true,
+            dropdown_t: 1.0,
+            dropdown_was_open: false,
+            bg_section_t: 1.0,
+            bg_section_prev: None,
         }
     }
 }
@@ -822,19 +905,45 @@ impl UiAnimationState {
         self.volume_osd_ttl_secs = 0.90;
     }
 
+    pub fn trigger_unlock_in(&mut self) {
+        self.unlock_t = 0.0;
+        self.unlock_ttl_secs = 2.0;
+    }
+
+    pub fn trigger_recording_digit_flash(&mut self) {
+        self.recording_digit_t = 0.18;
+    }
+
+    pub fn trigger_clip_stop_save(&mut self) {
+        self.clip_stop_pop_t = 0.4;
+        self.clip_folder_t = 0.35;
+        self.clip_exit_t = 0.0;
+    }
+
+    pub fn trigger_clip_exit(&mut self) {
+        self.clip_exit_t = 0.35;
+    }
+
     pub fn trigger_screenshot_in(&mut self, ttl_secs: f32) {
         self.screenshot_t = 0.0;
         self.screenshot_deleting = false;
+        self.screenshot_hiding = false;
+        self.screenshot_exit_t = 0.0;
         self.screenshot_ttl_secs = ttl_secs;
     }
 
     pub fn trigger_screenshot_delete(&mut self) {
         self.screenshot_t = 0.0;
         self.screenshot_deleting = true;
+        self.screenshot_hiding = false;
+        self.screenshot_exit_t = 0.0;
         self.screenshot_ttl_secs = 0.45;
     }
 
     pub fn trigger_screenshot_notice(&mut self) {
+        self.screenshot_notice_t = 0.0;
+        self.screenshot_notice_hiding = false;
+        self.screenshot_notice_exit_t = 0.0;
         self.screenshot_notice_ttl_secs = 1.8;
     }
 
@@ -921,7 +1030,7 @@ pub fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) -> f32 {
 }
 
 #[inline]
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
+pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 

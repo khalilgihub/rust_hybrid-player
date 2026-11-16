@@ -17,7 +17,7 @@ pub const YT_DLP_PLAYLIST_TIMEOUT_MS: u64 = 45_000;
 pub const YT_DLP_PLAYLIST_MAX_ENTRIES: usize = 300;
 pub const YT_DLP_INFO_CACHE_TTL_MS: u64 = 30 * 60 * 1000;
 const MAX_URL_LENGTH: usize = 4096;
-const MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_STDOUT_BYTES: usize = 64 * 1024 * 1024;
 
 pub const YOUTUBE_HOSTS: [&str; 7] = [
     "youtube.com",
@@ -120,47 +120,36 @@ pub fn normalize_youtube_url(raw: &str) -> Option<String> {
 }
 
 pub fn extract_youtube_id(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if is_valid_youtube_id(trimmed) {
-        return Some(trimmed.to_string());
-    }
-    let normalized = normalize_youtube_url(trimmed)?;
+    // Electron always normalizes first — a bare 11-char ID is NOT accepted.
+    let normalized = normalize_youtube_url(raw)?;
     let parsed = Url::parse(&normalized).ok()?;
     let host = parsed.host_str()?.to_ascii_lowercase();
-
-    if host == "youtu.be" {
-        let seg = parsed.path_segments()?.next()?;
-        if is_valid_youtube_id(seg) {
-            return Some(seg.to_string());
-        }
+    let id = if host == "youtu.be" {
+        parsed.path_segments()?.filter(|s| !s.is_empty()).next()?.to_string()
+    } else if let Some(v) = parsed.query_pairs().find(|(k, _)| k == "v").map(|(_, v)| v.into_owned()) {
+        v
+    } else {
+        // Electron uses `findIndex`, so the marker may appear anywhere in the path.
+        let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+        let idx = segments.iter().position(|s| matches!(*s, "shorts" | "embed" | "live" | "v"))?;
+        segments.get(idx + 1)?.to_string()
+    };
+    if is_valid_youtube_id(&id) {
+        Some(id)
+    } else {
+        None
     }
-
-    for (k, v) in parsed.query_pairs() {
-        if k == "v" && is_valid_youtube_id(&v) {
-            return Some(v.into_owned());
-        }
-    }
-
-    let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
-    if segments.len() >= 2
-        && matches!(segments[0], "shorts" | "embed" | "live" | "v")
-        && is_valid_youtube_id(segments[1])
-    {
-        return Some(segments[1].to_string());
-    }
-    None
 }
 
 pub fn extract_youtube_playlist_id(raw: &str) -> Option<String> {
-    static RE_LIST: LazyRegex = LazyRegex::new(r"^[a-zA-Z0-9_-]{4,128}$");
+    // Electron returns the raw `list=` value without validation.
     let normalized = normalize_youtube_url(raw)?;
     let parsed = Url::parse(&normalized).ok()?;
-    for (k, v) in parsed.query_pairs() {
-        if k == "list" && RE_LIST.get().is_match(&v) {
-            return Some(v.into_owned());
-        }
-    }
-    None
+    parsed
+        .query_pairs()
+        .find(|(k, _)| k == "list")
+        .map(|(_, v)| v.into_owned())
+        .filter(|v| !v.is_empty())
 }
 
 pub fn extractor_arg_pair() -> Vec<String> {
