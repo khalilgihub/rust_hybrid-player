@@ -17,27 +17,31 @@ use resvg::tiny_skia::{
 };
 use resvg::usvg;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
-    DrawTextW, EndPaint, InvalidateRect, SelectObject, SetBkMode, SetTextColor, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    DT_WORDBREAK, FF_SWISS, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    DrawTextW, EndPaint, InvalidateRect, MonitorFromPoint, SelectObject, SetBkMode, SetTextColor,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
+    DT_VCENTER, DT_WORDBREAK, FF_SWISS, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow};
+use windows::Win32::UI::HiDpi::{
+    AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow,
+    MDT_EFFECTIVE_DPI,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor, SetTimer,
-    ShowWindow, TranslateMessage, CW_USEDEFAULT, IDC_ARROW, IDC_HAND, MSG, SW_SHOWNOACTIVATE,
-    WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_TIMER,
-    WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
+    GetMessageW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SetCursor, SetTimer, ShowWindow, TranslateMessage, CW_USEDEFAULT, IDC_ARROW, IDC_HAND, MSG,
+    SW_SHOWNOACTIVATE, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR,
+    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
 };
 
 use crate::dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE_ID, DWMWA_USE_IMMERSIVE_DARK_MODE_LEGACY_ID};
@@ -161,8 +165,10 @@ pub struct CompanionLayout {
     pub status_box: DipRect,
 }
 
-pub fn companion_layout(finishing: bool) -> CompanionLayout {
-    let finish_w = if finishing { 112 } else { 136 };
+pub fn companion_layout(_finishing: bool) -> CompanionLayout {
+    // Keep button widths and positions stable across normal/finishing states so
+    // `cancel_btn` does not jump when transitioning to "Syncing...".
+    let finish_w = 136;
     let finish_x = COMPANION_WIDTH_DIP - 22 - finish_w;
     let cancel_w = 78;
     let cancel_x = finish_x - 10 - cancel_w;
@@ -770,7 +776,16 @@ impl CompanionAuthHandle {
         }
         if let Ok(mut guard) = self.thread.lock() {
             if let Some(handle) = guard.take() {
-                let _ = handle.join();
+                if handle.thread().id() == std::thread::current().id() {
+                    return;
+                }
+                let deadline = Instant::now() + std::time::Duration::from_millis(1500);
+                while !handle.is_finished() && Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                if handle.is_finished() {
+                    let _ = handle.join();
+                }
             }
         }
     }
@@ -785,10 +800,18 @@ impl Drop for CompanionAuthHandle {
 struct CompanionWindowData {
     shared: Arc<Mutex<CompanionAuthState>>,
     closed: Arc<AtomicBool>,
+    attached: Arc<AtomicBool>,
     assets: Arc<CompanionSvgAssets>,
-    on_action: Box<dyn FnMut(CompanionAuthAction) + Send>,
+    on_action: Mutex<Box<dyn FnMut(CompanionAuthAction) + Send>>,
     started_at: Instant,
-    tracking_mouse_leave: bool,
+    tracking_mouse_leave: AtomicBool,
+}
+
+impl CompanionWindowData {
+    fn emit_action(&self, action: CompanionAuthAction) {
+        let mut guard = self.on_action.lock().unwrap_or_else(|e| e.into_inner());
+        (guard)(action);
+    }
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -830,7 +853,28 @@ fn run_companion_window_loop(
 
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     let ex_style = WS_EX_APPWINDOW;
-    let sys_dpi = unsafe { GetDpiForSystem() }.max(96);
+    let sys_dpi = unsafe {
+        let mut pt = POINT::default();
+        let monitor_dpi = if GetCursorPos(&mut pt).is_ok() {
+            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            let mut dpi_x = 0u32;
+            let mut dpi_y = 0u32;
+            if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+                && dpi_x >= 96
+            {
+                dpi_x
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if monitor_dpi >= 96 {
+            monitor_dpi
+        } else {
+            GetDpiForSystem().max(96)
+        }
+    };
     let mut win_rect = RECT {
         left: 0,
         top: 0,
@@ -841,15 +885,17 @@ fn run_companion_window_loop(
         let _ = AdjustWindowRectExForDpi(&mut win_rect, style, false, ex_style, sys_dpi);
     }
 
-    let data = Box::new(CompanionWindowData {
+    let attached = Arc::new(AtomicBool::new(false));
+    let data = Arc::new(CompanionWindowData {
         shared,
         closed: Arc::clone(&closed),
+        attached: Arc::clone(&attached),
         assets,
-        on_action,
+        on_action: Mutex::new(on_action),
         started_at: Instant::now(),
-        tracking_mouse_leave: false,
+        tracking_mouse_leave: AtomicBool::new(false),
     });
-    let data_ptr = Box::into_raw(data);
+    let data_ptr = Arc::into_raw(data);
 
     let hwnd_res = unsafe {
         CreateWindowExW(
@@ -871,8 +917,12 @@ fn run_companion_window_loop(
     let hwnd = match hwnd_res {
         Ok(h) if !h.0.is_null() => h,
         Ok(_) | Err(_) => {
-            unsafe {
-                drop(Box::from_raw(data_ptr));
+            // Only reclaim data_ptr if WM_CREATE never attached it to GWLP_USERDATA
+            // (otherwise WM_NCDESTROY already reclaimed it — preventing double-free).
+            if !attached.load(Ordering::Acquire) {
+                unsafe {
+                    drop(Arc::from_raw(data_ptr));
+                }
             }
             let _ = ready_tx.send(Err(Win32ShellError::Win32 {
                 api: "CreateWindowExW",
@@ -944,7 +994,11 @@ unsafe fn draw_gdi_text(
         (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
         PCWSTR(font_name.as_ptr()),
     );
-    let old_font = SelectObject(hdc, font.into());
+    let old_font = if !font.is_invalid() {
+        Some(SelectObject(hdc, font.into()))
+    } else {
+        None
+    };
     SetTextColor(hdc, color);
 
     let mut rc = RECT {
@@ -957,8 +1011,10 @@ unsafe fn draw_gdi_text(
     if !wide.is_empty() {
         DrawTextW(hdc, &mut wide, &mut rc, flags | DT_NOPREFIX);
     }
-    SelectObject(hdc, old_font);
-    let _ = DeleteObject(font.into());
+    if let Some(prev) = old_font {
+        SelectObject(hdc, prev);
+        let _ = DeleteObject(font.into());
+    }
 }
 
 unsafe fn paint_companion_window(hwnd: HWND, data: &CompanionWindowData) {
@@ -999,6 +1055,7 @@ unsafe fn paint_companion_window(hwnd: HWND, data: &CompanionWindowData) {
 
         let mut bits: *mut c_void = std::ptr::null_mut();
         let mem_dc = CreateCompatibleDC(Some(hdc));
+        if !mem_dc.is_invalid() {
         let dib = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
         if let Ok(hbmp) = dib {
             if !bits.is_null() {
@@ -1160,7 +1217,7 @@ unsafe fn paint_companion_window(hwnd: HWND, data: &CompanionWindowData) {
                 11,
                 500,
                 rgb_colorref(195, 202, 215),
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
             );
 
             // Buttons
@@ -1220,6 +1277,7 @@ unsafe fn paint_companion_window(hwnd: HWND, data: &CompanionWindowData) {
             let _ = DeleteObject(hbmp.into());
         }
         let _ = DeleteDC(mem_dc);
+        }
     }
 
     let _ = EndPaint(hwnd, &ps);
@@ -1232,12 +1290,18 @@ unsafe extern "system" fn companion_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if umsg == WM_CREATE {
-        let cs = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
-        windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
-            hwnd,
-            windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
-            cs.lpCreateParams as isize,
-        );
+        if lparam.0 != 0 {
+            let cs = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
+            let raw_ptr = cs.lpCreateParams as *const CompanionWindowData;
+            if !raw_ptr.is_null() {
+                (*raw_ptr).attached.store(true, Ordering::Release);
+                windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                    raw_ptr as isize,
+                );
+            }
+        }
         SetTimer(Some(hwnd), TIMER_ANIM_ID, TIMER_INTERVAL_MS, None);
         return LRESULT(0);
     }
@@ -1245,12 +1309,28 @@ unsafe extern "system" fn companion_wnd_proc(
     let data_ptr = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
         hwnd,
         windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
-    ) as *mut CompanionWindowData;
+    ) as *const CompanionWindowData;
 
     if data_ptr.is_null() {
         return DefWindowProcW(hwnd, umsg, wparam, lparam);
     }
-    let data = &mut *data_ptr;
+
+    if umsg == WM_NCDESTROY {
+        windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+            0,
+        );
+        // Reclaim the window's owned strong Arc reference; any outer re-entrant frame
+        // still holds its own temporary Arc clone and remains 100% valid.
+        drop(Arc::from_raw(data_ptr));
+        return DefWindowProcW(hwnd, umsg, wparam, lparam);
+    }
+
+    // Hold a temporary owned Arc clone for the duration of this message so re-entrant
+    // DestroyWindow -> WM_NCDESTROY never invalidates `data` or aliases `&mut`.
+    Arc::increment_strong_count(data_ptr);
+    let data = Arc::from_raw(data_ptr);
 
     match umsg {
         WM_ERASEBKGND => LRESULT(1),
@@ -1265,15 +1345,16 @@ unsafe extern "system" fn companion_wnd_proc(
             LRESULT(0)
         }
         WM_APP_CLOSE_WINDOW => {
+            drop(data);
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
         WM_PAINT => {
-            paint_companion_window(hwnd, data);
+            paint_companion_window(hwnd, &data);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            if !data.tracking_mouse_leave {
+            if !data.tracking_mouse_leave.load(Ordering::Acquire) {
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                     dwFlags: TME_LEAVE,
@@ -1281,7 +1362,7 @@ unsafe extern "system" fn companion_wnd_proc(
                     dwHoverTime: 0,
                 };
                 if TrackMouseEvent(&mut tme).is_ok() {
-                    data.tracking_mouse_leave = true;
+                    data.tracking_mouse_leave.store(true, Ordering::Release);
                 }
             }
             let (px, py) = unpack_lparam_point(lparam.0);
@@ -1305,7 +1386,7 @@ unsafe extern "system" fn companion_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            data.tracking_mouse_leave = false;
+            data.tracking_mouse_leave.store(false, Ordering::Release);
             if let Ok(mut s) = data.shared.lock() {
                 s.hover_cancel = false;
                 s.hover_finish = false;
@@ -1365,14 +1446,14 @@ unsafe extern "system" fn companion_wnd_proc(
             }
             let _ = InvalidateRect(Some(hwnd), None, false);
             if let Some(act) = action {
-                (data.on_action)(act);
+                data.emit_action(act);
             }
             LRESULT(0)
         }
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
             if vk == VK_ESCAPE.0 {
-                (data.on_action)(CompanionAuthAction::Cancel);
+                data.emit_action(CompanionAuthAction::Cancel);
             } else if vk == VK_RETURN.0 {
                 let mut should_fire = false;
                 if let Ok(mut s) = data.shared.lock() {
@@ -1384,28 +1465,31 @@ unsafe extern "system" fn companion_wnd_proc(
                 }
                 if should_fire {
                     let _ = InvalidateRect(Some(hwnd), None, false);
-                    (data.on_action)(CompanionAuthAction::FinishAndImport);
+                    data.emit_action(CompanionAuthAction::FinishAndImport);
                 }
             }
             LRESULT(0)
         }
         WM_DPICHANGED => {
-            let suggested = &*(lparam.0 as *const RECT);
-            let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
-                hwnd,
-                None,
-                suggested.left,
-                suggested.top,
-                suggested.right - suggested.left,
-                suggested.bottom - suggested.top,
-                windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
-                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
-            );
-            let _ = InvalidateRect(Some(hwnd), None, false);
+            if lparam.0 != 0 {
+                let suggested = &*(lparam.0 as *const RECT);
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                    hwnd,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+                );
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
             LRESULT(0)
         }
         WM_CLOSE => {
-            (data.on_action)(CompanionAuthAction::WindowClosed);
+            data.emit_action(CompanionAuthAction::WindowClosed);
+            drop(data);
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
@@ -1414,15 +1498,6 @@ unsafe extern "system" fn companion_wnd_proc(
             data.closed.store(true, Ordering::Release);
             PostQuitMessage(0);
             LRESULT(0)
-        }
-        WM_NCDESTROY => {
-            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
-                hwnd,
-                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
-                0,
-            );
-            drop(Box::from_raw(data_ptr));
-            DefWindowProcW(hwnd, umsg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, umsg, wparam, lparam),
     }

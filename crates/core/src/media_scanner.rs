@@ -72,7 +72,44 @@ pub enum MediaScanError {
 
 pub fn is_unc_or_network_path(raw: &str) -> bool {
     let trimmed = raw.trim();
+    if trimmed.starts_with(r"\\?\")
+        || trimmed.starts_with("//?/")
+        || trimmed.starts_with(r"\\.\")
+        || trimmed.starts_with("//./")
+    {
+        let rest = &trimmed[4..];
+        let bytes = rest.as_bytes();
+        // `\\?\C:\...` or `\\?\C:/...` is an extended-length local drive path, not UNC.
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            return false;
+        }
+        if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return false;
+        }
+        return true;
+    }
     trimmed.starts_with(r"\\") || trimmed.starts_with("//")
+}
+
+/// Auto-prefixes `\\?\` for Windows local drive paths >= 260 characters (`mpv-ipc-bridge.js:366-372`).
+pub fn normalize_local_media_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 260 && !trimmed.starts_with(r"\\?\") && !trimmed.starts_with("//?/") {
+        let bytes = trimmed.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            let normalized = trimmed.replace('/', r"\");
+            return format!(r"\\?\{normalized}");
+        }
+    }
+    trimmed.to_string()
 }
 
 pub fn is_media_extension(path: &Path) -> bool {
@@ -162,21 +199,22 @@ pub fn scan_folder_for_media(root: &Path) -> Result<ScanStats, MediaScanError> {
     if is_unc_or_network_path(&raw) {
         return Err(MediaScanError::UncPathRejected(raw.into_owned()));
     }
+    let normalized_root = PathBuf::from(normalize_local_media_path(&raw));
 
-    let root_meta =
-        fs::symlink_metadata(root).map_err(|_| MediaScanError::InvalidRoot(raw.to_string()))?;
+    let root_meta = fs::symlink_metadata(&normalized_root)
+        .map_err(|_| MediaScanError::InvalidRoot(raw.to_string()))?;
     if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
         return Err(MediaScanError::InvalidRoot(raw.into_owned()));
     }
 
     let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
     let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
-    if let Ok(canon) = fs::canonicalize(root) {
+    if let Ok(canon) = fs::canonicalize(&normalized_root) {
         visited_dirs.insert(canon);
     } else {
-        visited_dirs.insert(root.to_path_buf());
+        visited_dirs.insert(normalized_root.clone());
     }
-    queue.push_back((root.to_path_buf(), 0));
+    queue.push_back((normalized_root, 0));
 
     let mut files = Vec::new();
     let mut dirs_visited = 0usize;

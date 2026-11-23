@@ -114,6 +114,48 @@ fn sd_rounded_box_4(p: vec2<f32>, b: vec2<f32>, r_in: vec4<f32>) -> f32 {
     return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0))) - r;
 }
 
+fn ui_srgb_to_linear_ch(c: f32) -> f32 {
+    if (c <= 0.04045) {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn ui_linear_to_pq_ch(l_in: f32) -> f32 {
+    let l = clamp(l_in, 0.0, 1.0);
+    let m1 = 0.1593017578125;
+    let m2 = 78.84375;
+    let c1 = 0.8359375;
+    let c2 = 18.8515625;
+    let c3 = 18.6875;
+    let lp = pow(l, m1);
+    return pow((c1 + c2 * lp) / (1.0 + c3 * lp), m2);
+}
+
+fn ui_encode_output(srgb: vec3<f32>, mode: f32, sdr_white_nits: f32) -> vec3<f32> {
+    if (mode < 0.5) {
+        return srgb;
+    }
+    let lin709 = vec3<f32>(
+        ui_srgb_to_linear_ch(max(srgb.r, 0.0)),
+        ui_srgb_to_linear_ch(max(srgb.g, 0.0)),
+        ui_srgb_to_linear_ch(max(srgb.b, 0.0))
+    );
+    if (mode < 1.5) {
+        let scale = max(sdr_white_nits, 80.0) / 80.0;
+        return lin709 * scale;
+    }
+    let r2020 = 0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b;
+    let g2020 = 0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b;
+    let b2020 = 0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b;
+    let scale = max(sdr_white_nits, 80.0) / 10000.0;
+    return vec3<f32>(
+        ui_linear_to_pq_ch(r2020 * scale),
+        ui_linear_to_pq_ch(g2020 * scale),
+        ui_linear_to_pq_ch(b2020 * scale)
+    );
+}
+
 @fragment
 fn fs_ui_quad(in: UiQuadVertexOut) -> @location(0) vec4<f32> {
     let mode = i32(in.params.x + 0.5);
@@ -197,5 +239,8 @@ fn fs_ui_quad(in: UiQuadVertexOut) -> @location(0) vec4<f32> {
     if (out_col.a <= 0.001) {
         discard;
     }
-    return out_col;
+    return vec4<f32>(
+        ui_encode_output(out_col.rgb, u_ui.viewport.z, u_ui.viewport.w),
+        out_col.a
+    );
 }

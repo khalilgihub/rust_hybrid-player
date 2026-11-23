@@ -1007,3 +1007,14 @@ fn fullscreen_exit_repairs_placement_and_external_restore_recovers() {
 fn keep_c_void_import_clean() {
     let _ = std::ptr::null::<c_void>();
 }
+
+#[test]
+fn companion_layout_cancel_button_stable_across_finishing_and_close_idempotent() {
+    let normal = hybrid_win32_shell::companion_layout(false);
+    let finishing = hybrid_win32_shell::companion_layout(true);
+    assert_eq!(
+        normal.cancel_btn, finishing.cancel_btn,
+        "Cancel button must not jump horizontally when entering finishing state"
+    );
+    assert_eq!(normal.finish_btn, finishing.finish_btn);
+}

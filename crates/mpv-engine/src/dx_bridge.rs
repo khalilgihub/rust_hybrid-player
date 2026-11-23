@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -29,7 +29,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_USAGE_DEFAULT,
 };
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Fence, ID3D12Resource};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1, IDXGIResource1,
     DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND, DXGI_SHARED_RESOURCE_READ,
@@ -66,6 +68,7 @@ const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
 const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
 const GL_TEXTURE_2D: u32 = 0x0DE1;
 const GL_RGBA8: c_int = 0x8058;
+const GL_RGB10_A2: c_int = 0x8059;
 const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
 const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
 const GL_TEXTURE_WRAP_S: u32 = 0x2802;
@@ -138,12 +141,31 @@ struct GlProcs {
     gl_get_string: FnGlGetString,
 }
 
+#[inline]
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn cached_opengl32_module() -> Option<HMODULE> {
+    static OPENGL32: OnceLock<isize> = OnceLock::new();
+    let raw = *OPENGL32.get_or_init(|| unsafe {
+        LoadLibraryA(PCSTR(c"opengl32.dll".as_ptr() as *const u8))
+            .map(|h| h.0 as isize)
+            .unwrap_or(0)
+    });
+    if raw == 0 {
+        None
+    } else {
+        Some(HMODULE(raw as *mut c_void))
+    }
+}
+
 unsafe fn get_wgl_proc(name: &CStr) -> *mut c_void {
     let p = wglGetProcAddress(PCSTR(name.as_ptr() as *const u8));
     let ptr = p.map(|f| f as *mut c_void).unwrap_or(std::ptr::null_mut());
     let addr = ptr as usize;
     if ptr.is_null() || addr == 1 || addr == 2 || addr == 3 || addr == usize::MAX {
-        if let Ok(h_gl) = LoadLibraryA(PCSTR(c"opengl32.dll".as_ptr() as *const u8)) {
+        if let Some(h_gl) = cached_opengl32_module() {
             if let Some(f) = GetProcAddress(h_gl, PCSTR(name.as_ptr() as *const u8)) {
                 return f as *mut c_void;
             }
@@ -233,6 +255,7 @@ struct RetiredSlot {
     wgpu_view: Option<Arc<wgpu::TextureView>>,
     generation: u64,
     index: usize,
+    wgpu_done_fence: u64,
 }
 
 struct BridgeWakeEvent(isize);
@@ -287,10 +310,14 @@ struct SharedState {
     generation: u64,
     current_width: u32,
     current_height: u32,
+    gl_internal_format: c_int,
     buffers_allocated: bool,
-    d3d12_fence: Option<ID3D12Fence>,
-    next_fence_value: u64,
-    wgpu_next_fence_value: u64,
+    /// Shared fence signaled exclusively by D3D11 and waited on by DX12 (`wgpu`).
+    d3d12_produce_fence: Option<ID3D12Fence>,
+    /// Shared fence signaled exclusively by DX12 (`wgpu`) and waited on by D3D11.
+    d3d12_consume_fence: Option<ID3D12Fence>,
+    produce_fence_value: u64,
+    consume_fence_value: u64,
 }
 
 impl Default for SharedState {
@@ -307,10 +334,12 @@ impl Default for SharedState {
             generation: 1,
             current_width: 0,
             current_height: 0,
+            gl_internal_format: GL_RGBA8,
             buffers_allocated: false,
-            d3d12_fence: None,
-            next_fence_value: 1,
-            wgpu_next_fence_value: 1,
+            d3d12_produce_fence: None,
+            d3d12_consume_fence: None,
+            produce_fence_value: 0,
+            consume_fence_value: 0,
         }
     }
 }
@@ -355,9 +384,11 @@ struct RenderThreadContext {
 
     d3d11_device: Option<ID3D11Device5>,
     d3d11_context: Option<ID3D11DeviceContext4>,
-    d3d11_fence: Option<ID3D11Fence>,
+    d3d11_produce_fence: Option<ID3D11Fence>,
+    d3d11_consume_fence: Option<ID3D11Fence>,
     gl_hdevice: isize,
     mpv_gl_ctx: *mut mpv_render_context,
+    use_10bit: bool,
 }
 
 unsafe impl Send for RenderThreadContext {}
@@ -423,12 +454,14 @@ impl DxBridge {
             procs: None,
             d3d11_device: None,
             d3d11_context: None,
-            d3d11_fence: None,
+            d3d11_produce_fence: None,
+            d3d11_consume_fence: None,
             gl_hdevice: 0,
             mpv_gl_ctx: std::ptr::null_mut(),
+            use_10bit: true,
         };
 
-        let handle = thread::Builder::new()
+        let handle = match thread::Builder::new()
             .name("mpv-dx-interop".to_owned())
             .spawn(move || {
                 match ctx.initialize(w, h) {
@@ -441,8 +474,18 @@ impl DxBridge {
                     }
                 }
                 ctx.teardown();
-            })
-            .map_err(|e| MpvError::Wgl(format!("failed to spawn dx_bridge render thread: {e}")))?;
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                // Reclaim raw Arc leaked for the render thread since the thread never started.
+                unsafe {
+                    drop(Arc::from_raw(wake_raw));
+                }
+                return Err(MpvError::Wgl(format!(
+                    "failed to spawn dx_bridge render thread: {e}"
+                )));
+            }
+        };
 
         match init_rx.recv() {
             Ok(Ok(())) => {}
@@ -481,6 +524,11 @@ impl DxBridge {
         &self.adapter_info
     }
 
+    pub fn is_10bit(&self) -> bool {
+        let (lock, _) = &*self.shared;
+        lock_unpoisoned(lock).gl_internal_format == GL_RGB10_A2
+    }
+
     pub fn set_flip_y(&self, flip: bool) {
         self.flip_y.store(flip, Ordering::Release);
         self.wake_event.signal();
@@ -494,23 +542,26 @@ impl DxBridge {
 
     /// Requests an asynchronous texture reallocation on the render thread.
     pub fn resize(&self, width: u32, height: u32) {
-        if width == 0 || height == 0 {
+        let max_dim = self.wgpu_device.limits().max_texture_dimension_2d;
+        let Some((clamped_w, clamped_h)) = clamp_dx_dimensions(width, height, max_dim) else {
             return;
-        }
-        let packed = ((width as u64) << 32) | (height as u64);
+        };
+        let packed = ((clamped_w as u64) << 32) | (clamped_h as u64);
         self.pending_resize.store(packed, Ordering::Release);
         self.wake_event.signal();
     }
 
-    /// Clears the retained frame (e.g., when stopping playback to return to Welcome screen).
+    /// Clears the retained frame (e.g., when stopping playback to return to Welcome screen
+    /// or switching to audio-only playback).
     pub fn clear_retained_frame(&self) {
         let (lock, cvar) = &*self.shared;
-        let mut st = lock.lock().unwrap();
+        let mut st = lock_unpoisoned(lock);
         st.latest_frame = None;
         st.retained_frame = None;
         for slot in &mut st.slots {
             slot.in_use = false;
         }
+        drain_completed_retired(&mut st);
         cvar.notify_all();
     }
 
@@ -522,25 +573,28 @@ impl DxBridge {
     /// `wgpu::Queue::submit` so the fence signal is recorded and the slot is released
     /// once the GPU finishes reading it.
     pub fn acquire_frame_for_submit(&self) -> Option<(ImportedVideoFrame, bool)> {
-        let (lock, _cvar) = &*self.shared;
-        let mut st = lock.lock().unwrap();
+        let (lock, cvar) = &*self.shared;
+        let mut st = lock_unpoisoned(lock);
 
         let (frame, is_new) = if let Some(new_frame) = st.latest_frame.take() {
             // Release any previously retained slot if it differs from the new frame
             if let Some(prev) = st.retained_frame.take() {
                 if prev.generation == st.generation && prev.buffer_index != new_frame.buffer_index {
                     st.slots[prev.buffer_index].in_use = false;
+                    cvar.notify_all();
                 }
             }
             st.retained_frame = Some(new_frame.clone());
+            drain_completed_retired(&mut st);
             (new_frame, true)
         } else {
             let retained = st.retained_frame.clone()?;
+            drain_completed_retired(&mut st);
             (retained, false)
         };
 
-        if let Some(d3d12_fence) = st.d3d12_fence.clone() {
-            if is_new {
+        if let Some(d3d12_fence) = st.d3d12_produce_fence.clone() {
+            if is_new && frame.fence_value > 0 {
                 unsafe {
                     if let Some(hal_queue) = self.wgpu_queue.as_hal::<wgpu_hal::api::Dx12>() {
                         hal_queue.add_wait_fence(d3d12_fence, frame.fence_value);
@@ -554,15 +608,21 @@ impl DxBridge {
 
     /// Stages a post-submit `ID3D12CommandQueue::Signal` on `wgpu::Queue` (call BEFORE
     /// `queue.submit`) OR call this right before `queue.submit` so `wgpu` signals the
-    /// shared fence when done sampling `frame`.
+    /// consume fence when done sampling `frame`.
     pub fn stage_wgpu_done_signal(&self, frame: &ImportedVideoFrame) {
         let (lock, _cvar) = &*self.shared;
-        let mut st = lock.lock().unwrap();
-        if let Some(d3d12_fence) = st.d3d12_fence.clone() {
-            st.wgpu_next_fence_value = st.wgpu_next_fence_value.saturating_add(1);
-            let done_val = st.wgpu_next_fence_value;
+        let mut st = lock_unpoisoned(lock);
+        if let Some(d3d12_fence) = st.d3d12_consume_fence.clone() {
+            st.consume_fence_value = st.consume_fence_value.saturating_add(1);
+            let done_val = st.consume_fence_value;
             if frame.generation == st.generation && frame.buffer_index < NUM_BUFFERS {
                 st.slots[frame.buffer_index].wgpu_done_fence = done_val;
+            } else {
+                for r in &mut st.retired {
+                    if r.generation == frame.generation && r.index == frame.buffer_index {
+                        r.wgpu_done_fence = done_val;
+                    }
+                }
             }
             unsafe {
                 if let Some(hal_queue) = self.wgpu_queue.as_hal::<wgpu_hal::api::Dx12>() {
@@ -578,7 +638,7 @@ impl DxBridge {
             return;
         }
         let (lock, cvar) = &*self.shared;
-        let mut st = lock.lock().unwrap();
+        let mut st = lock_unpoisoned(lock);
         if generation != st.generation {
             st.retired
                 .retain(|r| !(r.index == index && r.generation == generation));
@@ -591,7 +651,7 @@ impl DxBridge {
 
     pub fn current_dimensions(&self) -> (u32, u32) {
         let (lock, _) = &*self.shared;
-        let st = lock.lock().unwrap();
+        let st = lock_unpoisoned(lock);
         (st.current_width, st.current_height)
     }
 
@@ -612,7 +672,8 @@ impl Drop for DxBridge {
             let (_, cvar) = &*self.shared;
             cvar.notify_all();
         }
-        if let Some(jh) = self.render_thread.lock().unwrap().take() {
+        let jh = lock_unpoisoned(&self.render_thread).take();
+        if let Some(jh) = jh {
             let _ = jh.join();
         }
     }
@@ -888,45 +949,49 @@ impl RenderThreadContext {
                     return false;
                 }
 
-                // Create shared ID3D11Fence -> NT handle -> ID3D12Fence (no IDXGIKeyedMutex)
-                let mut fence_opt: Option<ID3D11Fence> = None;
-                let fence: ID3D11Fence = match dev5
-                    .CreateFence(0, D3D11_FENCE_FLAG_SHARED, &mut fence_opt)
-                    .ok()
-                    .and(fence_opt)
-                {
-                    Some(f) => f,
-                    None => {
-                        let _ = (procs.wgl_dx_close_device)(h_gl_dev);
-                        return false;
-                    }
+                // Create two independent shared fences (no IDXGIKeyedMutex):
+                // 1) produce_fence: D3D11 signals -> DX12 waits
+                // 2) consume_fence: DX12 signals -> D3D11 waits
+                let create_shared_fence_pair = || -> Option<(ID3D11Fence, ID3D12Fence)> {
+                    let mut fence_opt: Option<ID3D11Fence> = None;
+                    let fence: ID3D11Fence = dev5
+                        .CreateFence(0, D3D11_FENCE_FLAG_SHARED, &mut fence_opt)
+                        .ok()
+                        .and(fence_opt)?;
+                    let fence_nt_handle = fence
+                        .CreateSharedHandle(None, GENERIC_ALL.0, None)
+                        .ok()?;
+                    let mut d3d12_fence_opt: Option<ID3D12Fence> = None;
+                    let d3d12_fence_res = this
+                        .d3d12_device
+                        .OpenSharedHandle(fence_nt_handle, &mut d3d12_fence_opt);
+                    let _ = CloseHandle(fence_nt_handle);
+                    let d3d12_fence = d3d12_fence_res.ok().and(d3d12_fence_opt)?;
+                    Some((fence, d3d12_fence))
                 };
-                let fence_nt_handle = match fence.CreateSharedHandle(None, GENERIC_ALL.0, None) {
-                    Ok(h) => h,
-                    Err(_) => {
-                        let _ = (procs.wgl_dx_close_device)(h_gl_dev);
-                        return false;
-                    }
+
+                let Some((produce_d3d11, produce_d3d12)) = create_shared_fence_pair() else {
+                    let _ = (procs.wgl_dx_close_device)(h_gl_dev);
+                    return false;
                 };
-                let mut d3d12_fence_opt: Option<ID3D12Fence> = None;
-                let d3d12_fence_res = this
-                    .d3d12_device
-                    .OpenSharedHandle(fence_nt_handle, &mut d3d12_fence_opt);
-                let _ = CloseHandle(fence_nt_handle);
-                let Some(d3d12_fence) = d3d12_fence_res.ok().and(d3d12_fence_opt) else {
+                let Some((consume_d3d11, consume_d3d12)) = create_shared_fence_pair() else {
                     let _ = (procs.wgl_dx_close_device)(h_gl_dev);
                     return false;
                 };
 
                 {
                     let (lock, _) = &*this.shared;
-                    let mut st = lock.lock().unwrap();
-                    st.d3d12_fence = Some(d3d12_fence);
+                    let mut st = lock_unpoisoned(lock);
+                    st.d3d12_produce_fence = Some(produce_d3d12);
+                    st.d3d12_consume_fence = Some(consume_d3d12);
+                    st.produce_fence_value = 0;
+                    st.consume_fence_value = 0;
                 }
 
                 this.d3d11_device = Some(dev5);
                 this.d3d11_context = Some(ctx4);
-                this.d3d11_fence = Some(fence);
+                this.d3d11_produce_fence = Some(produce_d3d11);
+                this.d3d11_consume_fence = Some(consume_d3d11);
                 this.gl_hdevice = h_gl_dev.0 as isize;
                 true
             };
@@ -964,12 +1029,23 @@ impl RenderThreadContext {
         let target_w = width.max(1);
         let target_h = height.max(1);
 
-        // Wait briefly for in-flight buffers before retiring/reallocating
+        // Wait briefly for any non-retained in-flight buffers before retiring/reallocating.
+        // The currently retained VRAM frame stays `in_use = true` across playback/pause and
+        // is safely deferred into `st.retired` by `cleanup_slot(..., defer_if_in_use = true)`,
+        // so waiting on it would unconditionally stall every resize for 500ms.
         {
             let (lock, cvar) = &*self.shared;
-            let guard = lock.lock().unwrap();
+            let guard = lock_unpoisoned(lock);
             let _ = cvar.wait_timeout_while(guard, Duration::from_millis(500), |st| {
-                st.slots.iter().any(|s| s.in_use)
+                let retained_idx = st
+                    .retained_frame
+                    .as_ref()
+                    .filter(|f| f.generation == st.generation)
+                    .map(|f| f.buffer_index);
+                st.slots
+                    .iter()
+                    .enumerate()
+                    .any(|(i, s)| s.in_use && Some(i) != retained_idx)
             });
         }
 
@@ -983,7 +1059,7 @@ impl RenderThreadContext {
 
         let (old_gen, d3d12_dev) = {
             let (lock, _) = &*self.shared;
-            let mut st = lock.lock().unwrap();
+            let mut st = lock_unpoisoned(lock);
             let old_gen = st.generation;
             for i in 0..NUM_BUFFERS {
                 let mut slot = std::mem::take(&mut st.slots[i]);
@@ -1006,19 +1082,121 @@ impl RenderThreadContext {
         };
         let _ = old_gen;
 
+        let (dxgi_format, wgpu_format, gl_internal_format, new_slots) = if self.use_10bit {
+            if let Some(slots) = self.try_allocate_slots(
+                target_w,
+                target_h,
+                DXGI_FORMAT_R10G10B10A2_UNORM,
+                wgpu::TextureFormat::Rgb10a2Unorm,
+                &d3d_dev,
+                &d3d12_dev,
+                gl_hdev,
+            ) {
+                (
+                    DXGI_FORMAT_R10G10B10A2_UNORM,
+                    wgpu::TextureFormat::Rgb10a2Unorm,
+                    GL_RGB10_A2,
+                    slots,
+                )
+            } else {
+                eprintln!("[mpv-dx-bridge] 10-bit R10G10B10A2 allocation unavailable; falling back to 8-bit RGBA8");
+                self.use_10bit = false;
+                let Some(slots) = self.try_allocate_slots(
+                    target_w,
+                    target_h,
+                    DXGI_FORMAT_R8G8B8A8_UNORM,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    &d3d_dev,
+                    &d3d12_dev,
+                    gl_hdev,
+                ) else {
+                    return false;
+                };
+                (
+                    DXGI_FORMAT_R8G8B8A8_UNORM,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    GL_RGBA8,
+                    slots,
+                )
+            }
+        } else {
+            let Some(slots) = self.try_allocate_slots(
+                target_w,
+                target_h,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                wgpu::TextureFormat::Rgba8Unorm,
+                &d3d_dev,
+                &d3d12_dev,
+                gl_hdev,
+            ) else {
+                return false;
+            };
+            (
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                wgpu::TextureFormat::Rgba8Unorm,
+                GL_RGBA8,
+                slots,
+            )
+        };
+        let _ = (dxgi_format, wgpu_format);
+
+        let (lock, _) = &*self.shared;
+        let mut st = lock_unpoisoned(lock);
+        st.slots = new_slots;
+        st.current_width = target_w;
+        st.current_height = target_h;
+        st.gl_internal_format = gl_internal_format;
+        st.buffers_allocated = true;
+        self.needs_recreate.store(false, Ordering::Release);
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_allocate_slots(
+        &self,
+        target_w: u32,
+        target_h: u32,
+        dxgi_format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+        wgpu_format: wgpu::TextureFormat,
+        d3d_dev: &ID3D11Device5,
+        d3d12_dev: &ID3D12Device,
+        gl_hdev: HANDLE,
+    ) -> Option<[BufferSlot; NUM_BUFFERS]> {
         let mut new_slots: [BufferSlot; NUM_BUFFERS] = [
             BufferSlot::default(),
             BufferSlot::default(),
             BufferSlot::default(),
         ];
 
+        let cleanup_partial = |slots: &mut [BufferSlot; NUM_BUFFERS],
+                               procs: Option<&GlProcs>,
+                               gl_hdev: HANDLE,
+                               hdc: HDC,
+                               hglrc: HGLRC| {
+            let mut dummy_retired = VecDeque::new();
+            for (i, slot) in slots.iter_mut().enumerate() {
+                Self::cleanup_slot(
+                    slot,
+                    i,
+                    0,
+                    false,
+                    &mut dummy_retired,
+                    procs,
+                    gl_hdev,
+                    hdc,
+                    hglrc,
+                );
+            }
+        };
+
+        let mut ok = true;
         for slot_out in &mut new_slots {
             let render_desc = D3D11_TEXTURE2D_DESC {
                 Width: target_w,
                 Height: target_h,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                Format: dxgi_format,
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,
@@ -1034,10 +1212,12 @@ impl RenderThreadContext {
                 unsafe { d3d_dev.CreateTexture2D(&render_desc, None, Some(&mut render_tex)) }
             {
                 eprintln!("[mpv-dx-bridge] CreateTexture2D(render) failed: {e}");
-                return false;
+                ok = false;
+                break;
             }
             let Some(render_tex) = render_tex else {
-                return false;
+                ok = false;
+                break;
             };
 
             let mut shared_desc = render_desc;
@@ -1049,15 +1229,18 @@ impl RenderThreadContext {
                 unsafe { d3d_dev.CreateTexture2D(&shared_desc, None, Some(&mut shared_tex)) }
             {
                 eprintln!("[mpv-dx-bridge] CreateTexture2D(shared) failed: {e}");
-                return false;
+                ok = false;
+                break;
             }
             let Some(shared_tex) = shared_tex else {
-                return false;
+                ok = false;
+                break;
             };
 
             let Ok(dxgi_res) = shared_tex.cast::<IDXGIResource1>() else {
                 eprintln!("[mpv-dx-bridge] shared_tex.cast::<IDXGIResource1>() failed");
-                return false;
+                ok = false;
+                break;
             };
             let nt_handle = match unsafe {
                 dxgi_res.CreateSharedHandle(
@@ -1069,7 +1252,8 @@ impl RenderThreadContext {
                 Ok(h) => h,
                 Err(e) => {
                     eprintln!("[mpv-dx-bridge] CreateSharedHandle(shared_tex) failed: {e}");
-                    return false;
+                    ok = false;
+                    break;
                 }
             };
 
@@ -1083,7 +1267,8 @@ impl RenderThreadContext {
                                 let _ = CloseHandle(nt_handle);
                             }
                             eprintln!("[mpv-dx-bridge] OpenSharedHandle returned None");
-                            return false;
+                            ok = false;
+                            break;
                         }
                     },
                     Err(e) => {
@@ -1091,14 +1276,15 @@ impl RenderThreadContext {
                             let _ = CloseHandle(nt_handle);
                         }
                         eprintln!("[mpv-dx-bridge] d3d12 OpenSharedHandle(tex) failed: {e}");
-                        return false;
+                        ok = false;
+                        break;
                     }
                 };
 
             let hal_tex = unsafe {
                 wgpu_hal::dx12::Device::texture_from_raw(
                     d3d12_res,
-                    wgpu::TextureFormat::Rgba8Unorm,
+                    wgpu_format,
                     wgpu::TextureDimension::D2,
                     wgpu::Extent3d {
                         width: target_w,
@@ -1123,7 +1309,7 @@ impl RenderThreadContext {
                             mip_level_count: 1,
                             sample_count: 1,
                             dimension: wgpu::TextureDimension::D2,
-                            format: wgpu::TextureFormat::Rgba8Unorm,
+                            format: wgpu_format,
                             usage: wgpu::TextureUsages::TEXTURE_BINDING
                                 | wgpu::TextureUsages::COPY_SRC,
                             view_formats: &[],
@@ -1137,13 +1323,14 @@ impl RenderThreadContext {
                 unsafe {
                     let _ = CloseHandle(nt_handle);
                 }
-                return false;
+                ok = false;
+                break;
             };
 
             let mut gl_tex = 0u32;
             let mut gl_fbo = 0u32;
             let reg_obj: HANDLE;
-            unsafe {
+            let slot_ok = unsafe {
                 (procs.gl_gen_textures)(1, &mut gl_tex);
                 (procs.gl_bind_texture)(GL_TEXTURE_2D, gl_tex);
                 (procs.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -1163,39 +1350,47 @@ impl RenderThreadContext {
                     eprintln!("[mpv-dx-bridge] wglDXRegisterObjectNV returned invalid handle");
                     (procs.gl_delete_textures)(1, &gl_tex);
                     let _ = CloseHandle(nt_handle);
-                    return false;
+                    false
+                } else {
+                    let mut reg_arr = [reg_obj];
+                    let locked = (procs.wgl_dx_lock_objects)(gl_hdev, 1, reg_arr.as_mut_ptr()) != 0;
+                    if !locked {
+                        eprintln!("[mpv-dx-bridge] wglDXLockObjectsNV failed during FBO attach");
+                        let _ = (procs.wgl_dx_unregister_object)(gl_hdev, reg_obj);
+                        (procs.gl_delete_textures)(1, &gl_tex);
+                        let _ = CloseHandle(nt_handle);
+                        false
+                    } else {
+                        (procs.gl_gen_framebuffers)(1, &mut gl_fbo);
+                        (procs.gl_bind_framebuffer)(GL_FRAMEBUFFER, gl_fbo);
+                        (procs.gl_framebuffer_texture_2d)(
+                            GL_FRAMEBUFFER,
+                            GL_COLOR_ATTACHMENT0,
+                            GL_TEXTURE_2D,
+                            gl_tex,
+                            0,
+                        );
+                        let status = (procs.gl_check_framebuffer_status)(GL_FRAMEBUFFER);
+                        (procs.gl_bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                        let _ = (procs.wgl_dx_unlock_objects)(gl_hdev, 1, reg_arr.as_mut_ptr());
+                        if status != GL_FRAMEBUFFER_COMPLETE {
+                            eprintln!(
+                                "[mpv-dx-bridge] glCheckFramebufferStatus failed: 0x{status:x}"
+                            );
+                            let _ = (procs.wgl_dx_unregister_object)(gl_hdev, reg_obj);
+                            (procs.gl_delete_framebuffers)(1, &gl_fbo);
+                            (procs.gl_delete_textures)(1, &gl_tex);
+                            let _ = CloseHandle(nt_handle);
+                            false
+                        } else {
+                            true
+                        }
+                    }
                 }
-
-                let mut reg_arr = [reg_obj];
-                let locked = (procs.wgl_dx_lock_objects)(gl_hdev, 1, reg_arr.as_mut_ptr()) != 0;
-                if !locked {
-                    eprintln!("[mpv-dx-bridge] wglDXLockObjectsNV failed during FBO attach");
-                    let _ = (procs.wgl_dx_unregister_object)(gl_hdev, reg_obj);
-                    (procs.gl_delete_textures)(1, &gl_tex);
-                    let _ = CloseHandle(nt_handle);
-                    return false;
-                }
-
-                (procs.gl_gen_framebuffers)(1, &mut gl_fbo);
-                (procs.gl_bind_framebuffer)(GL_FRAMEBUFFER, gl_fbo);
-                (procs.gl_framebuffer_texture_2d)(
-                    GL_FRAMEBUFFER,
-                    GL_COLOR_ATTACHMENT0,
-                    GL_TEXTURE_2D,
-                    gl_tex,
-                    0,
-                );
-                let status = (procs.gl_check_framebuffer_status)(GL_FRAMEBUFFER);
-                (procs.gl_bind_framebuffer)(GL_FRAMEBUFFER, 0);
-                let _ = (procs.wgl_dx_unlock_objects)(gl_hdev, 1, reg_arr.as_mut_ptr());
-                if status != GL_FRAMEBUFFER_COMPLETE {
-                    eprintln!("[mpv-dx-bridge] glCheckFramebufferStatus failed: 0x{status:x}");
-                    let _ = (procs.wgl_dx_unregister_object)(gl_hdev, reg_obj);
-                    (procs.gl_delete_framebuffers)(1, &gl_fbo);
-                    (procs.gl_delete_textures)(1, &gl_tex);
-                    let _ = CloseHandle(nt_handle);
-                    return false;
-                }
+            };
+            if !slot_ok {
+                ok = false;
+                break;
             }
 
             *slot_out = BufferSlot {
@@ -1212,14 +1407,17 @@ impl RenderThreadContext {
             };
         }
 
-        let (lock, _) = &*self.shared;
-        let mut st = lock.lock().unwrap();
-        st.slots = new_slots;
-        st.current_width = target_w;
-        st.current_height = target_h;
-        st.buffers_allocated = true;
-        self.needs_recreate.store(false, Ordering::Release);
-        true
+        if !ok {
+            cleanup_partial(
+                &mut new_slots,
+                self.procs.as_ref(),
+                gl_hdev,
+                self.hdc,
+                self.hglrc,
+            );
+            return None;
+        }
+        Some(new_slots)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1277,6 +1475,7 @@ impl RenderThreadContext {
                 wgpu_view: slot.wgpu_view.take(),
                 generation,
                 index,
+                wgpu_done_fence: slot.wgpu_done_fence,
             });
             while retired.len() > 16 {
                 if let Some(mut old) = retired.pop_front() {
@@ -1298,22 +1497,14 @@ impl RenderThreadContext {
     }
 
     fn cleanup_retired_slot(rb: &mut RetiredSlot) {
-        rb.wgpu_view = None;
-        rb.wgpu_texture = None;
-        if rb.nt_handle != 0 {
-            unsafe {
-                let _ = CloseHandle(HANDLE(rb.nt_handle as *mut c_void));
-            }
-            rb.nt_handle = 0;
-        }
-        rb.d3d_shared_texture = None;
+        cleanup_retired_slot_raw(rb);
     }
 
     fn cleanup_d3d11(&mut self, force_all_retired: bool) {
         let gl_hdev = HANDLE(self.gl_hdevice as *mut c_void);
         {
             let (lock, _) = &*self.shared;
-            let mut st = lock.lock().unwrap();
+            let mut st = lock_unpoisoned(lock);
             let gen = st.generation;
             for i in 0..NUM_BUFFERS {
                 let mut slot = std::mem::take(&mut st.slots[i]);
@@ -1335,7 +1526,8 @@ impl RenderThreadContext {
                 }
             }
             st.buffers_allocated = false;
-            st.d3d12_fence = None;
+            st.d3d12_produce_fence = None;
+            st.d3d12_consume_fence = None;
         }
 
         if self.gl_hdevice != 0 {
@@ -1346,7 +1538,8 @@ impl RenderThreadContext {
             }
             self.gl_hdevice = 0;
         }
-        self.d3d11_fence = None;
+        self.d3d11_produce_fence = None;
+        self.d3d11_consume_fence = None;
         self.d3d11_context = None;
         self.d3d11_device = None;
     }
@@ -1354,9 +1547,17 @@ impl RenderThreadContext {
     fn recover_device(&mut self) -> bool {
         let (target_w, target_h) = {
             let (lock, cvar) = &*self.shared;
-            let guard = lock.lock().unwrap();
+            let guard = lock_unpoisoned(lock);
             let guard = match cvar.wait_timeout_while(guard, Duration::from_millis(500), |st| {
-                st.slots.iter().any(|s| s.in_use)
+                let retained_idx = st
+                    .retained_frame
+                    .as_ref()
+                    .filter(|f| f.generation == st.generation)
+                    .map(|f| f.buffer_index);
+                st.slots
+                    .iter()
+                    .enumerate()
+                    .any(|(i, s)| s.in_use && Some(i) != retained_idx)
             }) {
                 Ok((g, _)) => g,
                 Err(e) => e.into_inner().0,
@@ -1473,10 +1674,17 @@ impl RenderThreadContext {
         }
 
         let mut consecutive_recover_failures: u32 = 0;
+        let mut pending_frame = false;
 
         while self.running.load(Ordering::Acquire) {
-            let timeout = if self.needs_recreate.load(Ordering::Relaxed) {
+            let has_retired = {
+                let (lock, _) = &*self.shared;
+                !lock_unpoisoned(lock).retired.is_empty()
+            };
+            let timeout = if self.needs_recreate.load(Ordering::Relaxed) || has_retired {
                 16
+            } else if pending_frame {
+                8
             } else {
                 INFINITE
             };
@@ -1487,26 +1695,39 @@ impl RenderThreadContext {
                 break;
             }
 
-            // 1. Check DXGI_ERROR_DEVICE_REMOVED / TDR
-            if let Some(dev) = &self.d3d11_device {
-                let reason = unsafe { dev.GetDeviceRemovedReason() };
-                if reason.is_err() {
-                    eprintln!("[mpv-dx-bridge] D3D11 device removed detected: {reason:?}");
-                    if !self.recover_device() {
-                        consecutive_recover_failures += 1;
-                        if consecutive_recover_failures >= MAX_RECOVERY_ATTEMPTS {
-                            eprintln!(
-                                "[mpv-dx-bridge] Exceeded max recovery attempts ({MAX_RECOVERY_ATTEMPTS}); stopping render loop."
-                            );
-                            self.running.store(false, Ordering::Release);
-                            break;
-                        }
-                        self.needs_recreate.store(true, Ordering::Release);
-                        thread::sleep(Duration::from_millis(50));
-                        continue;
-                    }
-                    consecutive_recover_failures = 0;
+            // 1. Check DXGI_ERROR_DEVICE_REMOVED / TDR or explicit recreate request
+            let device_removed = match &self.d3d11_device {
+                Some(dev) => unsafe { dev.GetDeviceRemovedReason() }.is_err(),
+                None => true,
+            };
+            let recreate_requested = self.needs_recreate.load(Ordering::Acquire);
+            if device_removed || recreate_requested {
+                if device_removed {
+                    eprintln!(
+                        "[mpv-dx-bridge] D3D11 device removed/missing; attempting recovery ({}/{MAX_RECOVERY_ATTEMPTS})",
+                        consecutive_recover_failures + 1
+                    );
+                } else {
+                    eprintln!(
+                        "[mpv-dx-bridge] Recreate requested; rebuilding D3D11/WGL interop ({}/{MAX_RECOVERY_ATTEMPTS})",
+                        consecutive_recover_failures + 1
+                    );
                 }
+                if !self.recover_device() {
+                    consecutive_recover_failures += 1;
+                    if consecutive_recover_failures >= MAX_RECOVERY_ATTEMPTS {
+                        eprintln!(
+                            "[mpv-dx-bridge] Exceeded max recovery attempts ({MAX_RECOVERY_ATTEMPTS}); stopping render loop."
+                        );
+                        self.running.store(false, Ordering::Release);
+                        break;
+                    }
+                    self.needs_recreate.store(true, Ordering::Release);
+                    thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                consecutive_recover_failures = 0;
+                self.needs_recreate.store(false, Ordering::Release);
             }
 
             // 2. Process atomic resize requests
@@ -1516,16 +1737,29 @@ impl RenderThreadContext {
                 let req_h = (packed & 0xFFFF_FFFF) as u32;
                 let needs_alloc = {
                     let (lock, _) = &*self.shared;
-                    let st = lock.lock().unwrap();
+                    let st = lock_unpoisoned(lock);
                     req_w > 0
                         && req_h > 0
                         && (req_w != st.current_width
                             || req_h != st.current_height
                             || !st.buffers_allocated)
                 };
-                if needs_alloc && !self.allocate_buffers(req_w, req_h) {
-                    self.needs_recreate.store(true, Ordering::Release);
+                if needs_alloc {
+                    if self.allocate_buffers(req_w, req_h) {
+                        // Force an immediate re-render of the current frame (even while paused)
+                        // into the newly allocated generation so stale old-generation retained
+                        // frames are replaced and retired slots drain promptly.
+                        pending_frame = true;
+                    } else {
+                        self.needs_recreate.store(true, Ordering::Release);
+                    }
                 }
+            }
+
+            {
+                let (lock, _) = &*self.shared;
+                let mut st = lock_unpoisoned(lock);
+                drain_completed_retired(&mut st);
             }
 
             if self.mpv_gl_ctx.is_null() {
@@ -1534,18 +1768,21 @@ impl RenderThreadContext {
 
             let update_flags =
                 unsafe { (self.mpv_client.api().render_context_update)(self.mpv_gl_ctx) };
-            if (update_flags & MPV_RENDER_UPDATE_FRAME) == 0 {
+            if (update_flags & MPV_RENDER_UPDATE_FRAME) != 0 {
+                pending_frame = true;
+            }
+            if !pending_frame {
                 continue;
             }
 
             let (allocated, mut buf_idx) = {
                 let (lock, _) = &*self.shared;
-                let st = lock.lock().unwrap();
+                let st = lock_unpoisoned(lock);
                 if !st.buffers_allocated {
                     (false, None)
                 } else {
                     let completed = self
-                        .d3d11_fence
+                        .d3d11_consume_fence
                         .as_ref()
                         .map(|f| unsafe { f.GetCompletedValue() })
                         .unwrap_or(u64::MAX);
@@ -1563,11 +1800,11 @@ impl RenderThreadContext {
 
             if buf_idx.is_none() {
                 let (lock, cvar) = &*self.shared;
-                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let guard = lock_unpoisoned(lock);
                 let (guard, _) =
                     match cvar.wait_timeout_while(guard, Duration::from_millis(12), |st| {
                         let completed = self
-                            .d3d11_fence
+                            .d3d11_consume_fence
                             .as_ref()
                             .map(|f| unsafe { f.GetCompletedValue() })
                             .unwrap_or(u64::MAX);
@@ -1581,7 +1818,7 @@ impl RenderThreadContext {
                         Err(e) => e.into_inner(),
                     };
                 let completed = self
-                    .d3d11_fence
+                    .d3d11_consume_fence
                     .as_ref()
                     .map(|f| unsafe { f.GetCompletedValue() })
                     .unwrap_or(u64::MAX);
@@ -1590,30 +1827,29 @@ impl RenderThreadContext {
                         && guard.slots[i].gl_registered_obj != 0
                         && completed >= guard.slots[i].wgpu_done_fence
                 });
-                // Fallback: if wgpu hasn't released an idle slot yet, pick any non-in-use slot and GPU-wait
-                if buf_idx.is_none() {
-                    buf_idx = (0..NUM_BUFFERS)
-                        .find(|&i| !guard.slots[i].in_use && guard.slots[i].gl_registered_obj != 0);
-                }
+                // Never fall back to a slot whose wgpu_done_fence has not yet completed:
+                // issuing ctx4.Wait(consume_fence, pending) on D3D11 before DX12 submits
+                // causes a GPU queue AB-BA deadlock against DX12's Wait(produce_fence).
             }
 
             let Some(idx) = buf_idx else {
                 continue;
             };
+            pending_frame = false;
 
-            let (reg_obj, gl_fbo, width, height, generation, render_tex, shared_tex, wgpu_done) = {
+            let (reg_obj, gl_fbo, width, height, gl_internal_format, generation, render_tex, shared_tex) = {
                 let (lock, _) = &*self.shared;
-                let st = lock.lock().unwrap();
+                let st = lock_unpoisoned(lock);
                 let s = &st.slots[idx];
                 (
                     HANDLE(s.gl_registered_obj as *mut c_void),
                     s.gl_fbo,
                     st.current_width,
                     st.current_height,
+                    st.gl_internal_format,
                     st.generation,
                     s.d3d_render_texture.clone(),
                     s.d3d_shared_texture.clone(),
-                    s.wgpu_done_fence,
                 )
             };
 
@@ -1634,10 +1870,14 @@ impl RenderThreadContext {
                 )
             };
             if locked == 0 {
-                if let Some(dev) = &self.d3d11_device {
-                    if unsafe { dev.GetDeviceRemovedReason() }.is_err() {
-                        let _ = self.recover_device();
-                    }
+                if self
+                    .d3d11_device
+                    .as_ref()
+                    .map(|dev| unsafe { dev.GetDeviceRemovedReason() }.is_err())
+                    .unwrap_or(true)
+                {
+                    self.needs_recreate.store(true, Ordering::Release);
+                    self.wake_event.signal();
                 }
                 continue;
             }
@@ -1646,7 +1886,7 @@ impl RenderThreadContext {
                 fbo: gl_fbo as c_int,
                 w: width as c_int,
                 h: height as c_int,
-                internal_format: GL_RGBA8,
+                internal_format: gl_internal_format,
             };
             let mut flip: c_int = if self.flip_y.load(Ordering::Acquire) {
                 1
@@ -1668,8 +1908,8 @@ impl RenderThreadContext {
                 },
             ];
 
-            unsafe {
-                (self.mpv_client.api().render_context_render)(
+            let render_rc = unsafe {
+                let rc = (self.mpv_client.api().render_context_render)(
                     self.mpv_gl_ctx,
                     render_params.as_mut_ptr(),
                 );
@@ -1678,34 +1918,47 @@ impl RenderThreadContext {
                     1,
                     reg_arr.as_mut_ptr(),
                 );
+                rc
+            };
+            if render_rc < 0 {
+                eprintln!(
+                    "[mpv-dx-bridge] mpv_render_context_render failed (rc={render_rc}, fmt=0x{gl_internal_format:x}): {}",
+                    self.mpv_client.api().error_message(render_rc)
+                );
+                if self.use_10bit && gl_internal_format == GL_RGB10_A2 {
+                    self.use_10bit = false;
+                    let _ = self.allocate_buffers(width, height);
+                    pending_frame = true;
+                    self.wake_event.signal();
+                }
+                continue;
             }
 
             let mut signaled_val = 0u64;
-            if let (Some(ctx4), Some(d3d_fence), Some(dst), Some(src)) = (
+            if let (Some(ctx4), Some(produce_fence), Some(dst), Some(src)) = (
                 &self.d3d11_context,
-                &self.d3d11_fence,
+                &self.d3d11_produce_fence,
                 &shared_tex,
                 &render_tex,
             ) {
                 unsafe {
-                    if wgpu_done > 0 {
-                        let _ = ctx4.Wait(d3d_fence, wgpu_done);
-                    }
+                    // Slot selection above already verified consume_fence.GetCompletedValue() >= wgpu_done,
+                    // so DX12 has finished reading this slot and D3D11 never stalls behind an unsubmitted DX12 fence.
                     ctx4.CopyResource(dst, src);
                     {
                         let (lock, _) = &*self.shared;
-                        let mut st = lock.lock().unwrap();
-                        st.next_fence_value = st.next_fence_value.saturating_add(1);
-                        signaled_val = st.next_fence_value;
+                        let mut st = lock_unpoisoned(lock);
+                        st.produce_fence_value = st.produce_fence_value.saturating_add(1);
+                        signaled_val = st.produce_fence_value;
                     }
-                    let _ = ctx4.Signal(d3d_fence, signaled_val);
+                    let _ = ctx4.Signal(produce_fence, signaled_val);
                     ctx4.Flush();
                 }
             }
 
             let published = {
                 let (lock, _) = &*self.shared;
-                let mut st = lock.lock().unwrap();
+                let mut st = lock_unpoisoned(lock);
                 if st.generation == generation
                     && st.slots[idx].wgpu_texture.is_some()
                     && st.slots[idx].wgpu_view.is_some()
@@ -1790,6 +2043,49 @@ impl RenderThreadContext {
     }
 }
 
+fn cleanup_retired_slot_raw(rb: &mut RetiredSlot) {
+    rb.wgpu_view = None;
+    rb.wgpu_texture = None;
+    if rb.nt_handle != 0 {
+        unsafe {
+            let _ = CloseHandle(HANDLE(rb.nt_handle as *mut c_void));
+        }
+        rb.nt_handle = 0;
+    }
+    rb.d3d_shared_texture = None;
+}
+
+fn drain_completed_retired(st: &mut SharedState) {
+    if st.retired.is_empty() {
+        return;
+    }
+    let completed = st
+        .d3d12_consume_fence
+        .as_ref()
+        .map(|f| unsafe { f.GetCompletedValue() })
+        .unwrap_or(u64::MAX);
+    let retained_ref = st
+        .retained_frame
+        .as_ref()
+        .map(|f| (f.generation, f.buffer_index));
+    let latest_ref = st
+        .latest_frame
+        .as_ref()
+        .map(|f| (f.generation, f.buffer_index));
+
+    let mut remaining = VecDeque::with_capacity(st.retired.len());
+    while let Some(mut slot) = st.retired.pop_front() {
+        let slot_id = (slot.generation, slot.index);
+        let pinned = retained_ref == Some(slot_id) || latest_ref == Some(slot_id);
+        if !pinned && completed >= slot.wgpu_done_fence {
+            cleanup_retired_slot_raw(&mut slot);
+        } else {
+            remaining.push_back(slot);
+        }
+    }
+    st.retired = remaining;
+}
+
 fn is_gl_vendor_match(gl_vendor: &str, dxgi_vendor_id: u32) -> bool {
     let v = gl_vendor.to_ascii_lowercase();
     if v.contains("intel") && dxgi_vendor_id == 0x8086 {
@@ -1804,4 +2100,33 @@ fn is_gl_vendor_match(gl_vendor: &str, dxgi_vendor_id: u32) -> bool {
         return true;
     }
     false
+}
+
+/// Clamps requested `DxBridge` texture dimensions to `[1, min(max_dim, 16384)]` while preserving aspect ratio.
+pub fn clamp_dx_dimensions(width: u32, height: u32, max_dim: u32) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let cap = max_dim.clamp(1, 16384);
+    if width <= cap && height <= cap {
+        return Some((width, height));
+    }
+    let scale = (cap as f64 / width as f64).min(cap as f64 / height as f64);
+    Some((
+        ((width as f64 * scale).round() as u32).clamp(1, cap),
+        ((height as f64 * scale).round() as u32).clamp(1, cap),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_dx_dimensions;
+
+    #[test]
+    fn clamp_dx_dimensions_enforces_limit_and_aspect_ratio() {
+        assert_eq!(clamp_dx_dimensions(0, 1080, 16384), None);
+        assert_eq!(clamp_dx_dimensions(3840, 2160, 16384), Some((3840, 2160)));
+        assert_eq!(clamp_dx_dimensions(32768, 16384, 16384), Some((16384, 8192)));
+        assert_eq!(clamp_dx_dimensions(16384, 8192, 8192), Some((8192, 4096)));
+    }
 }

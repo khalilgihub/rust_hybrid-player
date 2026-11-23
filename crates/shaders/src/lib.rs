@@ -25,10 +25,11 @@ pub use glass::{
 pub use render_graph::{
     AccordionPreviewGallery, BlurRequests, FrameCompositor, RenderGraph, SceneSource,
 };
-pub use scene::ScenePass;
+pub use scene::{SceneColorTransfer, ScenePass};
 pub use types::{
     parse_hex_rgb, parse_hex_rgba, ClearContext, DitherWavesConfig, EffectInstanceConfig,
-    EffectLifecycle, FaultyTerminalConfig, GridAspectRatio, GridMotionConfig, ParticlesConfig,
-    QualityTier, ThemeMode, VideoFitMode, VideoFrameTransform, WelcomeBackgroundKind,
+    EffectLifecycle, FaultyTerminalConfig, GridAspectRatio, GridMotionConfig, OutputColorMode,
+    ParticlesConfig, QualityTier, ThemeMode, VideoFitMode, VideoFrameTransform,
+    WelcomeBackgroundKind,
 };
 pub use ui_quad::{UiQuadInstanceGpu, UiQuadPass, UiSampleMode, UiTextureId, UiTexturedQuad};

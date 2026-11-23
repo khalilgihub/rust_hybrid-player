@@ -5,8 +5,8 @@ use hybrid_shaders::{
     AccordionPreviewGallery, BlurRequests, ChameleonSkin, ClearContext, CssBackdropRule,
     DitherWavesConfig, EffectInstanceConfig, EffectLifecycle, FaultyTerminalConfig,
     FrameCompositor, GlassInstanceGpu, GlassRect, GpuContext, GridAspectRatio, GridMotionConfig,
-    ParticlesConfig, QualityTier, RenderGraph, SceneSource, SdfGlassRect, ThemeMode,
-    UiQuadInstanceGpu, UiTextureId, UiTexturedQuad, VideoFitMode, VideoFrameTransform,
+    OutputColorMode, ParticlesConfig, QualityTier, RenderGraph, SceneSource, SdfGlassRect,
+    ThemeMode, UiQuadInstanceGpu, UiTextureId, UiTexturedQuad, VideoFitMode, VideoFrameTransform,
     WelcomeBackgroundKind, CARD_TEXTS, DEFAULT_GRADIENT_HEXES, MAX_IMAGE_DIM,
 };
 use image::{ImageFormat, Rgba, RgbaImage};
@@ -1080,6 +1080,751 @@ fn workstream_d2_light_chameleon_particles_dpr_faulty_progress_and_grid_hit_test
         assert!(
             hit.is_some(),
             "point inside row 1 of GridMotion should hit a card"
+        );
+    });
+}
+
+#[test]
+fn c2_10bit_render_graph_and_subviewport_video_fit() {
+    let tf = VideoFrameTransform {
+        video_width: 3840,
+        video_height: 2160,
+        fit_mode: VideoFitMode::Contain,
+        opacity: 1.0,
+    };
+    // Fullscreen 1280x720 -> full rect [1, 1, 0, 0]
+    let full = tf.uv_rect_in_viewport(1280, 720, [0.0, 0.0, 1.0, 1.0]);
+    assert!((full[0] - 1.0).abs() < 1e-4 && (full[1] - 1.0).abs() < 1e-4);
+
+    // With 320px playlist open on 1280x720 (vp_w_norm = 0.75):
+    // 16:9 video must fit within [0.0, 0.75] horizontally and center vertically (aspect 960/720 = 4/3).
+    let sub = tf.uv_rect_in_viewport(1280, 720, [0.0, 0.0, 0.75, 1.0]);
+    assert!((sub[0] - 0.75).abs() < 1e-4, "scale_x must match main_w/w: {}", sub[0]);
+    assert!((sub[1] - 0.75).abs() < 1e-4, "scale_y must preserve 16:9 inside 4:3: {}", sub[1]);
+    assert!((sub[2] - 0.0).abs() < 1e-4, "offset_x must be 0: {}", sub[2]);
+    assert!((sub[3] - 0.125).abs() < 1e-4, "offset_y must vertically center: {}", sub[3]);
+
+    block_on(async {
+        let ctx = GpuContext::new_headless().await.expect("headless wgpu");
+        let graph = RenderGraph::new(
+            &ctx.device,
+            &ctx.queue,
+            wgpu::TextureFormat::Rgb10a2Unorm,
+            320,
+            180,
+            EffectInstanceConfig::default(),
+        )
+        .expect("10-bit Rgb10a2Unorm RenderGraph::new");
+        assert_eq!(graph.scene.format(), wgpu::TextureFormat::Rgb10a2Unorm);
+    });
+}
+
+#[test]
+fn c1_mitchell_downscale_preserves_high_freq_and_1to1_is_pixel_exact() {
+    block_on(async {
+        let ctx = GpuContext::new_headless().await.expect("headless wgpu");
+
+        // 1) 1:1 exact copy test: alternating 1px red/green checkerboard must remain exact.
+        let (w1, h1) = (64u32, 64u32);
+        let mut src_1to1 = Vec::with_capacity((w1 * h1 * 4) as usize);
+        for y in 0..h1 {
+            for x in 0..w1 {
+                if (x + y) % 2 == 0 {
+                    src_1to1.extend_from_slice(&[255, 0, 0, 255]);
+                } else {
+                    src_1to1.extend_from_slice(&[0, 255, 0, 255]);
+                }
+            }
+        }
+        let tex_1to1 = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("c1-src-1to1"),
+            size: wgpu::Extent3d {
+                width: w1,
+                height: h1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        ctx.queue.write_texture(
+            tex_1to1.as_image_copy(),
+            &src_1to1,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w1 * 4),
+                rows_per_image: Some(h1),
+            },
+            wgpu::Extent3d {
+                width: w1,
+                height: h1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view_1to1 = tex_1to1.create_view(&Default::default());
+        let (_dst_1to1, dst_view_1to1) = create_target(&ctx.device, w1, h1);
+        let mut graph_1to1 = RenderGraph::new(
+            &ctx.device,
+            &ctx.queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            w1,
+            h1,
+            EffectInstanceConfig::default(),
+        )
+        .expect("render graph 1:1");
+        let mut enc1 = ctx.device.create_command_encoder(&Default::default());
+        graph_1to1.encode(
+            &ctx.device,
+            &ctx.queue,
+            &mut enc1,
+            &dst_view_1to1,
+            ClearContext::default(),
+            SceneSource::Video {
+                texture_view: &view_1to1,
+                transform: VideoFrameTransform {
+                    video_width: w1,
+                    video_height: h1,
+                    fit_mode: VideoFitMode::Contain,
+                    opacity: 1.0,
+                },
+            },
+            &[],
+            0.0,
+        );
+        ctx.queue.submit(Some(enc1.finish()));
+        let out_1to1 = ctx.readback_texture(&_dst_1to1, w1, h1).expect("readback 1:1");
+        assert_eq!(out_1to1, src_1to1, "1:1 copy_sampler path must be pixel-exact");
+
+        // 2) >2x downscaling (384x216 -> 128x72, i.e. 3x, matching 4K -> 720p ratio):
+        // Columns where `x % 3 == 0` are white; others black. Single-mip bilinear at pixel
+        // centers (1.5 + 3*i) samples strictly black texels and loses the signal completely,
+        // whereas separable Mitchell-Netravali integrates the 4-tap window and preserves it.
+        let (sw, sh) = (384u32, 216u32);
+        let (dw, dh) = (128u32, 72u32);
+        let mut src_3x = Vec::with_capacity((sw * sh * 4) as usize);
+        for _y in 0..sh {
+            for x in 0..sw {
+                if x % 3 == 0 {
+                    src_3x.extend_from_slice(&[255, 255, 255, 255]);
+                } else {
+                    src_3x.extend_from_slice(&[0, 0, 0, 255]);
+                }
+            }
+        }
+        let tex_3x = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("c1-src-3x"),
+            size: wgpu::Extent3d {
+                width: sw,
+                height: sh,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        ctx.queue.write_texture(
+            tex_3x.as_image_copy(),
+            &src_3x,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(sw * 4),
+                rows_per_image: Some(sh),
+            },
+            wgpu::Extent3d {
+                width: sw,
+                height: sh,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view_3x = tex_3x.create_view(&Default::default());
+        let (dst_3x, dst_view_3x) = create_target(&ctx.device, dw, dh);
+        let mut graph_3x = RenderGraph::new(
+            &ctx.device,
+            &ctx.queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            dw,
+            dh,
+            EffectInstanceConfig::default(),
+        )
+        .expect("render graph 3x");
+        let mut enc2 = ctx.device.create_command_encoder(&Default::default());
+        graph_3x.encode(
+            &ctx.device,
+            &ctx.queue,
+            &mut enc2,
+            &dst_view_3x,
+            ClearContext::default(),
+            SceneSource::Video {
+                texture_view: &view_3x,
+                transform: VideoFrameTransform {
+                    video_width: sw,
+                    video_height: sh,
+                    fit_mode: VideoFitMode::Contain,
+                    opacity: 1.0,
+                },
+            },
+            &[],
+            0.0,
+        );
+        ctx.queue.submit(Some(enc2.finish()));
+        let out_3x = ctx.readback_texture(&dst_3x, dw, dh).expect("readback 3x");
+        let center_px = &out_3x[((dh / 2 * dw + dw / 2) * 4) as usize..][..4];
+        assert!(
+            center_px[0] > 40 && center_px[1] > 40 && center_px[2] > 40,
+            "3x Mitchell downscale dropped 1px line energy (got {:?})",
+            center_px
+        );
+
+        // 3) Sub-viewport Mitchell downscaling with playlist open (vp_norm = [0, 0, 0.75, 1])
+        //    on 10-bit Rgb10a2Unorm scene format: letterbox/playlist margin remains clear color
+        //    while fitted video rect preserves downscaled signal.
+        let (vp_w, vp_h) = (256u32, 144u32);
+        let dst_sub = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("c1-target-10bit"),
+            size: wgpu::Extent3d {
+                width: vp_w,
+                height: vp_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgb10a2Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let dst_view_sub = dst_sub.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut graph_sub = RenderGraph::new(
+            &ctx.device,
+            &ctx.queue,
+            wgpu::TextureFormat::Rgb10a2Unorm,
+            vp_w,
+            vp_h,
+            EffectInstanceConfig::default(),
+        )
+        .expect("10-bit sub-viewport render graph");
+        let mut enc3 = ctx.device.create_command_encoder(&Default::default());
+        graph_sub.encode(
+            &ctx.device,
+            &ctx.queue,
+            &mut enc3,
+            &dst_view_sub,
+            ClearContext::default(),
+            SceneSource::VideoViewport {
+                texture_view: &view_3x,
+                transform: VideoFrameTransform {
+                    video_width: sw,
+                    video_height: sh,
+                    fit_mode: VideoFitMode::Contain,
+                    opacity: 1.0,
+                },
+                viewport_norm: [0.0, 0.0, 0.75, 1.0],
+            },
+            &[],
+            0.0,
+        );
+        ctx.queue.submit(Some(enc3.finish()));
+        let out_sub = ctx.readback_texture(&dst_sub, vp_w, vp_h).expect("readback sub");
+        let unpack_10bit = |x: u32, y: u32| -> (u32, u32, u32) {
+            let p = &out_sub[((y * vp_w + x) * 4) as usize..][..4];
+            let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+            (v & 0x3FF, (v >> 10) & 0x3FF, (v >> 20) & 0x3FF)
+        };
+        // Playlist area at x=220 (> 0.75 * 256 = 192) must stay dark clear #0c0d12 (~48, 52, 72 in 10-bit)
+        let pl_px = unpack_10bit(220, vp_h / 2);
+        assert!(
+            pl_px.0 < 80 && pl_px.1 < 80 && pl_px.2 < 100,
+            "playlist margin must stay clear #0c0d12 (got {pl_px:?})"
+        );
+        // Fitted video center at (96, 72) must preserve non-zero energy
+        let sub_center = unpack_10bit(96, vp_h / 2);
+        assert!(
+            sub_center.0 > 160 && sub_center.1 > 160 && sub_center.2 > 160,
+            "10-bit sub-viewport Mitchell downscale lost signal (got {sub_center:?})"
+        );
+    });
+}
+
+#[test]
+fn audit_fixes_4k_b1_b2_b4_linear_mitchell_blend_none_and_bypass() {
+    block_on(async {
+        let ctx = GpuContext::new_headless().await.expect("headless wgpu");
+
+        // 1. 4K-B2: Rgb10a2Unorm with alpha=0 source texels must NOT bleed #0c0d12 clear color
+        let (w, h) = (32u32, 32u32);
+        let mut zero_alpha_red = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..(w * h) {
+            zero_alpha_red.extend_from_slice(&[255, 0, 0, 0]);
+        }
+        let tex_zero_a = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("4k-b2-zero-alpha"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        ctx.queue.write_texture(
+            tex_zero_a.as_image_copy(),
+            &zero_alpha_red,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view_zero_a = tex_zero_a.create_view(&Default::default());
+        let dst_10 = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("4k-b2-10bit-dst"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgb10a2Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let dst_view_10 = dst_10.create_view(&Default::default());
+        let mut graph_10 = RenderGraph::new(
+            &ctx.device,
+            &ctx.queue,
+            wgpu::TextureFormat::Rgb10a2Unorm,
+            w,
+            h,
+            EffectInstanceConfig::default(),
+        )
+        .expect("10bit graph");
+        let mut enc = ctx.device.create_command_encoder(&Default::default());
+        graph_10.encode(
+            &ctx.device,
+            &ctx.queue,
+            &mut enc,
+            &dst_view_10,
+            ClearContext::default(),
+            SceneSource::Video {
+                texture_view: &view_zero_a,
+                transform: VideoFrameTransform {
+                    video_width: w,
+                    video_height: h,
+                    fit_mode: VideoFitMode::Contain,
+                    opacity: 1.0,
+                },
+            },
+            &[],
+            0.0,
+        );
+        ctx.queue.submit(Some(enc.finish()));
+        let out_10 = ctx.readback_texture(&dst_10, w, h).expect("readback 10bit");
+        let p0 = u32::from_le_bytes([out_10[0], out_10[1], out_10[2], out_10[3]]);
+        let r10 = p0 & 0x3FF;
+        let g10 = (p0 >> 10) & 0x3FF;
+        let b10 = (p0 >> 20) & 0x3FF;
+        let a2 = (p0 >> 30) & 0x3;
+        assert_eq!((r10, g10, b10, a2), (1023, 0, 0, 3), "Rgb10a2Unorm must output opaque pure red without #0c0d12 bleed");
+
+        // 2. 4K-B1: Linear-light Mitchell downscale of alternating white/black checkerboard
+        // In sRGB gamma-encoded space, 50% white + 50% black averages to ~128;
+        // in true linear light (EOTF -> Rgba16Float Mitchell -> OETF), 0.5 linear -> ~0.735 sRGB (~187).
+        let (sw, sh) = (128u32, 128u32);
+        let (dw, dh) = (64u32, 64u32);
+        let mut checker = Vec::with_capacity((sw * sh * 4) as usize);
+        for y in 0..sh {
+            for x in 0..sw {
+                let c = if (x + y) % 2 == 0 { 255u8 } else { 0u8 };
+                checker.extend_from_slice(&[c, c, c, 255]);
+            }
+        }
+        let tex_chk = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("4k-b1-checker"),
+            size: wgpu::Extent3d {
+                width: sw,
+                height: sh,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        ctx.queue.write_texture(
+            tex_chk.as_image_copy(),
+            &checker,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(sw * 4),
+                rows_per_image: Some(sh),
+            },
+            wgpu::Extent3d {
+                width: sw,
+                height: sh,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view_chk = tex_chk.create_view(&Default::default());
+        let (dst_lin, dst_view_lin) = create_target(&ctx.device, dw, dh);
+        let mut graph_lin = RenderGraph::new(
+            &ctx.device,
+            &ctx.queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            dw,
+            dh,
+            EffectInstanceConfig::default(),
+        )
+        .expect("linear mitchell graph");
+        let mut enc_lin = ctx.device.create_command_encoder(&Default::default());
+        graph_lin.encode(
+            &ctx.device,
+            &ctx.queue,
+            &mut enc_lin,
+            &dst_view_lin,
+            ClearContext::default(),
+            SceneSource::Video {
+                texture_view: &view_chk,
+                transform: VideoFrameTransform {
+                    video_width: sw,
+                    video_height: sh,
+                    fit_mode: VideoFitMode::Contain,
+                    opacity: 1.0,
+                },
+            },
+            &[],
+            0.0,
+        );
+        ctx.queue.submit(Some(enc_lin.finish()));
+        let out_lin = ctx.readback_texture(&dst_lin, dw, dh).expect("readback linear");
+        let mid = out_lin[((dh / 2 * dw + dw / 2) * 4) as usize];
+        assert!(
+            (170..=205).contains(&mid),
+            "linear-light Mitchell checkerboard average must be ~187 sRGB, got {mid}"
+        );
+
+        // 3. 4K-B4: Bgra8Unorm present format (where scene_format=Rgba8Unorm != present_format)
+        // bypasses SceneTex -> fs_copy_present cleanly when glass_rects is empty
+        let mut bgra_src = Vec::with_capacity((dw * dh * 4) as usize);
+        for i in 0..(dw * dh) {
+            let v = (i % 251) as u8;
+            bgra_src.extend_from_slice(&[v, 255 - v, (v / 2), 255]);
+        }
+        let tex_bgra_in = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("4k-b4-src"),
+            size: wgpu::Extent3d {
+                width: dw,
+                height: dh,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        ctx.queue.write_texture(
+            tex_bgra_in.as_image_copy(),
+            &bgra_src,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(dw * 4),
+                rows_per_image: Some(dh),
+            },
+            wgpu::Extent3d {
+                width: dw,
+                height: dh,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view_bgra_in = tex_bgra_in.create_view(&Default::default());
+        let dst_bgra = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("4k-b4-dst"),
+            size: wgpu::Extent3d {
+                width: dw,
+                height: dh,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let dst_view_bgra = dst_bgra.create_view(&Default::default());
+        let mut graph_bgra = RenderGraph::new(
+            &ctx.device,
+            &ctx.queue,
+            wgpu::TextureFormat::Bgra8Unorm,
+            dw,
+            dh,
+            EffectInstanceConfig::default(),
+        )
+        .expect("bgra graph");
+        let mut enc_bgra = ctx.device.create_command_encoder(&Default::default());
+        graph_bgra.encode(
+            &ctx.device,
+            &ctx.queue,
+            &mut enc_bgra,
+            &dst_view_bgra,
+            ClearContext::default(),
+            SceneSource::Video {
+                texture_view: &view_bgra_in,
+                transform: VideoFrameTransform {
+                    video_width: dw,
+                    video_height: dh,
+                    fit_mode: VideoFitMode::Contain,
+                    opacity: 1.0,
+                },
+            },
+            &[],
+            0.0,
+        );
+        ctx.queue.submit(Some(enc_bgra.finish()));
+        let out_bgra = ctx.readback_texture(&dst_bgra, dw, dh).expect("readback bgra");
+        assert_eq!(out_bgra, bgra_src, "direct present bypass must remain pixel-exact on Bgra8Unorm");
+    });
+}
+
+#[test]
+fn hdr10_and_scrgb_encode_clear_bars_welcome_and_mitchell_large_downscale() {
+    block_on(async {
+        let ctx = GpuContext::new_headless().await.expect("headless wgpu");
+
+        // 1. HDR10 letterbox video clear bar on bypass path must match HDR10-encoded ClearOnly
+        let (w, h) = (32u32, 32u32);
+        let tex_src = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("hdr-src-16x8"),
+            size: wgpu::Extent3d {
+                width: 16,
+                height: 8,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgb10a2Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view_src = tex_src.create_view(&Default::default());
+
+        let make_10bit_target = |label: &str| {
+            let tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgb10a2Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&Default::default());
+            (tex, view)
+        };
+        let (dst_clear, view_clear) = make_10bit_target("hdr-clear");
+        let (dst_letterbox, view_letterbox) = make_10bit_target("hdr-letterbox");
+        let (dst_welcome_sdr, view_welcome_sdr) = make_10bit_target("hdr-welcome-sdr");
+        let (dst_welcome_pq, view_welcome_pq) = make_10bit_target("hdr-welcome-pq");
+
+        let mut comp = FrameCompositor::new(
+            &ctx.device,
+            &ctx.queue,
+            wgpu::TextureFormat::Rgb10a2Unorm,
+            w,
+            h,
+            EffectInstanceConfig::default(),
+        )
+        .expect("hdr10 compositor");
+
+        // Render Welcome(Dither) in SDR first, then in HDR10 PQ -> must NOT bypass fs_copy_present
+        let mut enc_wsdr = ctx.device.create_command_encoder(&Default::default());
+        comp.compose(
+            &ctx.device,
+            &ctx.queue,
+            &mut enc_wsdr,
+            &view_welcome_sdr,
+            ClearContext::default(),
+            SceneSource::Welcome(WelcomeBackgroundKind::Dither),
+            BlurRequests::none(),
+            &[],
+            &[],
+            0.5,
+        );
+        ctx.queue.submit(Some(enc_wsdr.finish()));
+
+        comp.set_output_color_space(OutputColorMode::Hdr10Pq, 203.0);
+
+        let mut enc_wpq = ctx.device.create_command_encoder(&Default::default());
+        comp.compose(
+            &ctx.device,
+            &ctx.queue,
+            &mut enc_wpq,
+            &view_welcome_pq,
+            ClearContext::default(),
+            SceneSource::Welcome(WelcomeBackgroundKind::Dither),
+            BlurRequests::none(),
+            &[],
+            &[],
+            0.5,
+        );
+        ctx.queue.submit(Some(enc_wpq.finish()));
+
+        let mut enc_clear = ctx.device.create_command_encoder(&Default::default());
+        comp.compose(
+            &ctx.device,
+            &ctx.queue,
+            &mut enc_clear,
+            &view_clear,
+            ClearContext::default(),
+            SceneSource::ClearOnly,
+            BlurRequests::none(),
+            &[],
+            &[],
+            0.0,
+        );
+        ctx.queue.submit(Some(enc_clear.finish()));
+
+        let mut enc_lb = ctx.device.create_command_encoder(&Default::default());
+        comp.compose(
+            &ctx.device,
+            &ctx.queue,
+            &mut enc_lb,
+            &view_letterbox,
+            ClearContext::default(),
+            SceneSource::Video {
+                texture_view: &view_src,
+                transform: VideoFrameTransform {
+                    video_width: 16,
+                    video_height: 8,
+                    fit_mode: VideoFitMode::Contain,
+                    opacity: 1.0,
+                },
+            },
+            BlurRequests::none(),
+            &[],
+            &[],
+            0.0,
+        );
+        ctx.queue.submit(Some(enc_lb.finish()));
+
+        let out_clear = ctx.readback_texture(&dst_clear, w, h).expect("readback clear");
+        let out_lb = ctx.readback_texture(&dst_letterbox, w, h).expect("readback letterbox");
+        let out_wsdr = ctx.readback_texture(&dst_welcome_sdr, w, h).expect("readback wsdr");
+        let out_wpq = ctx.readback_texture(&dst_welcome_pq, w, h).expect("readback wpq");
+
+        // Top row (y = 0) is letterbox clear bar in both ClearOnly and 16:8 Video
+        assert_eq!(
+            &out_clear[0..4],
+            &out_lb[0..4],
+            "HDR10 letterbox clear bar must match HDR10 ClearOnly color"
+        );
+        assert_ne!(
+            out_wsdr, out_wpq,
+            "Welcome shader in HDR10 PQ must go through fs_copy_present instead of bypassing as raw sRGB"
+        );
+
+        // 2. Mitchell scale > 8.0 (160x160 -> 16x16, 10x downscale) preserves edge values without 32x border clamping bias
+        let (sw, sh) = (160u32, 160u32);
+        let (dw, dh) = (16u32, 16u32);
+        let mut solid = Vec::with_capacity((sw * sh * 4) as usize);
+        for i in 0..(sw * sh) {
+            let x = i % sw;
+            let v = if x == 0 { 255u8 } else { 128u8 };
+            solid.extend_from_slice(&[v, v, v, 255]);
+        }
+        let tex_wide = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("mitchell-10x-src"),
+            size: wgpu::Extent3d {
+                width: sw,
+                height: sh,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        ctx.queue.write_texture(
+            tex_wide.as_image_copy(),
+            &solid,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(sw * 4),
+                rows_per_image: Some(sh),
+            },
+            wgpu::Extent3d {
+                width: sw,
+                height: sh,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view_wide = tex_wide.create_view(&Default::default());
+        let (dst_m10, view_m10) = create_target(&ctx.device, dw, dh);
+        let mut graph_m10 = RenderGraph::new(
+            &ctx.device,
+            &ctx.queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            dw,
+            dh,
+            EffectInstanceConfig::default(),
+        )
+        .expect("m10 graph");
+        let mut enc_m10 = ctx.device.create_command_encoder(&Default::default());
+        graph_m10.encode(
+            &ctx.device,
+            &ctx.queue,
+            &mut enc_m10,
+            &view_m10,
+            ClearContext::default(),
+            SceneSource::Video {
+                texture_view: &view_wide,
+                transform: VideoFrameTransform {
+                    video_width: sw,
+                    video_height: sh,
+                    fit_mode: VideoFitMode::Contain,
+                    opacity: 1.0,
+                },
+            },
+            &[],
+            0.0,
+        );
+        ctx.queue.submit(Some(enc_m10.finish()));
+        let out_m10 = ctx.readback_texture(&dst_m10, dw, dh).expect("readback m10");
+        // Col 0 averages ~10 pixels mostly 128 plus single 255 pixel: must NOT blow up toward 255 by 32x edge clamping!
+        let edge_r = pixel_at(&out_m10, dw, 0, 8)[0];
+        assert!(
+            (125..=170).contains(&edge_r),
+            "scale > 8.0 Mitchell edge must not bias toward repeated x=0 border texel (got {edge_r})"
         );
     });
 }

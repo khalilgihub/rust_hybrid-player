@@ -21,7 +21,9 @@ pub use config::{
     build_ytdl_raw_options, format_ytdl_option_value, resolve_libmpv_path, MpvStartupConfig,
     ScreenshotFormat, ScreenshotMode, DEFAULT_USER_AGENT, OBSERVED_PROPERTIES,
 };
-pub use dx_bridge::{DxBridge, FrameReadyCallback, ImportedVideoFrame, NUM_BUFFERS};
+pub use dx_bridge::{
+    clamp_dx_dimensions, DxBridge, FrameReadyCallback, ImportedVideoFrame, NUM_BUFFERS,
+};
 pub use error::{MpvError, Result};
 pub use ffi::MpvApi;
 pub use input_conf::{TempInputConf, INPUT_CONF_CONTENT};

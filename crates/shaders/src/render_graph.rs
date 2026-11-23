@@ -4,7 +4,8 @@ use crate::error::ShaderError;
 use crate::glass::{GlassInstanceGpu, GlassRect, SdfGlassPass, SdfGlassRect};
 use crate::scene::ScenePass;
 use crate::types::{
-    ClearContext, EffectInstanceConfig, VideoFrameTransform, WelcomeBackgroundKind,
+    ClearContext, EffectInstanceConfig, OutputColorMode, VideoFrameTransform,
+    WelcomeBackgroundKind,
 };
 use crate::ui_quad::{
     compute_scissor_rect, UiQuadInstanceGpu, UiQuadPass, UiTextureId, UiTexturedQuad,
@@ -18,6 +19,12 @@ pub enum SceneSource<'a> {
     Video {
         texture_view: &'a wgpu::TextureView,
         transform: VideoFrameTransform,
+    },
+    /// Aspect-fitted video texture constrained to normalized sub-viewport `[x, y, w, h]`.
+    VideoViewport {
+        texture_view: &'a wgpu::TextureView,
+        transform: VideoFrameTransform,
+        viewport_norm: [f32; 4],
     },
     /// Active Welcome Screen background shader (`none`, `dither`, `particles`, `faulty`, `gridmotion`).
     Welcome(WelcomeBackgroundKind),
@@ -48,7 +55,11 @@ impl RenderGraph {
         height: u32,
         instance: EffectInstanceConfig,
     ) -> Result<Self, ShaderError> {
-        let scene_format = wgpu::TextureFormat::Rgba8Unorm;
+        let scene_format = match present_format {
+            wgpu::TextureFormat::Rgb10a2Unorm => wgpu::TextureFormat::Rgb10a2Unorm,
+            wgpu::TextureFormat::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
+            _ => wgpu::TextureFormat::Rgba8Unorm,
+        };
         let scene = ScenePass::new(device, scene_format, present_format, width, height)?;
         let blur = DualKawaseBlur::new(device, scene_format, scene.view(), width, height)?;
         let glass = SdfGlassPass::new(device, present_format, scene.view(), &blur);
@@ -95,7 +106,69 @@ impl RenderGraph {
     ) {
         let (w, h) = self.scene.dimensions();
 
+        // Pass 0: When no glass/blur passes consume SceneTex, render directly to target_view
+        // (eliminating the extra SceneTex -> fs_copy_present full-screen pass).
+        let needs_blur = self.force_blur_pyramid || glass_rects.iter().any(|r| r.blur_px > 0.001);
+        let bypass_scene_copy = glass_rects.is_empty() && !needs_blur;
+        let can_bypass_welcome = self.scene.format() == self.scene.present_format()
+            && self.scene.output_mode() == OutputColorMode::Sdr;
+        if bypass_scene_copy {
+            match source {
+                SceneSource::ClearOnly => {
+                    self.scene.encode_clear_to(encoder, target_view, clear);
+                    return;
+                }
+                SceneSource::Video {
+                    texture_view,
+                    transform,
+                } => {
+                    self.scene.encode_video_to_view(
+                        device,
+                        queue,
+                        encoder,
+                        Some(target_view),
+                        clear,
+                        texture_view,
+                        transform,
+                        [0.0, 0.0, 1.0, 1.0],
+                    );
+                    return;
+                }
+                SceneSource::VideoViewport {
+                    texture_view,
+                    transform,
+                    viewport_norm,
+                } => {
+                    self.scene.encode_video_to_view(
+                        device,
+                        queue,
+                        encoder,
+                        Some(target_view),
+                        clear,
+                        texture_view,
+                        transform,
+                        viewport_norm,
+                    );
+                    return;
+                }
+                SceneSource::Welcome(WelcomeBackgroundKind::None) => {
+                    self.scene.encode_clear_to(encoder, target_view, clear);
+                    return;
+                }
+                SceneSource::Welcome(kind) if can_bypass_welcome => {
+                    self.effects
+                        .encode(device, queue, encoder, kind, target_view, w, h);
+                    return;
+                }
+                SceneSource::Welcome(_) => {}
+            }
+        }
+
         // Pass 0: SceneTex
+        let is_video_source = matches!(
+            source,
+            SceneSource::Video { .. } | SceneSource::VideoViewport { .. }
+        );
         match source {
             SceneSource::ClearOnly => self.scene.encode_clear(encoder, clear),
             SceneSource::Video {
@@ -104,6 +177,21 @@ impl RenderGraph {
             } => {
                 self.scene
                     .encode_video(device, queue, encoder, clear, texture_view, transform);
+            }
+            SceneSource::VideoViewport {
+                texture_view,
+                transform,
+                viewport_norm,
+            } => {
+                self.scene.encode_video_in_viewport(
+                    device,
+                    queue,
+                    encoder,
+                    clear,
+                    texture_view,
+                    transform,
+                    viewport_norm,
+                );
             }
             SceneSource::Welcome(kind) => {
                 if kind == WelcomeBackgroundKind::None {
@@ -116,12 +204,15 @@ impl RenderGraph {
         }
 
         // Pass 1: Dual-Kawase blur pyramid (Blur4..Blur32)
-        let needs_blur = self.force_blur_pyramid || glass_rects.iter().any(|r| r.blur_px > 0.001);
         if needs_blur {
             self.blur.encode(encoder);
         }
 
         // Present copy + Pass 2: SDF Glass & Chameleon
+        let output_mode = self.scene.output_mode();
+        self.glass
+            .set_backdrop_is_pq(is_video_source && output_mode != OutputColorMode::Sdr);
+        self.scene.prepare_copy_uniform(queue, !is_video_source);
         self.scene.encode_copy_to(encoder, target_view);
         self.glass.encode(
             device,
@@ -464,6 +555,18 @@ impl FrameCompositor {
         self.ui_quads.remove_texture(id)
     }
 
+    pub fn set_output_color_space(&mut self, mode: OutputColorMode, sdr_white_nits: f32) {
+        self.graph.scene.set_output_color_space(mode, sdr_white_nits);
+        self.graph.glass.set_output_color_space(mode, sdr_white_nits);
+        self.ui_quads.set_output_color_space(mode, sdr_white_nits);
+        let transfer = match mode {
+            OutputColorMode::Sdr => crate::SceneColorTransfer::Srgb,
+            OutputColorMode::ScRgbLinear => crate::SceneColorTransfer::Linear,
+            OutputColorMode::Hdr10Pq => crate::SceneColorTransfer::Pq,
+        };
+        self.graph.scene.set_color_transfer(transfer);
+    }
+
     /// Updates and renders any `400x240 @ 30fps` accordion preview due at `now_secs`.
     pub fn update_previews(
         &mut self,
@@ -510,46 +613,136 @@ impl FrameCompositor {
     ) {
         let (w, h) = self.graph.scene.dimensions();
 
-        // Pass 0: SceneTex
-        match source {
-            SceneSource::ClearOnly => self.graph.scene.encode_clear(encoder, clear),
-            SceneSource::Video {
-                texture_view,
-                transform,
-            } => {
-                self.graph.scene.encode_video(
-                    device,
-                    queue,
-                    encoder,
-                    clear,
+        let needs_blur = self.graph.force_blur_pyramid || blur_requests.needs_pyramid(glass_rects);
+        let bypass_scene_copy = glass_rects.is_empty() && !needs_blur;
+        let can_bypass_welcome = self.graph.scene.format() == self.graph.scene.present_format()
+            && self.graph.scene.output_mode() == OutputColorMode::Sdr;
+
+        let direct_handled = if bypass_scene_copy {
+            match source {
+                SceneSource::ClearOnly | SceneSource::Welcome(WelcomeBackgroundKind::None) => {
+                    self.graph.scene.encode_clear_to(encoder, target_view, clear);
+                    true
+                }
+                SceneSource::Video {
                     texture_view,
                     transform,
-                );
-            }
-            SceneSource::Welcome(kind) => {
-                if kind == WelcomeBackgroundKind::None {
-                    self.graph.scene.encode_clear(encoder, clear);
-                } else {
+                } => {
+                    self.graph.scene.encode_video_to_view(
+                        device,
+                        queue,
+                        encoder,
+                        Some(target_view),
+                        clear,
+                        texture_view,
+                        transform,
+                        [0.0, 0.0, 1.0, 1.0],
+                    );
+                    true
+                }
+                SceneSource::VideoViewport {
+                    texture_view,
+                    transform,
+                    viewport_norm,
+                } => {
+                    self.graph.scene.encode_video_to_view(
+                        device,
+                        queue,
+                        encoder,
+                        Some(target_view),
+                        clear,
+                        texture_view,
+                        transform,
+                        viewport_norm,
+                    );
+                    true
+                }
+                SceneSource::Welcome(kind) if can_bypass_welcome => {
                     self.graph.effects.encode(
                         device,
                         queue,
                         encoder,
                         kind,
-                        self.graph.scene.view(),
+                        target_view,
                         w,
                         h,
                     );
+                    true
+                }
+                SceneSource::Welcome(_) => false,
+            }
+        } else {
+            false
+        };
+
+        if !direct_handled {
+            // Pass 0: SceneTex
+            match source {
+                SceneSource::ClearOnly => self.graph.scene.encode_clear(encoder, clear),
+                SceneSource::Video {
+                    texture_view,
+                    transform,
+                } => {
+                    self.graph.scene.encode_video(
+                        device,
+                        queue,
+                        encoder,
+                        clear,
+                        texture_view,
+                        transform,
+                    );
+                }
+                SceneSource::VideoViewport {
+                    texture_view,
+                    transform,
+                    viewport_norm,
+                } => {
+                    self.graph.scene.encode_video_in_viewport(
+                        device,
+                        queue,
+                        encoder,
+                        clear,
+                        texture_view,
+                        transform,
+                        viewport_norm,
+                    );
+                }
+                SceneSource::Welcome(kind) => {
+                    if kind == WelcomeBackgroundKind::None {
+                        self.graph.scene.encode_clear(encoder, clear);
+                    } else {
+                        self.graph.effects.encode(
+                            device,
+                            queue,
+                            encoder,
+                            kind,
+                            self.graph.scene.view(),
+                            w,
+                            h,
+                        );
+                    }
                 }
             }
-        }
 
-        // Pass 1: Dual-Kawase blur pyramid (Blur4..Blur32)
-        if self.graph.force_blur_pyramid || blur_requests.needs_pyramid(glass_rects) {
-            self.graph.blur.encode(encoder);
-        }
+            // Pass 1: Dual-Kawase blur pyramid (Blur4..Blur32)
+            if needs_blur {
+                self.graph.blur.encode(encoder);
+            }
 
-        // Copy Pass 0 SceneTex to target
-        self.graph.scene.encode_copy_to(encoder, target_view);
+            // Copy Pass 0 SceneTex to target
+            let is_video_source = matches!(
+                source,
+                SceneSource::Video { .. } | SceneSource::VideoViewport { .. }
+            );
+            let output_mode = self.graph.scene.output_mode();
+            self.graph.glass.set_backdrop_is_pq(
+                is_video_source && output_mode != OutputColorMode::Sdr,
+            );
+            self.graph
+                .scene
+                .prepare_copy_uniform(queue, !is_video_source);
+            self.graph.scene.encode_copy_to(encoder, target_view);
+        }
 
         // Pass 2: Z-ordered SDF Glass + Textured UI Quads
         let mut ops: Vec<CompositorOp> = Vec::with_capacity(glass_rects.len() + ui_quads.len());

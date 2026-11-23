@@ -49,6 +49,9 @@ impl ZIndex {
     pub const PLAYLIST_CLOSE_BTN: i32 = 1310;
     /// `controls.css:15` — `.controls-wrapper`.
     pub const CONTROLS_WRAPPER: i32 = 1350;
+    /// `controls.css:15, 107` — `.progress-hover-thumb` nested inside `.controls-wrapper` (1350 + 30),
+    /// painting above `STATS_AND_AB_LOOP` (50), `SKIP_INDICATOR` (55), and `TOP_RIGHT_VOLUME_OSD` (60).
+    pub const PROGRESS_HOVER_THUMB: i32 = 1380;
     /// `main.css:172` — `.titlebar`.
     pub const TITLEBAR: i32 = 1400;
     /// `playlist.css:26` — `.sidebar-playlist`.
@@ -389,6 +392,7 @@ impl ThemeTokens {
             let [hr, hg, hb] = lighten_rgb(r, g, b, 15);
             self.accent_hover = rgba8(hr, hg, hb, 255);
             self.accent_dim = rgba8(r, g, b, 0x4D);
+            self.shadow_glow = self.accent_dim;
         }
         self
     }
@@ -409,7 +413,7 @@ impl ThemeTokens {
                 has_text_shadow: false,
             },
             ThemeMode::Dark | ThemeMode::Oled => TitlebarContextColors {
-                title_fg: [1.0, 1.0, 1.0, 0.9],
+                title_fg: [1.0, 1.0, 1.0, 0.98],
                 btn_fg: [1.0, 1.0, 1.0, 1.0],
                 has_text_shadow: true,
             },

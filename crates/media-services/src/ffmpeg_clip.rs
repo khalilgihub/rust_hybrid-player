@@ -187,6 +187,7 @@ mod win32_job {
         JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
 
+    #[derive(Debug)]
     pub struct ProcessTreeJob {
         handle: HANDLE,
     }

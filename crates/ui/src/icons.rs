@@ -38,6 +38,8 @@ pub struct RasterizedSvg {
     pub rgba: Vec<u8>,
 }
 
+pub const MAX_SVG_RASTER_CACHE_ENTRIES: usize = 512;
+
 /// Caches parsed `usvg::Tree` / rasterized `tiny_skia::Pixmap` results for all 67 SVGs.
 pub struct SvgRasterizer {
     fontdb: Arc<usvg::fontdb::Database>,
@@ -224,6 +226,9 @@ impl SvgRasterizer {
             height,
             rgba,
         });
+        if self.cache.len() >= MAX_SVG_RASTER_CACHE_ENTRIES {
+            self.cache.clear();
+        }
         self.cache.insert(key, Arc::clone(&out));
         Ok(out)
     }

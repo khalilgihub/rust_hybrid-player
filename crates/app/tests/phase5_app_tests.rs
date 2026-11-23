@@ -1610,6 +1610,7 @@ fn workstream_d_os_dialog_ytdl_single_instance_a11y_and_end_file_parity() {
     bridge.handle_mpv_event(MpvEvent::EndFile {
         reason: EndFileReason::Stop,
         error: None,
+        playlist_entry_id: 0,
     });
     assert!(
         bridge.ui.loading_visible,
@@ -1619,21 +1620,27 @@ fn workstream_d_os_dialog_ytdl_single_instance_a11y_and_end_file_parity() {
     bridge.handle_mpv_event(MpvEvent::EndFile {
         reason: EndFileReason::Error,
         error: Some("Sign in to confirm you're not a bot".into()),
+        playlist_entry_id: 0,
     });
-    assert!(bridge.ui.welcome_active);
-    assert!(bridge.current_file.is_none());
+    // [GUI-1]: First YouTube error keeps player/loading state intact during the 1.8s retry window
+    assert!(!bridge.ui.welcome_active);
+    assert_eq!(
+        bridge.current_file.as_deref(),
+        Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    );
+    assert!(bridge.ui.loading_visible);
     assert!(bridge.yt_auto_retry_used);
     assert!(bridge.yt_retry_deadline.is_some());
 
-    // Second error in same flow does not schedule a second auto-retry; emits anti-bot toast
-    bridge.ui.welcome_active = false;
-    bridge.is_youtube = true;
-    bridge.current_file = Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".into());
+    // Second error in same flow resets to idle and emits anti-bot toast without scheduling another retry
     bridge.yt_retry_deadline = None;
     bridge.handle_mpv_event(MpvEvent::EndFile {
         reason: EndFileReason::Error,
         error: Some("HTTP error 403 Forbidden".into()),
+        playlist_entry_id: 0,
     });
+    assert!(bridge.ui.welcome_active);
+    assert!(bridge.current_file.is_none());
     assert!(bridge.yt_retry_deadline.is_none());
     assert!(bridge
         .ui
@@ -1812,6 +1819,239 @@ fn parity_fixes_4_and_7_bg_settings_and_screenshot_notices() {
             .as_ref()
             .map(|(s, d)| (s.as_str(), *d)),
         Some(("RESTORED", false))
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn forensic_audit_input_lock_escape_rebind_and_burst_repeat_regressions() {
+    let now = Instant::now();
+    let mut ctrl = InputController::new(BTreeMap::new(), -1);
+
+    // Finding #16: Escape MUST NOT bypass UI Lock while locked in fullscreen.
+    let locked_fs = InputContext {
+        has_active_media: true,
+        is_playing: true,
+        is_fullscreen: true,
+        is_locked: true,
+        ..Default::default()
+    };
+    assert!(
+        ctrl.on_key_down(now, "Escape", 27, KeyModifiers::default(), false, &locked_fs)
+            .is_empty(),
+        "Escape must be blocked when UI Lock is active"
+    );
+    // Ctrl+U (lock-ui) remains allowed while locked.
+    let unlock_actions = ctrl.on_key_down(
+        now,
+        "KeyU",
+        85,
+        KeyModifiers {
+            ctrl: true,
+            ..Default::default()
+        },
+        false,
+        &locked_fs,
+    );
+    assert_eq!(
+        unlock_actions,
+        vec![InputAction::ShortcutAction("unlock-ui".to_string())]
+    );
+
+    // Finding #16: prevent_exit_fullscreen blocks Escape from exiting fullscreen,
+    // while still allowing modal dismissal.
+    let prevent_fs = InputContext {
+        has_active_media: true,
+        is_fullscreen: true,
+        prevent_exit_fullscreen: true,
+        ..Default::default()
+    };
+    assert!(
+        ctrl.on_key_down(now, "Escape", 27, KeyModifiers::default(), false, &prevent_fs)
+            .is_empty(),
+        "prevent_exit_fullscreen must prevent Escape from exiting fullscreen"
+    );
+    let prevent_fs_modal = InputContext {
+        modal_open: true,
+        ..prevent_fs
+    };
+    assert_eq!(
+        ctrl.on_key_down(
+            now,
+            "Escape",
+            27,
+            KeyModifiers::default(),
+            false,
+            &prevent_fs_modal
+        ),
+        vec![InputAction::DismissModalOrPopover]
+    );
+
+    // Finding #36: rebinding exit-fullscreen away from Escape stops Escape from exiting fullscreen.
+    let mut custom = BTreeMap::new();
+    custom.insert("exit-fullscreen".to_string(), "KeyQ".to_string());
+    let mut rebound_ctrl = InputController::new(custom, -1);
+    let unlocked_fs = InputContext {
+        has_active_media: true,
+        is_fullscreen: true,
+        ..Default::default()
+    };
+    assert!(
+        rebound_ctrl
+            .on_key_down(now, "Escape", 27, KeyModifiers::default(), false, &unlocked_fs)
+            .is_empty(),
+        "hardcoded Escape must not exit fullscreen after rebinding exit-fullscreen to KeyQ"
+    );
+    assert_eq!(
+        rebound_ctrl.on_key_down(now, "KeyQ", 81, KeyModifiers::default(), false, &unlocked_fs),
+        vec![InputAction::ExitFullscreen]
+    );
+
+    // Finding #36: burst is_repeat with active_hold == None initializes hold & ticks capture frames.
+    let playing_ctx = InputContext {
+        has_active_media: true,
+        is_playing: true,
+        ..Default::default()
+    };
+    let start = ctrl.on_key_down(now, "KeyS", 83, KeyModifiers::default(), true, &playing_ctx);
+    assert_eq!(start, vec![InputAction::StartBurstCapture]);
+    assert!(ctrl.is_burst_active());
+    let (tick_actions, _, _) =
+        ctrl.tick(now + Duration::from_millis(300), &playing_ctx);
+    assert_eq!(tick_actions, vec![InputAction::BurstTickCapture]);
+}
+
+#[test]
+fn forensic_audit_media_bridge_resilience_and_parity_regressions() {
+    use hybrid_app::cli::{append_bounded_log, MAX_DIAGNOSTIC_LOG_BYTES};
+    use hybrid_app::media_bridge::BridgeAsyncMsg;
+    use hybrid_core::media_scanner::{is_unc_or_network_path, normalize_local_media_path};
+    use hybrid_media_services::ffmpeg_clip::ClipResult;
+    use hybrid_mpv_engine::{EndFileReason, MpvEvent};
+    use hybrid_win32_shell::cleanup_temp_files;
+
+    let rt = Arc::new(Runtime::new().unwrap());
+    let dir = temp_test_dir("forensic_audit_bridge");
+    let mut bridge = MediaBridge::new(dir.clone(), Arc::clone(&rt));
+
+    // Finding #17: \\?\ local extended paths allowed, UNC rejected, long paths auto-prefixed,
+    // and 0-byte local files rejected cleanly before loading.
+    assert!(!is_unc_or_network_path(r"\\?\C:\deep\video.mp4"));
+    assert!(is_unc_or_network_path(r"\\nas\share\video.mp4"));
+    let long_path = format!(r"C:\{}\video.mp4", "a".repeat(260));
+    assert!(normalize_local_media_path(&long_path).starts_with(r"\\?\"));
+
+    let empty_file = dir.join("empty.mp4");
+    fs::write(&empty_file, b"").unwrap();
+    bridge.open_files(std::slice::from_ref(&empty_file), true, true);
+    assert!(bridge.playlist.items.is_empty());
+    assert!(bridge.ui.welcome_active);
+    assert!(bridge
+        .ui
+        .toasts
+        .iter()
+        .any(|t| t.message.contains("Cannot open empty file")));
+
+    // Finding #18: stale EndFile(Error) from a superseded playlist_entry_id is ignored.
+    bridge.ui.welcome_active = false;
+    bridge.current_file = Some(dir.join("active.mp4").to_string_lossy().into_owned());
+    bridge.handle_mpv_event(MpvEvent::StartFile {
+        playlist_entry_id: 30,
+    });
+    assert_eq!(bridge.active_playlist_entry_id, Some(30));
+    bridge.handle_mpv_event(MpvEvent::EndFile {
+        reason: EndFileReason::Error,
+        error: Some("stale track error".into()),
+        playlist_entry_id: 25,
+    });
+    assert!(
+        !bridge.ui.welcome_active && bridge.current_file.is_some(),
+        "stale EndFile(Error) from entry 25 must not abort active entry 30"
+    );
+
+    // Finding #25: track-list with audio + albumart image activates audio-only mode & dismisses curtain.
+    bridge.ui.loading_visible = true;
+    bridge.ui.video_curtain_visible = true;
+    bridge.handle_mpv_event(MpvEvent::PropertyChange {
+        name: "track-list".into(),
+        value: serde_json::json!([
+            { "id": 1, "type": "audio", "lang": "eng", "codec": "flac", "selected": true },
+            { "id": 2, "type": "video", "albumart": true, "image": true, "selected": true }
+        ]),
+        userdata: 1,
+    });
+    assert!(bridge.ui.is_audio_only);
+    assert!(!bridge.ui.loading_visible);
+    assert!(!bridge.ui.video_curtain_visible);
+
+    // Finding #26, #27, #31: preview_seek_normalized schedules 50ms coalesced seek and
+    // set_volume_pct schedules 120ms debounced DB save, both exposed via next_deadline().
+    bridge.ui.duration_secs = 120.0;
+    bridge.preview_seek_normalized(0.25);
+    assert!(bridge.pending_seek.is_some());
+    assert!(bridge.next_deadline().is_some());
+    bridge.set_volume_pct(77);
+    assert!(bridge.db_save_deadline.is_some());
+    bridge.flush_pending_db_save();
+    assert!(bridge.db_save_deadline.is_none());
+
+    // Finding #32: missing local files are filtered out of Welcome recent_files while existing ones remain.
+    let existing = dir.join("still-here.mp4");
+    fs::write(&existing, b"video").unwrap();
+    let missing = dir.join("deleted.mp4");
+    bridge
+        .db
+        .add_history(&missing.to_string_lossy(), Some("deleted.mp4"), 10.0);
+    bridge
+        .db
+        .add_history(&existing.to_string_lossy(), Some("still-here.mp4"), 20.0);
+    bridge.refresh_recent_files_from_history();
+    assert!(bridge
+        .ui
+        .recent_files
+        .iter()
+        .any(|e| e.name == "still-here.mp4"));
+    assert!(!bridge
+        .ui
+        .recent_files
+        .iter()
+        .any(|e| e.name == "deleted.mp4"));
+
+    // Finding #39: ClipFinished preserves clip_stop_elapsed_secs instead of resetting to 0,
+    // and startup_diagnostics exposes structured telemetry.
+    bridge.ui.begin_clip_stop_save(42);
+    bridge.ui.clip_stop_elapsed_secs = 0.35;
+    bridge.handle_async_msg(BridgeAsyncMsg::ClipFinished(Ok(ClipResult {
+        output_path: dir.join("clip.mp4"),
+        start_time: 10.0,
+        duration: 4.2,
+    })));
+    assert!((bridge.ui.clip_stop_elapsed_secs - 0.35).abs() < 1e-4);
+    assert_eq!(bridge.startup_diagnostics()["mpvReady"], serde_json::json!(false));
+
+    // Finding #23: cleanup_temp_files removes both regular paused-frame .jpg files and hybrid-undo-* files.
+    let temp_root = dir.join("fake_temp");
+    fs::create_dir_all(&temp_root).unwrap();
+    let pid = std::process::id();
+    let paused_jpg = temp_root.join(format!("hybrid-player-paused-frames-{pid}-1-100.jpg"));
+    let legacy_undo = temp_root.join(format!("hybrid-undo-{pid}-100-shot.jpg"));
+    fs::write(&paused_jpg, b"jpg").unwrap();
+    fs::write(&legacy_undo, b"undo").unwrap();
+    cleanup_temp_files(&temp_root, pid, true);
+    assert!(!paused_jpg.exists(), "regular paused-frame .jpg must be removed");
+    assert!(!legacy_undo.exists(), "legacy hybrid-undo file must be removed");
+
+    // Finding #33: bounded diagnostic log rotates/trims past MAX_DIAGNOSTIC_LOG_BYTES.
+    let log_file = dir.join("bounded.log");
+    let big_payload = "x".repeat((MAX_DIAGNOSTIC_LOG_BYTES as usize) + 1024);
+    fs::write(&log_file, format!("{big_payload}\n")).unwrap();
+    append_bounded_log(&log_file, "fresh-entry");
+    let after = fs::read_to_string(&log_file).unwrap();
+    assert!(after.contains("fresh-entry"));
+    assert!(
+        (after.len() as u64) < MAX_DIAGNOSTIC_LOG_BYTES,
+        "bounded log must trim below MAX_DIAGNOSTIC_LOG_BYTES"
     );
 
     let _ = fs::remove_dir_all(&dir);

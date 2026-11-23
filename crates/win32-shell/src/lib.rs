@@ -9,6 +9,7 @@ pub mod os_integration;
 pub mod smtc;
 pub mod subclass;
 
+pub use clipboard::{get_clipboard_text, set_clipboard_text, set_clipboard_text_with_hwnd};
 pub use companion_auth::{
     companion_layout, pulse_ease_out, render_companion_vector_layer, CompanionAuthAction,
     CompanionAuthHandle, CompanionAuthOptions, CompanionAuthState, CompanionLayout,
@@ -24,7 +25,7 @@ pub use dwm::{
     DWMWA_TEXT_COLOR_ID, DWMWA_TRANSITIONS_ENABLED_VAL, DWMWA_TRANSITIONS_FORCEDISABLED_ID,
     DWMWA_USE_IMMERSIVE_DARK_MODE_ID, DWMWA_USE_IMMERSIVE_DARK_MODE_LEGACY_ID,
     DWMWA_WINDOW_CORNER_PREFERENCE_ID, DWMWCP_DONOTROUND_VAL, FRAMELESS_WINDOW_STYLE_MASK,
-    SWP_REFRESH_FRAME_FLAGS,
+    SWP_REFRESH_FRAME_FLAGS, WM_APP_APPLY_DWM_STYLES,
 };
 pub use error::{Result, Win32ShellError};
 pub use os_integration::{

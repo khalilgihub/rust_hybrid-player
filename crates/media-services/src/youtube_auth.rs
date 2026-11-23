@@ -13,6 +13,8 @@ use tokio::sync::watch;
 
 pub const SIGNIN_URL: &str =
     "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F&hl=en";
+pub const ACCOUNT_CHOOSER_URL: &str =
+    "https://accounts.google.com/AccountChooser?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F&hl=en";
 pub const BROWSER_IMPORT_PROBE_URL: &str = "https://www.youtube.com/watch?v=BaW_jenozKc";
 pub const BROWSER_IMPORT_TIMEOUT_MS: u64 = 45_000;
 pub const DEVTOOLS_PORT_TIMEOUT_MS: u64 = 20_000;
@@ -55,8 +57,8 @@ impl ChromiumBrowser {
 
     pub fn display_name(self) -> &'static str {
         match self {
-            ChromiumBrowser::Chrome => "Chrome",
-            ChromiumBrowser::Edge => "Edge",
+            ChromiumBrowser::Chrome => "Google Chrome",
+            ChromiumBrowser::Edge => "Microsoft Edge",
         }
     }
 }
@@ -168,7 +170,7 @@ impl CompanionAuthController {
     }
 
     pub fn set_state(&self, next: CompanionAuthState) {
-        let _ = self.state_tx.send(next);
+        self.state_tx.send_replace(next);
     }
 
     pub fn is_finish_requested(&self) -> bool {
@@ -266,21 +268,57 @@ pub fn has_youtube_cookie_lines(content: &str) -> bool {
 }
 
 pub fn has_authenticated_youtube_cookies(cookies: &[NetscapeCookie]) -> bool {
-    cookies
-        .iter()
-        .any(|c| matches!(c.name.as_str(), "LOGIN_INFO" | "SAPISID" | "__Secure-3PSID"))
+    let now_sec = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    cookies.iter().any(|c| {
+        is_youtube_related_domain(&c.domain)
+            && matches!(c.name.as_str(), "LOGIN_INFO" | "SAPISID" | "__Secure-3PSID")
+            && (c.session || c.expiration_date.is_none_or(|exp| exp <= 0 || exp >= now_sec))
+    })
 }
 
-pub fn get_cookie_file_session_state(cookie_path: &Path) -> CookieSessionState {
-    let Ok(content) = fs::read_to_string(cookie_path) else {
-        return CookieSessionState {
-            exists: false,
-            logged_in: false,
-            has_youtube_cookies: false,
-            cookie_count: 0,
-        };
-    };
+pub fn evaluate_cookies_session_state(
+    cookies: &[NetscapeCookie],
+    exists_on_disk: bool,
+) -> CookieSessionState {
+    let now_sec = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let mut cookie_count = 0usize;
+    let mut has_youtube_cookies = false;
+    let mut logged_in = false;
+    for c in cookies {
+        if !c.session {
+            if let Some(exp) = c.expiration_date {
+                if exp > 0 && exp < now_sec {
+                    continue;
+                }
+            }
+        }
+        if c.domain.is_empty() || c.name.is_empty() {
+            continue;
+        }
+        cookie_count += 1;
+        let is_yt_domain = is_youtube_related_domain(&c.domain);
+        if is_yt_domain {
+            has_youtube_cookies = true;
+        }
+        if is_yt_domain && matches!(c.name.as_str(), "LOGIN_INFO" | "SAPISID" | "__Secure-3PSID") {
+            logged_in = true;
+        }
+    }
+    CookieSessionState {
+        exists: exists_on_disk,
+        logged_in,
+        has_youtube_cookies,
+        cookie_count,
+    }
+}
 
+pub fn evaluate_netscape_cookie_content(content: &str, exists_on_disk: bool) -> CookieSessionState {
     let now_sec = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -302,21 +340,35 @@ pub fn get_cookie_file_session_state(cookie_path: &Path) -> CookieSessionState {
                 continue;
             }
             cookie_count += 1;
-            if is_youtube_related_domain(parts[0]) {
+            let is_yt_domain = is_youtube_related_domain(parts[0]);
+            if is_yt_domain {
                 has_youtube_cookies = true;
             }
-            if matches!(parts[5], "LOGIN_INFO" | "SAPISID" | "__Secure-3PSID") {
+            if is_yt_domain && matches!(parts[5], "LOGIN_INFO" | "SAPISID" | "__Secure-3PSID") {
                 logged_in = true;
             }
         }
     }
 
     CookieSessionState {
-        exists: true,
+        exists: exists_on_disk,
         logged_in,
         has_youtube_cookies,
         cookie_count,
     }
+}
+
+pub fn get_cookie_file_session_state(cookie_path: &Path) -> CookieSessionState {
+    let Ok(content) = fs::read_to_string(cookie_path) else {
+        return CookieSessionState {
+            exists: false,
+            logged_in: false,
+            has_youtube_cookies: false,
+            cookie_count: 0,
+        };
+    };
+
+    evaluate_netscape_cookie_content(&content, true)
 }
 
 pub fn find_chromium_install(browser: ChromiumBrowser) -> Option<ChromiumInstall> {
@@ -506,11 +558,19 @@ pub async fn cdp_call(
     let ws_url = format!("ws://127.0.0.1:{port}{ws_path}");
     let method = method.to_string();
     let req_id: u64 = 1;
+    let io_timeout = Duration::from_millis(timeout_ms.max(100));
 
     let fut = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, AuthError> {
-        use tokio_tungstenite::tungstenite::{connect, Message};
+        use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+        use tokio_tungstenite::tungstenite::{client, Message};
 
-        let (mut socket, _) = connect(&ws_url).map_err(|e| AuthError::CdpError(e.to_string()))?;
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let stream = TcpStream::connect_timeout(&addr, io_timeout)
+            .map_err(|e| AuthError::CdpError(e.to_string()))?;
+        let _ = stream.set_read_timeout(Some(io_timeout));
+        let _ = stream.set_write_timeout(Some(io_timeout));
+        let (mut socket, _) =
+            client(&ws_url, stream).map_err(|e| AuthError::CdpError(e.to_string()))?;
         let payload = serde_json::json!({
             "id": req_id,
             "method": method,
@@ -520,7 +580,14 @@ pub async fn cdp_call(
             .send(Message::Text(payload.to_string().into()))
             .map_err(|e| AuthError::CdpError(e.to_string()))?;
 
+        let deadline = Instant::now() + io_timeout;
         loop {
+            if Instant::now() >= deadline {
+                let _ = socket.close(None);
+                return Err(AuthError::CdpError(format!(
+                    "CDP call timed out after {timeout_ms}ms"
+                )));
+            }
             let msg = socket
                 .read()
                 .map_err(|e| AuthError::CdpError(e.to_string()))?;
@@ -547,7 +614,7 @@ pub async fn cdp_call(
         }
     });
 
-    match tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await {
+    match tokio::time::timeout(io_timeout + Duration::from_millis(250), fut).await {
         Ok(Ok(res)) => res,
         Ok(Err(join_err)) => Err(AuthError::CdpError(join_err.to_string())),
         Err(_) => Err(AuthError::CdpError(format!(
@@ -1016,6 +1083,126 @@ pub fn describe_browser_import_failure(attempts: &[BrowserImportAttempt]) -> Str
     format!("Could not read cookies: {}", summary.join("; "))
 }
 
+fn atomic_replace_file(src: &Path, dest: &Path) -> std::io::Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::rename(src, dest) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            fs::copy(src, dest)?;
+            let _ = fs::remove_file(src);
+            Ok(())
+        }
+    }
+}
+
+fn staging_cookie_path(user_data_dir: &Path, label: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    user_data_dir.join(format!(
+        "cookies.txt.{label}.{}.{nanos}.tmp",
+        std::process::id()
+    ))
+}
+
+fn validate_authenticated_youtube_cookies(content: &str) -> bool {
+    let state = evaluate_netscape_cookie_content(content, true);
+    state.has_youtube_cookies && state.logged_in
+}
+
+pub async fn import_cookies_from_ytdlp_candidates(
+    user_data_dir: &Path,
+    ytdlp_bin: &Path,
+    browsers: &[&str],
+) -> (Option<String>, Vec<BrowserImportAttempt>) {
+    let dest = get_cookie_file_path(user_data_dir);
+    let mut attempts = Vec::new();
+    let staging = staging_cookie_path(user_data_dir, "ytdlp");
+
+    for &browser in browsers {
+        let _ = fs::remove_file(&staging);
+        let args = vec![
+            "--cookies-from-browser".to_string(),
+            browser.to_string(),
+            "--cookies".to_string(),
+            staging.to_string_lossy().into_owned(),
+            "--no-warnings".to_string(),
+            "--simulate".to_string(),
+            "--".to_string(),
+            BROWSER_IMPORT_PROBE_URL.to_string(),
+        ];
+
+        let mut cmd = Command::new(ytdlp_bin);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        // Dropping `output()`'s future on timeout must not orphan the child.
+        cmd.kill_on_drop(true);
+
+        let out = tokio::time::timeout(
+            Duration::from_millis(BROWSER_IMPORT_TIMEOUT_MS),
+            cmd.output(),
+        )
+        .await;
+
+        let status_ok = matches!(&out, Ok(Ok(o)) if o.status.success());
+        let saved_valid = if status_ok {
+            fs::read_to_string(&staging)
+                .ok()
+                .filter(|saved| validate_authenticated_youtube_cookies(saved))
+        } else {
+            None
+        };
+
+        if saved_valid.is_some() && atomic_replace_file(&staging, &dest).is_ok() {
+            let _ = fs::remove_file(&staging);
+            return (Some(browser.to_string()), attempts);
+        }
+
+        let staged_exists = staging.exists();
+        let _ = fs::remove_file(&staging);
+
+        let detail = match out {
+            Ok(Ok(o)) if o.status.success() => {
+                if staged_exists {
+                    "Extracted cookies are expired or not signed in to YouTube".to_string()
+                } else {
+                    "yt-dlp exited without producing cookies".to_string()
+                }
+            }
+            Ok(Ok(o)) => {
+                let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                if stderr.is_empty() {
+                    format!("yt-dlp exited with status {}", o.status)
+                } else {
+                    stderr
+                }
+            }
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "yt-dlp timed out".to_string(),
+        };
+        let short: String = detail.chars().take(220).collect();
+        attempts.push(BrowserImportAttempt {
+            browser: browser.to_string(),
+            error: short,
+            locked: false,
+        });
+    }
+
+    let _ = fs::remove_file(&staging);
+    (None, attempts)
+}
+
 pub async fn import_cookies_from_browser(
     user_data_dir: &Path,
     ytdlp_bin: Option<&Path>,
@@ -1034,21 +1221,23 @@ pub async fn import_cookies_from_browser(
         match import_chromium_cookies_via_cdp(&install).await {
             Ok(cookies) if !cookies.is_empty() => {
                 let text = build_netscape_cookie_file(&cookies);
-                if fs::write(&dest, text).is_ok() {
-                    if let Ok(saved) = fs::read_to_string(&dest) {
-                        if has_youtube_cookie_lines(&saved) {
-                            return BrowserImportResult {
-                                success: true,
-                                browser: Some(browser.as_str().to_string()),
-                                attempts,
-                                error: None,
-                            };
-                        }
+                if validate_authenticated_youtube_cookies(&text) {
+                    let staging = staging_cookie_path(user_data_dir, browser.as_str());
+                    if fs::write(&staging, &text).is_ok()
+                        && atomic_replace_file(&staging, &dest).is_ok()
+                    {
+                        return BrowserImportResult {
+                            success: true,
+                            browser: Some(browser.as_str().to_string()),
+                            attempts,
+                            error: None,
+                        };
                     }
+                    let _ = fs::remove_file(&staging);
                 }
                 attempts.push(BrowserImportAttempt {
                     browser: browser.as_str().to_string(),
-                    error: "No YouTube/Google cookies in this profile".to_string(),
+                    error: "No active signed-in YouTube cookies in this profile".to_string(),
                     locked: false,
                 });
             }
@@ -1071,62 +1260,21 @@ pub async fn import_cookies_from_browser(
     }
 
     if let Some(bin) = ytdlp_bin.filter(|p| p.is_file()) {
-        for browser in BROWSER_CANDIDATES
+        let fallback_browsers: Vec<&str> = BROWSER_CANDIDATES
             .iter()
             .copied()
             .filter(|b| *b != "chrome" && *b != "edge")
-        {
-            let args = vec![
-                "--cookies-from-browser".to_string(),
-                browser.to_string(),
-                "--cookies".to_string(),
-                dest.to_string_lossy().into_owned(),
-                "--no-warnings".to_string(),
-                "--simulate".to_string(),
-                "--".to_string(),
-                BROWSER_IMPORT_PROBE_URL.to_string(),
-            ];
-
-            let mut cmd = Command::new(bin);
-            cmd.args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-
-            #[cfg(windows)]
-            {
-                use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-                cmd.creation_flags(CREATE_NO_WINDOW);
-            }
-
-            let out = tokio::time::timeout(
-                Duration::from_millis(BROWSER_IMPORT_TIMEOUT_MS),
-                cmd.output(),
-            )
-            .await;
-
-            if let Ok(saved) = fs::read_to_string(&dest) {
-                if has_youtube_cookie_lines(&saved) {
-                    return BrowserImportResult {
-                        success: true,
-                        browser: Some(browser.to_string()),
-                        attempts,
-                        error: None,
-                    };
-                }
-            }
-
-            let detail = match out {
-                Ok(Ok(o)) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
-                Ok(Err(e)) => e.to_string(),
-                Err(_) => "yt-dlp timed out".to_string(),
+            .collect();
+        let (matched_browser, mut ytdlp_attempts) =
+            import_cookies_from_ytdlp_candidates(user_data_dir, bin, &fallback_browsers).await;
+        attempts.append(&mut ytdlp_attempts);
+        if let Some(browser) = matched_browser {
+            return BrowserImportResult {
+                success: true,
+                browser: Some(browser),
+                attempts,
+                error: None,
             };
-            let short: String = detail.chars().take(220).collect();
-            attempts.push(BrowserImportAttempt {
-                browser: browser.to_string(),
-                error: short,
-                locked: false,
-            });
         }
     }
 
@@ -1175,29 +1323,89 @@ pub fn sign_out_youtube_in_dir(user_data_dir: &Path) -> std::io::Result<bool> {
     Ok(removed_file)
 }
 
-/// Runs the Option A browser sign-in flow headlessly-coordinated via `CompanionAuthController`:
-/// launches genuine Chrome/Edge on `userData/yt-profile`, updates pure-data `CompanionAuthState`
-/// while waiting for browser close or `controller.request_finish()` / `request_cancel()`,
-/// extracts cookies via headless CDP `Storage.getCookies`, and writes Netscape `cookies.txt`.
 pub async fn run_option_a_sign_in(
     user_data_dir: &Path,
     controller: &CompanionAuthController,
 ) -> Result<CookieSessionState, AuthError> {
-    let install = find_installed_chromium_browser().ok_or(AuthError::BrowserNotFound)?;
+    run_option_a_sign_in_with_options(user_data_dir, controller, false).await
+}
+
+/// Runs the Option A browser sign-in flow headlessly-coordinated via `CompanionAuthController`:
+/// launches genuine Chrome/Edge on `userData/yt-profile`, updates pure-data `CompanionAuthState`
+/// while waiting for browser close or `controller.request_finish()` / `request_cancel()`,
+/// extracts cookies via headless CDP `Storage.getCookies`, and writes Netscape `cookies.txt`
+/// only when authenticated YouTube cookies are present (`logged_in == true`).
+pub async fn run_option_a_sign_in_with_options(
+    user_data_dir: &Path,
+    controller: &CompanionAuthController,
+    switch_account: bool,
+) -> Result<CookieSessionState, AuthError> {
+    run_option_a_sign_in_with_install(
+        user_data_dir,
+        controller,
+        switch_account,
+        find_installed_chromium_browser(),
+    )
+    .await
+}
+
+pub async fn run_option_a_sign_in_with_install(
+    user_data_dir: &Path,
+    controller: &CompanionAuthController,
+    switch_account: bool,
+    install: Option<ChromiumInstall>,
+) -> Result<CookieSessionState, AuthError> {
+    let install = match install {
+        Some(install) => install,
+        None => {
+            let err = AuthError::BrowserNotFound;
+            controller.set_state(CompanionAuthState::Error(err.to_string()));
+            return Err(err);
+        }
+    };
     let profile_dir = get_youtube_dedicated_profile_dir(user_data_dir);
     let cookie_path = get_cookie_file_path(user_data_dir);
-    fs::create_dir_all(&profile_dir)?;
+    if let Err(e) = fs::create_dir_all(&profile_dir) {
+        let err = AuthError::Io(e);
+        controller.set_state(CompanionAuthState::Error(err.to_string()));
+        return Err(err);
+    }
 
-    let args = get_browser_launch_args(&profile_dir, None);
+    // Pre-launch lock/window-placement cleanup matching `youtube-auth.js:542-548`
+    let _ = fs::remove_file(profile_dir.join("DevToolsActivePort"));
+    let _ = fs::remove_file(profile_dir.join("LOCK"));
+    let _ = fs::remove_file(profile_dir.join("Default").join("LOCK"));
+    sanitize_profile_window_placement(&profile_dir);
+
+    let signin_url = if switch_account {
+        Some(ACCOUNT_CHOOSER_URL)
+    } else {
+        None
+    };
+    let args = get_browser_launch_args(&profile_dir, signin_url);
     let mut cmd = Command::new(&install.exe_path);
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| AuthError::LaunchFailed(e.to_string()))?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            let err = AuthError::LaunchFailed(e.to_string());
+            controller.set_state(CompanionAuthState::Error(err.to_string()));
+            return Err(err);
+        }
+    };
+
+    let job = crate::ffmpeg_clip::ProcessTreeJob::new();
+    #[cfg(windows)]
+    if let (Some(ref j), Some(raw_handle)) = (&job, child.raw_handle()) {
+        unsafe {
+            let _ = j.assign_process(raw_handle as windows_sys::Win32::Foundation::HANDLE);
+        }
+    }
 
     controller.set_state(CompanionAuthState::Launched {
         browser: install.browser,
@@ -1209,12 +1417,20 @@ pub async fn run_option_a_sign_in(
 
     loop {
         if controller.is_cancel_requested() {
+            if let Some(ref j) = job {
+                j.terminate_tree();
+            }
             if let Some(pid) = child.id() {
                 kill_process_tree(pid);
             }
             let _ = child.wait().await;
             controller.set_state(CompanionAuthState::Cancelled);
-            return Ok(get_cookie_file_session_state(&cookie_path));
+            return Ok(CookieSessionState {
+                exists: cookie_path.is_file(),
+                logged_in: false,
+                has_youtube_cookies: false,
+                cookie_count: 0,
+            });
         }
 
         if controller.is_finish_requested() {
@@ -1231,22 +1447,69 @@ pub async fn run_option_a_sign_in(
             Err(_) => break,
         }
     }
+    drop(job);
 
-    tokio::time::sleep(Duration::from_millis(600)).await;
     controller.set_state(CompanionAuthState::Extracting {
         browser: install.browser,
     });
+    // Settle Windows file handles / SQLite WAL (800ms initial + 1200ms retry, matching `youtube-auth.js:1005-1017`).
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    if controller.is_cancel_requested() {
+        controller.set_state(CompanionAuthState::Cancelled);
+        return Ok(CookieSessionState {
+            exists: cookie_path.is_file(),
+            logged_in: false,
+            has_youtube_cookies: false,
+            cookie_count: 0,
+        });
+    }
 
-    match extract_cookies_from_dedicated_profile(&install.exe_path, &profile_dir).await {
+    let extracted = match extract_cookies_from_dedicated_profile(&install.exe_path, &profile_dir).await
+    {
+        Ok(cookies) => Ok(cookies),
+        Err(_) => {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            if controller.is_cancel_requested() {
+                controller.set_state(CompanionAuthState::Cancelled);
+                return Ok(CookieSessionState {
+                    exists: cookie_path.is_file(),
+                    logged_in: false,
+                    has_youtube_cookies: false,
+                    cookie_count: 0,
+                });
+            }
+            extract_cookies_from_dedicated_profile(&install.exe_path, &profile_dir).await
+        }
+    };
+
+    match extracted {
         Ok(cookies) => {
-            let text = build_netscape_cookie_file(&cookies);
-            fs::write(&cookie_path, text)?;
-            let state = get_cookie_file_session_state(&cookie_path);
-            controller.set_state(CompanionAuthState::Complete {
-                cookie_count: state.cookie_count,
-                logged_in: state.logged_in,
-            });
-            Ok(state)
+            let state = evaluate_cookies_session_state(&cookies, cookie_path.is_file());
+            if state.logged_in {
+                let text = build_netscape_cookie_file(&cookies);
+                let staging = staging_cookie_path(user_data_dir, "opt_a");
+                if let Err(e) = fs::write(&staging, text)
+                    .and_then(|()| atomic_replace_file(&staging, &cookie_path))
+                {
+                    let _ = fs::remove_file(&staging);
+                    let err = AuthError::Io(e);
+                    controller.set_state(CompanionAuthState::Error(err.to_string()));
+                    return Err(err);
+                }
+                let saved_state = get_cookie_file_session_state(&cookie_path);
+                controller.set_state(CompanionAuthState::Complete {
+                    cookie_count: saved_state.cookie_count,
+                    logged_in: saved_state.logged_in,
+                });
+                Ok(saved_state)
+            } else {
+                // Never overwrite existing valid cookies.txt with unauthenticated cookies.
+                controller.set_state(CompanionAuthState::Complete {
+                    cookie_count: state.cookie_count,
+                    logged_in: false,
+                });
+                Ok(state)
+            }
         }
         Err(err) => {
             controller.set_state(CompanionAuthState::Error(err.to_string()));

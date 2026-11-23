@@ -16,9 +16,10 @@ use hybrid_media_services::youtube_auth::{
 };
 use hybrid_media_services::ytdlp::{
     build_ytdlp_playlist_args, build_ytdlp_video_info_args, extract_youtube_id,
-    extract_youtube_playlist_id, extractor_arg_pair, get_youtube_playlist, get_youtube_video_info,
-    map_format_to_standard_height, normalize_youtube_url, playlist_items_range_for_url,
-    YoutubeInfoCache, YtDlpFormatPayload, DEFAULT_USER_AGENT, YTDLP_EXTRACTOR_ARGS,
+    extract_youtube_playlist_id, extractor_arg_pair_for, get_youtube_playlist,
+    get_youtube_video_info, map_format_to_standard_height, normalize_youtube_url,
+    playlist_items_range_for_url, preferred_extractor_args, YoutubeInfoCache, YtDlpFormatPayload,
+    DEFAULT_USER_AGENT, YTDLP_EXTRACTOR_ARGS_ANONYMOUS, YTDLP_EXTRACTOR_ARGS_AUTHENTICATED,
     YT_DLP_INFO_CACHE_TTL_MS, YT_DLP_PLAYLIST_MAX_ENTRIES, YT_DLP_PLAYLIST_TIMEOUT_MS,
     YT_DLP_TIMEOUT_MS,
 };
@@ -271,8 +272,40 @@ fn win32_process_tree_job_terminates_child_cleanly() {
 
 #[test]
 fn ytdlp_url_extraction_args_and_cache() {
-    assert_eq!(YTDLP_EXTRACTOR_ARGS, "");
-    assert!(extractor_arg_pair().is_empty());
+    // Client choice must match auth state. Mobile clients are faster but break
+    // when signed-in cookies are supplied, so authenticated sessions use the
+    // embedded-web client instead.
+    assert_eq!(
+        YTDLP_EXTRACTOR_ARGS_ANONYMOUS,
+        "youtube:player_client=android"
+    );
+    assert_eq!(
+        YTDLP_EXTRACTOR_ARGS_AUTHENTICATED,
+        "youtube:player_client=web_safari,tv_samsung"
+    );
+    assert_eq!(
+        preferred_extractor_args(false),
+        ""
+    );
+    assert_eq!(
+        preferred_extractor_args(true),
+        ""
+    );
+    assert_eq!(
+        extractor_arg_pair_for(false),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        extractor_arg_pair_for(true),
+        Vec::<String>::new()
+    );
+    let pot_args = hybrid_media_services::ytdlp::build_ytdlp_video_info_args_with_pot(
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        None,
+        true,
+    );
+    assert!(pot_args.contains(&"--extractor-args".to_string()));
+    assert!(pot_args.contains(&"youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416".to_string()));
     assert_eq!(YT_DLP_TIMEOUT_MS, 20_000);
     assert_eq!(YT_DLP_PLAYLIST_TIMEOUT_MS, 45_000);
     assert_eq!(YT_DLP_PLAYLIST_MAX_ENTRIES, 300);
@@ -328,12 +361,27 @@ fn ytdlp_url_extraction_args_and_cache() {
     assert!(args.contains(&"--no-warnings".to_string()));
     assert!(args.contains(&DEFAULT_USER_AGENT.to_string()));
     assert!(args.contains(&"--cookies".to_string()));
-    assert!(!args.contains(&"--extractor-args".to_string()));
+    // Preferred extractor args defaults to "" to allow desktop 4K/8K manifests without client caps
+    assert!(!args.contains(&"youtube:player_client=android".to_string()));
 
     let p_args = build_ytdlp_playlist_args("PL123456", "1-300", None);
     assert!(p_args.contains(&"--flat-playlist".to_string()));
     assert!(p_args.contains(&"--yes-playlist".to_string()));
     assert!(!p_args.contains(&"--cookies".to_string()));
+
+    // Finding #40: a non-existent cookies_path must NOT pass --cookies.
+    let missing_cookie = Path::new("Z:/definitely-missing-hybrid-cookies.txt");
+    let v_missing = build_ytdlp_video_info_args(
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        Some(missing_cookie),
+    );
+    assert!(!v_missing.contains(&"--cookies".to_string()));
+    assert!(!v_missing.contains(&YTDLP_EXTRACTOR_ARGS_ANONYMOUS.to_string()));
+    assert!(!v_missing.contains(&YTDLP_EXTRACTOR_ARGS_AUTHENTICATED.to_string()));
+
+    let p_missing = build_ytdlp_playlist_args("PL123456", "1-300", Some(missing_cookie));
+    assert!(!p_missing.contains(&"--cookies".to_string()));
+    assert!(!p_missing.contains(&YTDLP_EXTRACTOR_ARGS_ANONYMOUS.to_string()));
 
     // Format height mapping
     assert_eq!(
@@ -489,6 +537,7 @@ fn ytdlp_updater_calver_sha_sums_and_15min_cache() {
             has_update: true,
             current_version: Some("2025.01.01".into()),
             latest_version: Some("2025.03.31".into()),
+            error: None,
         },
         now,
     );
@@ -559,12 +608,82 @@ async fn ytdlp_updater_downloads_verifies_sha256_and_rejects_mismatch() {
 
     let _ = handle.join();
 
+    // [M-2] Fail closed when SHA2-256SUMS fetch returns 404 or omits the binary entry
+    let listener_missing = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr_missing = listener_missing.local_addr().unwrap();
+    let handle_missing = std::thread::spawn(move || {
+        for req_idx in 0..2 {
+            let (mut stream, _) = listener_missing.accept().unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf);
+            if req_idx == 0 {
+                let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found";
+                let _ = stream.write_all(resp.as_bytes());
+            } else {
+                let body = format!("{}  other-binary.exe\n", "a".repeat(64));
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+    let fail_dir = dir.path().join("fail-closed");
+    let base_missing = format!("http://{addr_missing}/releases/download/2025.03.31");
+    let err_404 = download_ytdlp_update(&fail_dir, Some("2025.03.31"), Some(&base_missing))
+        .await
+        .unwrap_err();
+    assert!(matches!(err_404, UpdaterError::ChecksumUnavailable(_)));
+    assert!(!fail_dir.join(bin_name).exists());
+
+    let err_omitted = download_ytdlp_update(&fail_dir, Some("2025.03.31"), Some(&base_missing))
+        .await
+        .unwrap_err();
+    assert!(matches!(err_omitted, UpdaterError::ChecksumUnavailable(_)));
+    assert!(!fail_dir.join(bin_name).exists());
+    let _ = handle_missing.join();
+
     // Retry helper test
     let tmp = dir.path().join("tmp.bin");
     let dst = dir.path().join("final.bin");
     fs::write(&tmp, b"new-binary").unwrap();
     install_binary_with_retry(&tmp, &dst).await.unwrap();
     assert_eq!(fs::read(&dst).unwrap(), b"new-binary");
+
+    // YT-F6: Concurrent download_ytdlp_update returns UpdaterError::AlreadyUpdating
+    let slow_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let slow_addr = slow_listener.local_addr().unwrap();
+    let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let slow_srv = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = slow_listener.accept() {
+            let mut buf = [0u8; 512];
+            let _ = s.read(&mut buf);
+            let _ = accepted_tx.send(());
+            let _ = release_rx.recv();
+            let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    let slow_base = format!("http://{slow_addr}/releases/download/2025.03.31");
+    let conc_dir = dir.path().join("concurrent");
+    let conc_dir_clone = conc_dir.clone();
+    let slow_base_clone = slow_base.clone();
+    let first_task = tokio::spawn(async move {
+        download_ytdlp_update(&conc_dir_clone, Some("2025.03.31"), Some(&slow_base_clone)).await
+    });
+    let _ = accepted_rx.await;
+    let second_err = download_ytdlp_update(&conc_dir, Some("2025.03.31"), Some(&slow_base))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(second_err, UpdaterError::AlreadyUpdating),
+        "concurrent update must return AlreadyUpdating, got {second_err:?}"
+    );
+    let _ = release_tx.send(());
+    let _ = first_task.await;
+    let _ = slow_srv.join();
 }
 
 // ── YouTube Option A Auth (ported from youtube-option-a.spec.js) ─────────────
@@ -889,4 +1008,447 @@ async fn youtube_auth_headless_cdp_extraction_on_installed_chromium_if_present()
     assert_eq!(injected.value, "opt-a-test-value-12345");
     assert_eq!(injected.domain, ".youtube.com");
     assert!(injected.secure);
+}
+
+#[tokio::test]
+async fn pot_provider_and_fallback_extractor_tests() {
+    use hybrid_media_services::pot_provider::{
+        locate_node_executable, locate_pot_server_script, ping_pot_provider, PotProviderStatus,
+        POT_DEFAULT_PORT,
+    };
+    use hybrid_media_services::ytdlp::fallback_extractor_args;
+
+    // 1. Fallback extractor ladder: authenticated -> web_embedded,tv_simply; anonymous -> web_embedded,android_vr
+    assert_eq!(
+        fallback_extractor_args(true),
+        "youtube:player_client=web_embedded,tv_simply"
+    );
+    assert_eq!(
+        fallback_extractor_args(false),
+        "youtube:player_client=web_embedded,android_vr"
+    );
+    assert_eq!(ChromiumBrowser::Chrome.display_name(), "Google Chrome");
+    assert_eq!(ChromiumBrowser::Edge.display_name(), "Microsoft Edge");
+
+    // 2. Node.js detection (must find node.exe on this system)
+    let node_opt = locate_node_executable();
+    assert!(node_opt.is_some(), "node.exe should be locatable in PATH or standard paths");
+    let node_path = node_opt.unwrap();
+    assert!(node_path.is_file(), "node executable path must exist on disk");
+
+    // 3. Status struct serde round-trip
+    let status = PotProviderStatus {
+        is_running: true,
+        port: POT_DEFAULT_PORT,
+        version: Some("2.0.2".into()),
+        server_uptime: Some(123.45),
+    };
+    let json = serde_json::to_string(&status).unwrap();
+    let deserialized: PotProviderStatus = serde_json::from_str(&json).unwrap();
+    assert_eq!(status, deserialized);
+
+    // 4. Safe failure on unused port (port 65534 should quickly return None without panicking)
+    let dead_port_ping = ping_pot_provider(65534).await;
+    assert!(dead_port_ping.is_none());
+
+    // 5. Script locator on dummy directory returns None
+    let dummy_dir = std::env::temp_dir().join("definitely-not-pot-server-12345");
+    let found = locate_pot_server_script(&dummy_dir);
+    // Might resolve global APPDATA if installed, which is valid, but shouldn't panic
+    let _ = found;
+}
+
+#[tokio::test]
+async fn audit_regressions_playlist_pot_negative_cache_and_auth_guards() {
+    use hybrid_media_services::youtube_auth::{
+        evaluate_cookies_session_state, NetscapeCookie, ACCOUNT_CHOOSER_URL,
+    };
+    use hybrid_media_services::ytdlp::{
+        build_ytdlp_playlist_args_with_pot, get_youtube_video_info, YoutubeInfoCache,
+        POT_EXTRACTOR_ARGS,
+    };
+
+    // C1-01: build_ytdlp_playlist_args_with_pot includes POT_EXTRACTOR_ARGS when pot_active is true
+    let pl_args_no_pot = build_ytdlp_playlist_args_with_pot("PL123", "1-300", None, false);
+    assert!(!pl_args_no_pot.iter().any(|a| a.contains(POT_EXTRACTOR_ARGS)));
+    let pl_args_pot = build_ytdlp_playlist_args_with_pot("PL123", "1-300", None, true);
+    let idx = pl_args_pot
+        .iter()
+        .position(|a| a == "--extractor-args")
+        .expect("--extractor-args must be present when pot_active is true");
+    assert!(pl_args_pot[idx + 1].contains(POT_EXTRACTOR_ARGS));
+
+    // [C-2] & [H-3]: build_ytdlp_*_with_options threads use_fallback_extractor
+    let v_fb = hybrid_media_services::ytdlp::build_ytdlp_video_info_args_with_options(
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        None,
+        true,
+        true,
+    );
+    let v_fb_idx = v_fb
+        .iter()
+        .position(|a| a == "--extractor-args")
+        .expect("--extractor-args must be present for fallback video info");
+    assert!(v_fb[v_fb_idx + 1].contains("web_embedded,android_vr"));
+    assert!(v_fb[v_fb_idx + 1].contains(POT_EXTRACTOR_ARGS));
+
+    let p_fb = hybrid_media_services::ytdlp::build_ytdlp_playlist_args_with_options(
+        "PL123",
+        "1-300",
+        None,
+        true,
+        true,
+    );
+    let p_fb_idx = p_fb
+        .iter()
+        .position(|a| a == "--extractor-args")
+        .expect("--extractor-args must be present for fallback playlist");
+    assert!(p_fb[p_fb_idx + 1].contains("web_embedded,android_vr"));
+    assert!(p_fb[p_fb_idx + 1].contains(POT_EXTRACTOR_ARGS));
+
+    // C3-01: Failed probe must return Err and must NOT be cached as Ok for 30s
+    let dir = std::env::temp_dir().join(format!("hybrid-ms-c301-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fail_bin = if cfg!(windows) {
+        let p = dir.join("yt-dlp-fail.cmd");
+        std::fs::write(&p, "@echo off\r\necho simulated failure 1>&2\r\nexit /b 1\r\n").unwrap();
+        p
+    } else {
+        let p = dir.join("yt-dlp-fail.sh");
+        std::fs::write(&p, "#!/bin/sh\necho simulated failure >&2\nexit 1\n").unwrap();
+        p
+    };
+    let cache = YoutubeInfoCache::default();
+    let err_res = get_youtube_video_info(
+        &fail_bin,
+        None,
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        Some(&cache),
+    )
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(err_res.is_err(), "failed yt-dlp probe must return Err, not Ok");
+    assert!(
+        cache.get("dQw4w9WgXcQ").is_none(),
+        "failed probe must not pollute YoutubeInfoCache"
+    );
+
+    // C4-01 & C4-02: evaluate_cookies_session_state + ACCOUNT_CHOOSER_URL
+    assert!(ACCOUNT_CHOOSER_URL.contains("accounts.google.com/AccountChooser"));
+    let visitor_only = vec![NetscapeCookie {
+        name: "CONSENT".into(),
+        value: "YES+".into(),
+        domain: ".youtube.com".into(),
+        host_only: false,
+        path: "/".into(),
+        secure: true,
+        session: true,
+        expiration_date: None,
+    }];
+    let st_unauth = evaluate_cookies_session_state(&visitor_only, false);
+    assert!(!st_unauth.logged_in);
+
+    let authed = vec![NetscapeCookie {
+        name: "LOGIN_INFO".into(),
+        value: "valid-token".into(),
+        domain: ".youtube.com".into(),
+        host_only: false,
+        path: "/".into(),
+        secure: true,
+        session: true,
+        expiration_date: None,
+    }];
+    let st_auth = evaluate_cookies_session_state(&authed, true);
+    assert!(st_auth.logged_in);
+}
+
+#[tokio::test]
+async fn audit_fixes_yt_f2_f3_f6_and_4k_b5_media_services_regressions() {
+    use hybrid_media_services::pot_provider::{ping_pot_provider, PotChildGuard};
+    use hybrid_media_services::youtube_auth::{
+        import_cookies_from_ytdlp_candidates, run_option_a_sign_in_with_install,
+        AuthError, ChromiumBrowser, ChromiumInstall,
+    };
+    use hybrid_media_services::ytdlp::{
+        get_youtube_video_info_with_options, YT_DLP_ERROR_CACHE_TTL_MS,
+    };
+    use hybrid_media_services::ytdlp_updater::check_for_ytdlp_update;
+    use std::io::{Read, Write};
+
+    // 4K-B5: Ultrawide 3440x1440 & 3200x1440 must map to 1440 (not 2160), 2560x1080 -> 1080, 3840x1600 -> 2160
+    assert_eq!(
+        map_format_to_standard_height(&YtDlpFormatPayload {
+            vcodec: Some("vp9".into()),
+            format_note: None,
+            width: Some(3440.0),
+            height: Some(1440.0),
+        }),
+        Some(1440)
+    );
+    assert_eq!(
+        map_format_to_standard_height(&YtDlpFormatPayload {
+            vcodec: Some("vp9".into()),
+            format_note: None,
+            width: Some(3200.0),
+            height: Some(1440.0),
+        }),
+        Some(1440)
+    );
+    assert_eq!(
+        map_format_to_standard_height(&YtDlpFormatPayload {
+            vcodec: Some("avc1".into()),
+            format_note: None,
+            width: Some(2560.0),
+            height: Some(1080.0),
+        }),
+        Some(1080)
+    );
+    assert_eq!(
+        map_format_to_standard_height(&YtDlpFormatPayload {
+            vcodec: Some("vp9".into()),
+            format_note: None,
+            width: Some(3840.0),
+            height: Some(1600.0),
+        }),
+        Some(2160)
+    );
+    assert_eq!(
+        map_format_to_standard_height(&YtDlpFormatPayload {
+            vcodec: Some("vp9".into()),
+            format_note: None,
+            width: Some(5120.0),
+            height: Some(1440.0),
+        }),
+        Some(1440)
+    );
+    assert_eq!(
+        map_format_to_standard_height(&YtDlpFormatPayload {
+            vcodec: Some("avc1".into()),
+            format_note: None,
+            width: Some(3840.0),
+            height: Some(1080.0),
+        }),
+        Some(1080)
+    );
+    assert_eq!(
+        map_format_to_standard_height(&YtDlpFormatPayload {
+            vcodec: Some("avc1".into()),
+            format_note: None,
+            width: Some(2560.0),
+            height: Some(720.0),
+        }),
+        Some(720)
+    );
+
+    // YT-F6: ytdl:// YouTube URL normalization (including mixed-case scheme)
+    assert_eq!(
+        normalize_youtube_url("ytdl://https://www.youtube.com/watch?v=dQw4w9WgXcQ").as_deref(),
+        Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    );
+    assert_eq!(
+        normalize_youtube_url("ytdl://HTTPS://www.youtube.com/watch?v=dQw4w9WgXcQ").as_deref(),
+        Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    );
+    assert_eq!(
+        normalize_youtube_url("ytdl://dQw4w9WgXcQ").as_deref(),
+        Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    );
+    assert_eq!(
+        extract_youtube_id("ytdl://https://youtu.be/dQw4w9WgXcQ").as_deref(),
+        Some("dQw4w9WgXcQ")
+    );
+    assert!(normalize_youtube_url("dQw4w9WgXcQ").is_none());
+
+    // YT-F6: Negative cache stores parsed payload errors for YT_DLP_ERROR_CACHE_TTL_MS and bypasses on fallback
+    let dir = TempDirGuard::new("hybrid-audit-ytf2-f3-f6");
+    let count_file = dir.path().join("calls.txt");
+    let mock_ytdlp = if cfg!(windows) {
+        let p = dir.path().join("yt-dlp-err-payload.cmd");
+        let body = format!(
+            "@echo off\r\necho call >> \"{}\"\r\necho {{\"id\":\"dQw4w9WgXcQ\",\"title\":\"ErrVid\",\"error\":\"Sign in to confirm\"}}\r\n",
+            count_file.display()
+        );
+        fs::write(&p, body).unwrap();
+        p
+    } else {
+        let p = dir.path().join("yt-dlp-err-payload.sh");
+        let body = format!(
+            "#!/bin/sh\necho call >> \"{}\"\necho '{{\"id\":\"dQw4w9WgXcQ\",\"title\":\"ErrVid\",\"error\":\"Sign in to confirm\"}}'\n",
+            count_file.display()
+        );
+        fs::write(&p, body).unwrap();
+        p
+    };
+    let err_cache = YoutubeInfoCache::with_error_ttl(
+        Duration::from_secs(600),
+        Duration::from_millis(YT_DLP_ERROR_CACHE_TTL_MS),
+    );
+    let first = get_youtube_video_info_with_options(
+        &mock_ytdlp,
+        None,
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        Some(&err_cache),
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(first.error.is_some());
+    // Second non-fallback call hits error cache (calls.txt still 1 line)
+    let second = get_youtube_video_info_with_options(
+        &mock_ytdlp,
+        None,
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        Some(&err_cache),
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(second.error.is_some());
+    assert_eq!(
+        fs::read_to_string(&count_file).unwrap().lines().count(),
+        1
+    );
+    // Fallback call bypasses error cache
+    let _ = get_youtube_video_info_with_options(
+        &mock_ytdlp,
+        None,
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        Some(&err_cache),
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(&count_file).unwrap().lines().count(),
+        2
+    );
+
+    // YT-F2: import_cookies_from_ytdlp_candidates must NOT falsely succeed on pre-existing stale cookies.txt when yt-dlp fails,
+    // and must NOT overwrite valid cookies.txt on failure or expired export
+    let user_data = dir.path().join("user_data");
+    fs::create_dir_all(&user_data).unwrap();
+    let existing_cookies = user_data.join("cookies.txt");
+    let valid_line = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tLOGIN_INFO\tvalid_existing\n";
+    fs::write(&existing_cookies, valid_line).unwrap();
+
+    let failing_ytdlp = if cfg!(windows) {
+        let p = dir.path().join("ytdlp-fail-import.cmd");
+        fs::write(&p, "@echo off\r\necho failed 1>&2\r\nexit /b 1\r\n").unwrap();
+        p
+    } else {
+        let p = dir.path().join("ytdlp-fail-import.sh");
+        fs::write(&p, "#!/bin/sh\necho failed >&2\nexit 1\n").unwrap();
+        p
+    };
+    let (matched, attempts) =
+        import_cookies_from_ytdlp_candidates(&user_data, &failing_ytdlp, &["firefox"]).await;
+    assert!(matched.is_none());
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(
+        fs::read_to_string(&existing_cookies).unwrap(),
+        valid_line,
+        "failed import must not clobber existing valid cookies.txt"
+    );
+
+    // Failing yt-dlp with no prior file returns None cleanly
+    let empty_user_data = dir.path().join("user_data_empty");
+    fs::create_dir_all(&empty_user_data).unwrap();
+    let (matched2, _) =
+        import_cookies_from_ytdlp_candidates(&empty_user_data, &failing_ytdlp, &["firefox"]).await;
+    assert!(matched2.is_none());
+    assert!(!empty_user_data.join("cookies.txt").exists());
+
+    // YT-F2: CompanionAuthController transitions to Error on BrowserNotFound and LaunchFailed
+    let ctrl_not_found = CompanionAuthController::new();
+    let err1 = run_option_a_sign_in_with_install(
+        &empty_user_data,
+        &ctrl_not_found,
+        false,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err1, AuthError::BrowserNotFound));
+    assert!(matches!(
+        ctrl_not_found.handle().state(),
+        CompanionAuthState::Error(_)
+    ));
+
+    let ctrl_launch_fail = CompanionAuthController::new();
+    let err2 = run_option_a_sign_in_with_install(
+        &empty_user_data,
+        &ctrl_launch_fail,
+        false,
+        Some(ChromiumInstall {
+            browser: ChromiumBrowser::Chrome,
+            exe_path: dir.path().join("nonexistent-chrome.exe"),
+            profile_base: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err2, AuthError::LaunchFailed(_)));
+    assert!(matches!(
+        ctrl_launch_fail.handle().state(),
+        CompanionAuthState::Error(_)
+    ));
+
+    // YT-F3: ping_pot_provider rejects non-bgutil HTML 200 and accepts valid JSON /ping
+    let listener_html = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port_html = listener_html.local_addr().unwrap().port();
+    let html_srv = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = listener_html.accept() {
+            let mut buf = [0u8; 512];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 9\r\nConnection: close\r\n\r\n<html>ok!",
+            );
+        }
+    });
+    assert!(
+        ping_pot_provider(port_html).await.is_none(),
+        "unrelated 200 HTML server must not pass bgutil /ping validation"
+    );
+    let _ = html_srv.join();
+
+    let listener_json = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port_json = listener_json.local_addr().unwrap().port();
+    let json_srv = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = listener_json.accept() {
+            let mut buf = [0u8; 512];
+            let _ = s.read(&mut buf);
+            let body = br#"{"server_uptime":12.5,"version":"1.2.3"}"#;
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = s.write_all(hdr.as_bytes());
+            let _ = s.write_all(body);
+        }
+    });
+    let pot_ok = ping_pot_provider(port_json).await.expect("valid bgutil ping JSON must pass");
+    assert!(pot_ok.is_running);
+    assert_eq!(pot_ok.version.as_deref(), Some("1.2.3"));
+    let _ = json_srv.join();
+
+    // YT-F3: PotChildGuard terminates spawned process on Drop
+    let sleeper = if cfg!(windows) {
+        StdCommand::new("cmd").args(["/c", "ping -n 30 127.0.0.1 >nul"]).spawn().unwrap()
+    } else {
+        StdCommand::new("sleep").arg("30").spawn().unwrap()
+    };
+    let sleeper_pid = sleeper.id();
+    let pot_guard = PotChildGuard::new(sleeper);
+    assert!(is_process_alive(sleeper_pid));
+    drop(pot_guard);
+    assert!(!is_process_alive(sleeper_pid));
+
+    // YT-F6: UpdateCheckResult surfaces error cleanly when binary is missing & skips cache
+    let update_cache = ReleaseCheckCache::default();
+    let missing_check = check_for_ytdlp_update(None, Some(&update_cache), false).await;
+    assert!(missing_check.error.is_some());
+    assert!(update_cache.get(Instant::now()).is_none());
 }

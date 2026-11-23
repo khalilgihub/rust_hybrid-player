@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,20 +31,22 @@ use hybrid_core::tracks::{
 use hybrid_media_services::ffmpeg_clip::{clip_media_segment, ClipRequest, ClipResult};
 use hybrid_media_services::youtube_auth::{
     find_installed_chromium_browser, get_cookie_file_path, get_cookie_file_session_state,
-    has_youtube_cookie_lines, import_cookies_from_browser, run_option_a_sign_in,
-    sign_out_youtube_in_dir, BrowserImportResult, CompanionAuthController, CompanionAuthState,
+    has_youtube_cookie_lines, import_cookies_from_browser, resolve_yt_dlp_cookies_path,
+    run_option_a_sign_in_with_options, sign_out_youtube_in_dir, BrowserImportResult,
+    ChromiumInstall, CompanionAuthController, CompanionAuthState, CookieSessionState,
 };
 use hybrid_media_services::ytdlp::{
-    extract_youtube_id, extract_youtube_playlist_id, get_youtube_playlist, get_youtube_video_info,
-    YoutubeInfoCache, YoutubeVideoInfo,
+    combine_extractor_args, extract_youtube_id, extract_youtube_playlist_id,
+    fallback_extractor_args, get_youtube_playlist_with_options, get_youtube_video_info_with_options,
+    normalize_youtube_url, preferred_extractor_args, YoutubeInfoCache, YoutubeVideoInfo,
 };
 use hybrid_media_services::ytdlp_updater::{
-    check_for_ytdlp_update, download_ytdlp_update, get_ytdlp_version, ReleaseCheckCache,
+    check_for_ytdlp_update, get_ytdlp_version, run_ytdlp_self_update, ReleaseCheckCache,
     UpdateCheckResult,
 };
 use hybrid_mpv_engine::{
-    extract_video_dimensions, MpvApi, MpvClient, MpvEvent, MpvStartupConfig, ScreenshotFormat,
-    ScreenshotMode, SeekThumbnailer,
+    build_ytdl_raw_options, extract_video_dimensions, MpvApi, MpvClient, MpvEvent,
+    MpvStartupConfig, ScreenshotFormat, ScreenshotMode, SeekThumbnailer, DEFAULT_USER_AGENT,
 };
 use hybrid_shaders::{
     parse_hex_rgb, DitherWavesConfig, FaultyTerminalConfig, GridAspectRatio, GridMotionConfig,
@@ -95,13 +98,19 @@ pub enum BridgeAsyncMsg {
     },
     ClipFinished(Result<ClipResult, String>),
     YoutubeInfoReady {
+        session_id: u64,
         video_id: String,
+        used_fallback: bool,
         result: Result<Box<YoutubeVideoInfo>, String>,
     },
     YoutubePlaylistReady {
         request_id: u64,
         source_url: String,
         entries: Vec<hybrid_media_services::ytdlp::YoutubePlaylistEntry>,
+    },
+    YoutubePlaylistFailed {
+        request_id: u64,
+        source_url: String,
     },
     YtdlpUpdateChecked(Result<UpdateCheckResult, String>),
     YtdlpBackgroundUpdateChecked(UpdateCheckResult),
@@ -113,6 +122,14 @@ pub enum BridgeAsyncMsg {
     },
     YoutubeAuthFinished(Result<bool, String>),
     YoutubeBrowserImportFinished(BrowserImportResult),
+    YoutubePotStatus {
+        active: bool,
+        guard: Option<hybrid_media_services::pot_provider::PotChildGuard>,
+    },
+    YoutubeQualitySwitchFailed {
+        session_id: u64,
+        error: String,
+    },
     ThumbnailReady {
         key: String,
         path: PathBuf,
@@ -236,6 +253,8 @@ pub struct MediaBridge {
     // Companion auth & window focus/exit flags
     pub owner_hwnd: Option<isize>,
     pub yt_auto_retry_used: bool,
+    pub yt_use_fallback_extractor: bool,
+    pub yt_retry_in_progress: bool,
     pub yt_retry_deadline: Option<(Instant, String)>,
     pub last_failed_load_url: Option<String>,
     auth_controller: Option<Arc<CompanionAuthController>>,
@@ -272,6 +291,30 @@ pub struct MediaBridge {
     pub pending_fullscreen_toggle: bool,
     pub pending_fullscreen_exit: bool,
     pub pending_mpv_click_deadline: Option<Instant>,
+    pub prevent_exit_fullscreen: bool,
+    pub active_playlist_entry_id: Option<i64>,
+    pub pending_seek: Option<(f64, Instant)>,
+    pub db_save_deadline: Option<Instant>,
+    pub youtube_quality_switch_in_flight: bool,
+    pub youtube_quality_switch_fallback_tried: bool,
+    pub youtube_quality_switch_time: f64,
+    pub youtube_quality_switch_deadline: Option<Instant>,
+    pub youtube_quality_switch_restore: Option<(u64, bool, AbLoopState)>,
+    pub pending_quality_restore_tracks: Option<(u64, Option<i64>, Option<i64>, bool)>,
+    pub hdr_output: bool,
+    vo_dropped_frames: u64,
+    decoder_dropped_frames: u64,
+    pub pending_youtube_quality: Option<(u64, String)>,
+    pub youtube_probe_deadline: Option<(Instant, u64, String, String)>,
+    pub youtube_title_resolved: bool,
+    pub pot_child_guard: Option<hybrid_media_services::pot_provider::PotChildGuard>,
+    pot_init_done: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    pub pot_init_resolved: bool,
+    pub pending_pot_mpv_load: Option<(u64, String)>,
+    pub pot_wait_deadline: Option<Instant>,
+    latest_mpv_load_seq: Arc<AtomicU64>,
+    #[cfg(test)]
+    ytdlp_bin_override: Option<PathBuf>,
 }
 
 impl MediaBridge {
@@ -334,6 +377,8 @@ impl MediaBridge {
             active_clip_file: None,
             owner_hwnd: None,
             yt_auto_retry_used: false,
+            yt_use_fallback_extractor: false,
+            yt_retry_in_progress: false,
             yt_retry_deadline: None,
             last_failed_load_url: None,
             auth_controller: None,
@@ -368,6 +413,30 @@ impl MediaBridge {
             pending_fullscreen_toggle: false,
             pending_fullscreen_exit: false,
             pending_mpv_click_deadline: None,
+            prevent_exit_fullscreen: false,
+            active_playlist_entry_id: None,
+            pending_seek: None,
+            db_save_deadline: None,
+            youtube_quality_switch_in_flight: false,
+            youtube_quality_switch_fallback_tried: false,
+            youtube_quality_switch_time: 0.0,
+            youtube_quality_switch_deadline: None,
+            youtube_quality_switch_restore: None,
+            pending_quality_restore_tracks: None,
+            hdr_output: false,
+            vo_dropped_frames: 0,
+            decoder_dropped_frames: 0,
+            pending_youtube_quality: None,
+            youtube_probe_deadline: None,
+            youtube_title_resolved: false,
+            pot_child_guard: None,
+            pot_init_done: Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+            pot_init_resolved: false,
+            pending_pot_mpv_load: None,
+            pot_wait_deadline: None,
+            latest_mpv_load_seq: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            ytdlp_bin_override: None,
         };
 
         bridge.ui.default_screenshot_dir = bridge
@@ -376,6 +445,39 @@ impl MediaBridge {
             .into_owned();
         bridge.sync_preferences_to_ui();
         bridge.refresh_youtube_cookie_state();
+
+        let pot_tx = bridge.async_tx.clone();
+        let pot_data_dir = bridge.user_data_dir.clone();
+        let pot_done_signal = Arc::clone(&bridge.pot_init_done);
+        bridge.rt.spawn(async move {
+            let port = hybrid_media_services::pot_provider::POT_DEFAULT_PORT;
+            if hybrid_media_services::pot_provider::ping_pot_provider(port).await.is_some() {
+                let _ = pot_tx.send(BridgeAsyncMsg::YoutubePotStatus {
+                    active: true,
+                    guard: None,
+                });
+            } else {
+                match hybrid_media_services::pot_provider::ensure_pot_provider(&pot_data_dir, port).await {
+                    Ok(guard) => {
+                        let _ = pot_tx.send(BridgeAsyncMsg::YoutubePotStatus {
+                            active: true,
+                            guard,
+                        });
+                    }
+                    Err(_) => {
+                        let _ = pot_tx.send(BridgeAsyncMsg::YoutubePotStatus {
+                            active: false,
+                            guard: None,
+                        });
+                    }
+                }
+            }
+            let (lock, cvar) = &*pot_done_signal;
+            if let Ok(mut done) = lock.lock() {
+                *done = true;
+                cvar.notify_all();
+            }
+        });
         if let Some(ytdlp_bin) = bridge.resolve_ytdlp_bin() {
             let tx = bridge.async_tx.clone();
             let ver_bin = ytdlp_bin.clone();
@@ -415,6 +517,10 @@ impl MediaBridge {
     }
 
     fn resolve_ytdlp_bin(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(ref bin) = self.ytdlp_bin_override {
+            return Some(bin.clone());
+        }
         let search = BinarySearchPaths::from_env();
         resolve_yt_dlp_binary(
             Some(&self.user_data_dir),
@@ -450,16 +556,211 @@ impl MediaBridge {
         let fmt = ScreenshotFormat::from_str_lossy(&self.db.preferences.screenshot_format)
             .unwrap_or(ScreenshotFormat::Jpg);
 
+        let has_cookies = cookies_opt.as_ref().is_some_and(|p| p.is_file());
+        let base_extractor = if self.yt_use_fallback_extractor {
+            fallback_extractor_args(has_cookies)
+        } else {
+            preferred_extractor_args(has_cookies)
+        };
+        let extractor_args = combine_extractor_args(base_extractor, self.ui.youtube_pot_active);
+
         MpvStartupConfig {
             libmpv_path,
             ytdl_path,
             cookies_path: cookies_opt,
             enable_ytdl_raw_options: true,
+            ytdl_extractor_args: extractor_args,
             screenshot_dir,
             screenshot_format: fmt,
             auto_organize_screenshots: self.db.preferences.auto_organize_screenshots,
             ..MpvStartupConfig::default()
         }
+    }
+
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let mut min_deadline = None;
+        for d in [
+            self.pending_seek.map(|(_, d)| d),
+            self.db_save_deadline,
+            self.loading_failsafe_at,
+            self.yt_retry_deadline.as_ref().map(|(d, _)| *d),
+            self.youtube_probe_deadline.as_ref().map(|(d, _, _, _)| *d),
+            self.pot_wait_deadline,
+            self.gridmotion_zoom_save_deadline,
+            self.sub_delay_persist_deadline,
+            self.paused_frame_capture_at,
+            self.pending_mpv_click_deadline,
+            self.eq_debounce_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            min_deadline = Some(match min_deadline {
+                Some(cur) => (cur as Instant).min(d),
+                None => d,
+            });
+        }
+        min_deadline
+    }
+
+    pub fn flush_pending_db_save(&mut self) {
+        if self.db_save_deadline.take().is_some() {
+            self.save_db();
+        }
+    }
+
+    pub fn startup_diagnostics(&self) -> serde_json::Value {
+        serde_json::json!({
+            "userDataDir": self.user_data_dir.to_string_lossy(),
+            "dbPath": self.db_path.to_string_lossy(),
+            "mpvReady": self.mpv.is_some(),
+            "mpvSubprocess": self.mpv.as_ref().map(|m| m.is_subprocess()).unwrap_or(false),
+            "ytdlpVersion": self.ui.ytdlp_version.clone(),
+            "youtubeSignedIn": self.ui.youtube_signed_in,
+            "youtubePotActive": self.ui.youtube_pot_active,
+            "historyCount": self.db.history.len(),
+            "recentFilesVisible": self.ui.recent_files.len(),
+        })
+    }
+
+    pub fn refresh_mpv_ytdl_options(&mut self) {
+        let cookies_opt = hybrid_media_services::youtube_auth::resolve_yt_dlp_cookies_path(&self.user_data_dir);
+        let has_cookies = cookies_opt.as_ref().is_some_and(|p| p.is_file());
+        let base_extractor = if self.yt_use_fallback_extractor {
+            fallback_extractor_args(has_cookies)
+        } else {
+            preferred_extractor_args(has_cookies)
+        };
+        let extractor_args = combine_extractor_args(base_extractor, self.ui.youtube_pot_active);
+        let raw = build_ytdl_raw_options(
+            &extractor_args,
+            DEFAULT_USER_AGENT,
+            cookies_opt.as_deref(),
+        );
+        if let Some(mpv) = &self.mpv {
+            let _ = mpv.set_property_string("ytdl-raw-options", &raw);
+        }
+    }
+
+    /// Drains any already-completed `YoutubePotStatus` message without blocking the main thread.
+    pub fn drain_pot_status_nonblocking(&mut self) {
+        let mut deferred = Vec::new();
+        let mut pot_changed = false;
+        while let Ok(msg) = self.async_rx.try_recv() {
+            match msg {
+                BridgeAsyncMsg::YoutubePotStatus { active, guard } => {
+                    if let Some(g) = guard {
+                        self.pot_child_guard = Some(g);
+                    }
+                    if self.ui.youtube_pot_active != active {
+                        self.ui.youtube_pot_active = active;
+                        pot_changed = true;
+                    }
+                    self.pot_init_resolved = true;
+                }
+                other => deferred.push(other),
+            }
+        }
+        for msg in deferred {
+            let _ = self.async_tx.tx.send(msg);
+        }
+        if pot_changed {
+            self.youtube_cache.clear();
+            self.refresh_mpv_ytdl_options();
+        }
+        if !self.pot_init_resolved {
+            let (lock, _) = &*self.pot_init_done;
+            if lock.lock().is_ok_and(|g| *g) {
+                self.pot_init_resolved = true;
+            }
+        }
+    }
+
+    /// Waits briefly for the startup PO Token Provider probe/spawn to finish and drains
+    /// any pending `YoutubePotStatus` message so `mpv` & `yt-dlp` start with POT active.
+    pub fn ensure_pot_ready_blocking(&mut self, timeout: Duration) {
+        let (lock, cvar) = &*self.pot_init_done;
+        if let Ok(guard) = lock.lock() {
+            if !*guard {
+                let _ = cvar.wait_timeout_while(guard, timeout, |done| !*done);
+            }
+        }
+        self.drain_pot_status_nonblocking();
+    }
+
+    fn is_raw_youtube_title_fallback(title: &str, current_vid: Option<&str>) -> bool {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return true;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("shorts/")
+            || lower.contains("watch?v=")
+            || lower.contains("playlist?list=")
+            || lower.contains("youtu.be/")
+            || lower.contains("youtube.com/")
+        {
+            return true;
+        }
+        if let Some(vid) = current_vid {
+            if trimmed.eq_ignore_ascii_case(vid) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn spawn_mpv_load_file(&self, mpv: Arc<MpvClient>, path: String, start_secs: Option<f64>) {
+        let seq = self.latest_mpv_load_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let latest = Arc::clone(&self.latest_mpv_load_seq);
+        let tx = self.async_tx.clone();
+        self.rt.spawn(async move {
+            if latest.load(Ordering::Acquire) != seq {
+                return;
+            }
+            if let Err(err) = mpv.load_file_at(&path, start_secs).await {
+                if latest.load(Ordering::Acquire) == seq {
+                    let _ = tx.send(BridgeAsyncMsg::Toast {
+                        kind: ToastKind::Error,
+                        message: format!("Failed to load media: {err}"),
+                    });
+                }
+            }
+        });
+    }
+
+    fn flush_pending_pot_mpv_load(&mut self) {
+        self.pot_wait_deadline = None;
+        let Some((sess_id, path)) = self.pending_pot_mpv_load.take() else {
+            return;
+        };
+        if sess_id != self.playback_session_id
+            || self.current_file.as_deref() != Some(path.as_str())
+        {
+            return;
+        }
+        if let Some(mpv) = self.mpv.as_ref().map(Arc::clone) {
+            self.spawn_mpv_load_file(mpv, path, None);
+        }
+    }
+
+    pub fn refresh_recent_files_from_history(&mut self) {
+        self.ui.recent_files = self
+            .db
+            .history
+            .iter()
+            .filter(|entry| {
+                if normalize_network_media_url(&entry.path).is_some() {
+                    true
+                } else {
+                    std::path::Path::new(&entry.path).exists()
+                }
+            })
+            .take(5)
+            .cloned()
+            .collect();
     }
 
     /// Initializes live `MpvClient`, `SeekThumbnailer`, and observed property tracking when `libmpv-2.dll` is present,
@@ -469,6 +770,7 @@ impl MediaBridge {
     }
 
     pub fn init_mpv_engine_with_wid(&mut self, wid_hwnd: Option<isize>) -> Result<(), String> {
+        self.drain_pot_status_nonblocking();
         let search = BinarySearchPaths::from_env();
         let opts = ResolveOptions::for_runtime();
         let libmpv_attempt: Result<(Arc<MpvApi>, Arc<MpvClient>), String> = (|| {
@@ -623,7 +925,7 @@ impl MediaBridge {
         self.ui.subtitle_font_color = self.subtitle_style.font_color.clone();
         self.ui.subtitle_bg_color = self.subtitle_style.bg_color.clone();
 
-        self.ui.recent_files = self.db.history.iter().take(5).cloned().collect();
+        self.refresh_recent_files_from_history();
     }
 
     fn apply_saved_bg_configs_to_ui(&mut self) {
@@ -928,8 +1230,14 @@ impl MediaBridge {
     }
 
     pub fn refresh_youtube_cookie_state(&mut self) {
-        let cookie_path = get_cookie_file_path(&self.user_data_dir);
-        let state = get_cookie_file_session_state(&cookie_path);
+        let state = resolve_yt_dlp_cookies_path(&self.user_data_dir)
+            .map(|p| get_cookie_file_session_state(&p))
+            .unwrap_or(CookieSessionState {
+                exists: false,
+                logged_in: false,
+                has_youtube_cookies: false,
+                cookie_count: 0,
+            });
         self.ui.youtube_signed_in = state.logged_in;
     }
 
@@ -959,6 +1267,20 @@ impl MediaBridge {
                     }
                 }
             } else if path.exists() {
+                if let Ok(meta) = std::fs::metadata(path) {
+                    if meta.len() == 0 {
+                        had_invalid_input = true;
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("file");
+                        self.push_toast(
+                            ToastKind::Error,
+                            format!("Cannot open empty file: {name}"),
+                        );
+                        continue;
+                    }
+                }
                 resolved_items.push((raw, false));
             } else {
                 had_invalid_input = true;
@@ -982,8 +1304,12 @@ impl MediaBridge {
         }
 
         self.yt_auto_retry_used = false;
+        self.yt_use_fallback_extractor = false;
         self.yt_retry_deadline = None;
+        self.refresh_mpv_ytdl_options();
         if replace_playlist {
+            self.active_youtube_playlist_url = None;
+            self.youtube_playlist_request_id = self.youtube_playlist_request_id.wrapping_add(1);
             self.playlist.clear();
         }
         let was_empty = self.playlist.items.is_empty();
@@ -1037,6 +1363,10 @@ impl MediaBridge {
     }
 
     fn open_url_or_path_confirmed(&mut self, raw: &str) {
+        self.open_url_or_path_confirmed_internal(raw, false);
+    }
+
+    fn open_url_or_path_confirmed_internal(&mut self, raw: &str, is_auto_retry: bool) {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return;
@@ -1045,18 +1375,72 @@ impl MediaBridge {
         let normalized_url = normalize_network_media_url(trimmed);
         let is_ytdl = lower.starts_with("ytdl://") && lower.len() > "ytdl://".len();
         if normalized_url.is_some() || is_ytdl {
-            self.yt_auto_retry_used = false;
-            self.yt_retry_deadline = None;
             let open_target = normalized_url.unwrap_or_else(|| trimmed.to_string());
-            if let Some(playlist_id) = extract_youtube_playlist_id(&open_target) {
-                let _ = playlist_id;
-                self.fetch_youtube_playlist_async(open_target.clone());
+            let is_youtube_target = extract_youtube_id(&open_target).is_some()
+                || extract_youtube_playlist_id(&open_target).is_some()
+                || normalize_youtube_url(&open_target).is_some();
+            let pot_before = self.ui.youtube_pot_active;
+            if is_youtube_target {
+                self.drain_pot_status_nonblocking();
             }
-            self.playlist.clear();
-            let item = PlaylistItem::from_path(&open_target, true);
-            self.playlist.add_item(item);
-            self.sync_playlist_to_ui();
-            self.play_playlist_index(0);
+            let pot_changed = self.ui.youtube_pot_active != pot_before;
+            if !is_auto_retry {
+                self.yt_auto_retry_used = false;
+                self.yt_use_fallback_extractor = false;
+                self.refresh_mpv_ytdl_options();
+            } else if pot_changed {
+                self.refresh_mpv_ytdl_options();
+            }
+            self.yt_retry_deadline = None;
+            self.active_youtube_playlist_url = None;
+            self.youtube_playlist_request_id = self.youtube_playlist_request_id.wrapping_add(1);
+            let playlist_id_opt = extract_youtube_playlist_id(&open_target);
+            let video_id_opt = extract_youtube_id(&open_target);
+            let is_standalone_playlist =
+                playlist_id_opt.is_some() && video_id_opt.is_none();
+            if is_standalone_playlist {
+                self.cancel_clip_recording(true);
+                self.playback_session_id = self.playback_session_id.saturating_add(1);
+                self.latest_mpv_load_seq.fetch_add(1, Ordering::AcqRel);
+                self.pending_resume_seek = None;
+                self.youtube_probe_deadline = None;
+                self.pending_pot_mpv_load = None;
+                self.pot_wait_deadline = None;
+                self.current_file = None;
+                self.current_title = None;
+                self.current_uploader = None;
+                self.video_dimensions = None;
+                self.video_fps = None;
+                if let Some(mpv) = &self.mpv {
+                    let _ = mpv.clear_ab_loop();
+                    let _ = mpv.stop();
+                }
+                self.playlist.clear();
+                self.sync_playlist_to_ui();
+                self.is_youtube = true;
+                self.ui.is_youtube = true;
+                self.ui.is_audio_only = false;
+                self.ui.playing = false;
+                self.ui.welcome_active = false;
+                self.ui.video_curtain_visible = true;
+                self.begin_loading();
+                let started = self.fetch_youtube_playlist_async(open_target.clone());
+                if !started {
+                    let item = PlaylistItem::from_path(&open_target, true);
+                    self.playlist.add_item(item);
+                    self.sync_playlist_to_ui();
+                    self.play_playlist_index(0);
+                }
+            } else {
+                if playlist_id_opt.is_some() {
+                    self.fetch_youtube_playlist_async(open_target.clone());
+                }
+                self.playlist.clear();
+                let item = PlaylistItem::from_path(&open_target, true);
+                self.playlist.add_item(item);
+                self.sync_playlist_to_ui();
+                self.play_playlist_index(0);
+            }
         } else if lower.contains("://") && !lower.starts_with("file://") {
             self.push_toast(
                 ToastKind::Error,
@@ -1146,9 +1530,21 @@ impl MediaBridge {
             self.ui.anim.bg_accordion_t = 1.0;
         }
         self.begin_loading();
+        self.ui.is_audio_only = false;
         self.ui.video_curtain_visible = true;
         self.ui.center_play_visible = false;
         self.ui.is_live_stream = false;
+        self.video_dimensions = None;
+        self.video_fps = None;
+        if !self.yt_retry_in_progress {
+            let was_fallback = self.yt_use_fallback_extractor;
+            self.yt_auto_retry_used = false;
+            self.yt_use_fallback_extractor = false;
+            if was_fallback {
+                self.refresh_mpv_ytdl_options();
+            }
+        }
+        self.yt_retry_deadline = None;
         self.ui.current_secs = 0.0;
         self.ui.duration_secs = 0.0;
         self.ui.buffered_secs = 0.0;
@@ -1162,17 +1558,35 @@ impl MediaBridge {
         self.ui.window_title = format!("{} — Hybrid Player", item.title);
         self.ui.ab_loop = AbLoopState::Off;
         self.ui.audio_delay_secs = 0.0;
+        self.vo_dropped_frames = 0;
+        self.decoder_dropped_frames = 0;
+        self.ui.stats_overlay.dropped_frames = 0;
         self.audio_tracks.clear();
         self.subtitle_tracks.clear();
         self.ui.audio_tracks.clear();
         self.ui.subtitle_tracks.clear();
 
         let vid_id = extract_youtube_id(&item.path);
-        self.is_youtube = vid_id.is_some();
+        self.is_youtube = vid_id.is_some()
+            || extract_youtube_playlist_id(&item.path).is_some()
+            || normalize_youtube_url(&item.path).is_some();
         self.ui.is_youtube = self.is_youtube;
         self.youtube_heights.clear();
         self.current_youtube_quality = "auto".to_string();
         self.ui.youtube_quality_label = "Auto".to_string();
+        self.pending_youtube_quality = None;
+        self.youtube_quality_switch_in_flight = false;
+        self.youtube_quality_switch_fallback_tried = false;
+        self.youtube_quality_switch_time = 0.0;
+        self.youtube_quality_switch_deadline = None;
+        self.youtube_quality_switch_restore = None;
+        self.pending_quality_restore_tracks = None;
+        self.youtube_title_resolved = false;
+        self.youtube_probe_deadline = None;
+        self.pending_pot_mpv_load = None;
+        self.pot_wait_deadline = None;
+        self.ui.youtube_qualities_loading = false;
+        self.ui.youtube_quality_options = self.youtube_quality_options();
 
         // Only allow resume when loading a standalone item (`playlist.len() == 1`);
         // navigating prev/next in a multi-item playlist starts from 0.
@@ -1186,7 +1600,7 @@ impl MediaBridge {
         }
 
         self.db.add_history(&item.path, Some(&item.title), 0.0);
-        self.ui.recent_files = self.db.history.iter().take(5).cloned().collect();
+        self.refresh_recent_files_from_history();
 
         if let Some(saved_speed) = self.db.get_speed(&item.path) {
             self.ui.speed = saved_speed;
@@ -1197,26 +1611,27 @@ impl MediaBridge {
         let saved_sub_delay_ms = self.db.get_subtitle_delay(&item.path);
         let sub_delay_sec = saved_sub_delay_ms / 1000.0;
         self.ui.subtitle_delay_secs = sub_delay_sec;
-        if let Some(mpv) = &self.mpv {
+        if let Some(mpv) = self.mpv.as_ref().map(Arc::clone) {
             let _ = mpv.set_audio_delay(0.0);
-            let _ = mpv.set_property_string("ytdl-format", "bestvideo+bestaudio/best");
+            let default_fmt = build_ytdl_format_with_hdr("auto", Some(&item.path), None, self.hdr_output);
+            let _ = mpv.set_property_string("ytdl-format", &default_fmt);
             let _ = mpv.set_sub_delay(sub_delay_sec);
             let _ = mpv.clear_ab_loop();
-            let mpv_clone = Arc::clone(mpv);
-            let path_clone = item.path.clone();
-            let tx = self.async_tx.clone();
-            self.rt.spawn(async move {
-                if let Err(err) = mpv_clone.load_file(&path_clone).await {
-                    let _ = tx.send(BridgeAsyncMsg::Toast {
-                        kind: ToastKind::Error,
-                        message: format!("Failed to load media: {err}"),
-                    });
-                }
-            });
+            if self.is_youtube && !self.pot_init_resolved {
+                self.pending_pot_mpv_load = Some((self.playback_session_id, item.path.clone()));
+                self.pot_wait_deadline = Some(Instant::now() + Duration::from_millis(5000));
+            } else {
+                self.spawn_mpv_load_file(mpv, item.path.clone(), None);
+            }
         }
 
         if let Some(id) = vid_id {
-            self.fetch_youtube_info_async(id, item.path.clone());
+            self.youtube_probe_deadline = Some((
+                Instant::now() + Duration::from_millis(3500),
+                self.playback_session_id,
+                id,
+                item.path.clone(),
+            ));
         }
 
         self.update_smtc_metadata(&item.title);
@@ -1238,49 +1653,102 @@ impl MediaBridge {
         }
     }
 
-    fn fetch_youtube_info_async(&self, video_id: String, url: String) {
+    fn fetch_youtube_info_async(&mut self, video_id: String, url: String) {
+        let use_fallback = self.yt_use_fallback_extractor;
+        self.fetch_youtube_info_async_with_fallback(video_id, url, use_fallback);
+    }
+
+    fn fetch_youtube_info_async_with_fallback(
+        &mut self,
+        video_id: String,
+        url: String,
+        use_fallback_extractor: bool,
+    ) {
         let Some(ytdl_bin) = self.resolve_ytdlp_bin() else {
+            self.ui.youtube_qualities_loading = false;
+            self.ui.youtube_quality_options = self.youtube_quality_options();
             return;
         };
-        let cookies = get_cookie_file_path(&self.user_data_dir);
-        let cookies_opt = cookies.exists().then_some(cookies);
+        self.ui.youtube_qualities_loading = true;
+        self.ui.youtube_quality_options = self.youtube_quality_options();
+        let cookies_opt = resolve_yt_dlp_cookies_path(&self.user_data_dir);
         let cache = Arc::clone(&self.youtube_cache);
         let tx = self.async_tx.clone();
 
+        let pot_active = self.ui.youtube_pot_active;
+        let session_id = self.playback_session_id;
         self.rt.spawn(async move {
-            let res = get_youtube_video_info(&ytdl_bin, cookies_opt.as_deref(), &url, Some(&cache))
-                .await
-                .map(Box::new)
-                .map_err(|e| e.to_string());
+            let res = get_youtube_video_info_with_options(
+                &ytdl_bin,
+                cookies_opt.as_deref(),
+                &url,
+                Some(&cache),
+                pot_active,
+                use_fallback_extractor,
+            )
+            .await
+            .map(Box::new)
+            .map_err(|e| e.to_string());
             let _ = tx.send(BridgeAsyncMsg::YoutubeInfoReady {
+                session_id,
                 video_id,
+                used_fallback: use_fallback_extractor,
                 result: res,
             });
         });
     }
 
-    fn fetch_youtube_playlist_async(&mut self, url: String) {
-        let Some(ytdl_bin) = self.resolve_ytdlp_bin() else {
-            return;
-        };
+    fn fetch_youtube_playlist_async(&mut self, url: String) -> bool {
         self.youtube_playlist_request_id = self.youtube_playlist_request_id.wrapping_add(1);
         let request_id = self.youtube_playlist_request_id;
         self.active_youtube_playlist_url = Some(url.clone());
-        let cookies = get_cookie_file_path(&self.user_data_dir);
-        let cookies_opt = cookies.exists().then_some(cookies);
+        let Some(ytdl_bin) = self.resolve_ytdlp_bin() else {
+            return false;
+        };
+        let cookies_opt = resolve_yt_dlp_cookies_path(&self.user_data_dir);
+        let pot_active = self.ui.youtube_pot_active;
+        let use_fallback_extractor = self.yt_use_fallback_extractor;
         let tx = self.async_tx.clone();
 
         self.rt.spawn(async move {
-            if let Ok(pl) = get_youtube_playlist(&ytdl_bin, cookies_opt.as_deref(), &url).await {
+            let mut pl_res = get_youtube_playlist_with_options(
+                &ytdl_bin,
+                cookies_opt.as_deref(),
+                &url,
+                pot_active,
+                use_fallback_extractor,
+            )
+            .await;
+            let needs_fallback = match &pl_res {
+                Err(_) => true,
+                Ok(pl) => pl.entries.is_empty(),
+            };
+            if needs_fallback && !use_fallback_extractor {
+                pl_res = get_youtube_playlist_with_options(
+                    &ytdl_bin,
+                    cookies_opt.as_deref(),
+                    &url,
+                    pot_active,
+                    true,
+                )
+                .await;
+            }
+            if let Ok(pl) = pl_res {
                 if !pl.entries.is_empty() {
                     let _ = tx.send(BridgeAsyncMsg::YoutubePlaylistReady {
                         request_id,
                         source_url: url,
                         entries: pl.entries,
                     });
+                    return;
                 }
             }
+            let _ = tx.send(BridgeAsyncMsg::YoutubePlaylistFailed {
+                request_id,
+                source_url: url,
+            });
         });
+        true
     }
 
     pub fn sync_playlist_to_ui(&mut self) {
@@ -1442,11 +1910,64 @@ impl MediaBridge {
             }
         }
 
+        if let Some((deadline, sess_id, vid, url)) = self.youtube_probe_deadline.clone() {
+            if Instant::now() >= deadline {
+                self.youtube_probe_deadline = None;
+                if sess_id == self.playback_session_id
+                    && self.is_youtube
+                    && self.current_file.as_deref() == Some(url.as_str())
+                    && !self.ui.youtube_qualities_loading
+                    && self.youtube_heights.is_empty()
+                {
+                    self.fetch_youtube_info_async(vid, url);
+                    dirty = true;
+                }
+            }
+        }
+
+        if let Some(deadline) = self.pot_wait_deadline {
+            if Instant::now() >= deadline {
+                self.drain_pot_status_nonblocking();
+                self.pot_init_resolved = true;
+                self.flush_pending_pot_mpv_load();
+                dirty = true;
+            }
+        }
+
         if let Some((deadline, retry_url)) = self.yt_retry_deadline.clone() {
             if Instant::now() >= deadline {
                 self.yt_retry_deadline = None;
-                if self.current_file.is_none() && self.ui.welcome_active {
-                    self.open_url_or_path(&retry_url);
+                if !self.ui.welcome_active
+                    && self.current_file.as_deref() == Some(retry_url.as_str())
+                {
+                    let pot_before = self.ui.youtube_pot_active;
+                    self.drain_pot_status_nonblocking();
+                    if self.ui.youtube_pot_active != pot_before {
+                        self.refresh_mpv_ytdl_options();
+                    }
+                    let item = self
+                        .playlist
+                        .current_item()
+                        .cloned()
+                        .unwrap_or_else(|| PlaylistItem::from_path(&retry_url, true));
+                    self.yt_retry_in_progress = true;
+                    self.load_media_item(&item);
+                    self.yt_retry_in_progress = false;
+                    dirty = true;
+                }
+            }
+        }
+
+        if let Some(deadline) = self.youtube_quality_switch_deadline {
+            if Instant::now() >= deadline {
+                self.youtube_quality_switch_deadline = None;
+                if self.youtube_quality_switch_in_flight {
+                    self.youtube_quality_switch_in_flight = false;
+                    self.youtube_quality_switch_fallback_tried = false;
+                    self.pending_youtube_quality = None;
+                    self.youtube_quality_switch_restore = None;
+                    self.pending_quality_restore_tracks = None;
+                    self.finish_loading(true);
                     dirty = true;
                 }
             }
@@ -1469,6 +1990,23 @@ impl MediaBridge {
         if let Some(deadline) = self.sub_delay_persist_deadline {
             if Instant::now() >= deadline {
                 self.flush_subtitle_delay_persist();
+                dirty = true;
+            }
+        }
+
+        if let Some((target_secs, deadline)) = self.pending_seek {
+            if Instant::now() >= deadline {
+                self.pending_seek = None;
+                if let Some(mpv) = &self.mpv {
+                    let _ = mpv.seek(target_secs, "absolute+exact");
+                }
+                dirty = true;
+            }
+        }
+
+        if let Some(deadline) = self.db_save_deadline {
+            if Instant::now() >= deadline {
+                self.flush_pending_db_save();
                 dirty = true;
             }
         }
@@ -1505,20 +2043,77 @@ impl MediaBridge {
 
     pub fn handle_mpv_event(&mut self, ev: MpvEvent) {
         match ev {
+            MpvEvent::StartFile { playlist_entry_id } => {
+                self.active_playlist_entry_id = Some(playlist_entry_id);
+            }
             MpvEvent::FileLoaded => {
+                self.youtube_quality_switch_in_flight = false;
+                self.youtube_quality_switch_fallback_tried = false;
+                self.youtube_quality_switch_deadline = None;
+                if let Some((sess_id, quality)) = self.pending_youtube_quality.take() {
+                    if sess_id == self.playback_session_id {
+                        self.current_youtube_quality = quality.clone();
+                        self.ui.youtube_quality_label =
+                            hybrid_core::network::map_quality_label(&quality).to_string();
+                        if quality.eq_ignore_ascii_case("audio")
+                            || quality.eq_ignore_ascii_case("audio only")
+                        {
+                            self.video_dimensions = None;
+                        }
+                        self.push_toast(
+                            ToastKind::Info,
+                            format!("Quality: {}", self.ui.youtube_quality_label),
+                        );
+                    }
+                }
+                self.apply_quality_switch_playback_restore();
                 self.finish_loading(false);
                 self.try_execute_pending_resume();
             }
             MpvEvent::PlaybackRestart => {
+                self.youtube_quality_switch_in_flight = false;
+                self.youtube_quality_switch_fallback_tried = false;
+                self.youtube_quality_switch_deadline = None;
+                if let Some((sess_id, quality)) = self.pending_youtube_quality.take() {
+                    if sess_id == self.playback_session_id {
+                        self.current_youtube_quality = quality.clone();
+                        self.ui.youtube_quality_label =
+                            hybrid_core::network::map_quality_label(&quality).to_string();
+                        if quality.eq_ignore_ascii_case("audio")
+                            || quality.eq_ignore_ascii_case("audio only")
+                        {
+                            self.video_dimensions = None;
+                        }
+                        self.push_toast(
+                            ToastKind::Info,
+                            format!("Quality: {}", self.ui.youtube_quality_label),
+                        );
+                    }
+                }
+                self.apply_quality_switch_playback_restore();
                 self.finish_loading(false);
                 self.try_execute_pending_resume();
             }
-            MpvEvent::EndFile { reason, error } => {
+            MpvEvent::EndFile { reason, error, playlist_entry_id } => {
+                if playlist_entry_id > 0
+                    && self
+                        .active_playlist_entry_id
+                        .is_some_and(|active| active > 0 && playlist_entry_id != active)
+                {
+                    return;
+                }
                 // `app.js:764`: ignore `end-file(stop)` when a replacement load is already pending.
                 if matches!(reason, hybrid_mpv_engine::EndFileReason::Stop)
                     && self.ui.loading_visible
                 {
                     return;
+                }
+                if !matches!(reason, hybrid_mpv_engine::EndFileReason::Error) {
+                    self.youtube_quality_switch_in_flight = false;
+                    self.youtube_quality_switch_fallback_tried = false;
+                    self.youtube_quality_switch_deadline = None;
+                    self.youtube_quality_switch_restore = None;
+                    self.pending_quality_restore_tracks = None;
                 }
                 self.finish_loading(true);
                 match reason {
@@ -1542,27 +2137,98 @@ impl MediaBridge {
                         }
                     }
                     hybrid_mpv_engine::EndFileReason::Error => {
+                        self.pending_youtube_quality = None;
+                        if self.youtube_quality_switch_in_flight
+                            && !self.youtube_quality_switch_fallback_tried
+                            && self.is_youtube
+                        {
+                            self.youtube_quality_switch_fallback_tried = true;
+                            self.youtube_quality_switch_deadline =
+                                Some(Instant::now() + Duration::from_secs(15));
+                            self.current_youtube_quality = "auto".to_string();
+                            self.ui.youtube_quality_label = "Auto".to_string();
+                            self.push_toast(
+                                ToastKind::Info,
+                                "Selected quality failed to load, falling back to Auto",
+                            );
+                            let fmt = build_ytdl_format_with_hdr(
+                                "auto",
+                                self.current_file.as_deref(),
+                                self.video_dimensions,
+                                self.hdr_output,
+                            );
+                            let mpv_opt = self.mpv.as_ref().map(Arc::clone);
+                            if let Some(mpv) = mpv_opt {
+                                let _ = mpv.set_property_string("ytdl-format", &fmt);
+                                if let Some(target_url) = self.current_file.clone() {
+                                    self.begin_loading();
+                                    let mpv_clone = Arc::clone(&mpv);
+                                    let playback_time = self.youtube_quality_switch_time;
+                                    let tx = self.async_tx.clone();
+                                    let session_id = self.playback_session_id;
+                                    let seq = self
+                                        .latest_mpv_load_seq
+                                        .fetch_add(1, Ordering::AcqRel)
+                                        + 1;
+                                    let latest = Arc::clone(&self.latest_mpv_load_seq);
+                                    self.rt.spawn(async move {
+                                        if latest.load(Ordering::Acquire) != seq {
+                                            return;
+                                        }
+                                        if let Err(err) = mpv_clone
+                                            .load_file_at(
+                                                &target_url,
+                                                (playback_time > 0.5).then_some(playback_time),
+                                            )
+                                            .await
+                                        {
+                                            if latest.load(Ordering::Acquire) == seq {
+                                                let _ = tx.send(
+                                                    BridgeAsyncMsg::YoutubeQualitySwitchFailed {
+                                                        session_id,
+                                                        error: format!(
+                                                            "Failed to reload stream: {err}"
+                                                        ),
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                            return;
+                        }
+
+                        self.youtube_quality_switch_in_flight = false;
+                        self.youtube_quality_switch_fallback_tried = false;
+                        self.youtube_quality_switch_deadline = None;
+                        self.youtube_quality_switch_restore = None;
+                        self.pending_quality_restore_tracks = None;
+
                         let was_youtube = self.is_youtube;
                         let failed_url = self.current_file.clone();
                         let msg =
                             error.unwrap_or_else(|| "Stream or file failed to load".to_string());
-                        self.reset_to_idle_state();
 
                         if was_youtube {
                             if let Some(url) = failed_url {
                                 self.last_failed_load_url = Some(url.clone());
                                 if !self.yt_auto_retry_used {
                                     self.yt_auto_retry_used = true;
+                                    self.yt_use_fallback_extractor = true;
+                                    self.refresh_mpv_ytdl_options();
+                                    self.begin_loading();
                                     self.push_toast(
                                         ToastKind::Info,
                                         "YouTube blocked the request — retrying automatically...",
                                     );
                                     self.yt_retry_deadline =
                                         Some((Instant::now() + Duration::from_millis(1800), url));
-                                    self.check_ytdlp_update_async();
+                                    self.check_ytdlp_update_async(false);
                                     return;
                                 }
                             }
+                            self.reset_to_idle_state();
                             let lower = msg.to_ascii_lowercase();
                             let needs_auth_hint = lower.contains("no audio or video data")
                                 || lower.contains("sign in to confirm")
@@ -1582,7 +2248,7 @@ impl MediaBridge {
                                     ToastAction::new("ytdlp-update", "Update yt-dlp"),
                                 ],
                             );
-                            self.check_ytdlp_update_async();
+                            self.check_ytdlp_update_async(false);
                         } else {
                             self.push_toast(ToastKind::Error, msg);
                         }
@@ -1745,10 +2411,23 @@ impl MediaBridge {
             }
             "media-title" => {
                 if let Some(title) = value.as_str() {
-                    if !title.trim().is_empty() {
-                        self.current_title = Some(title.to_string());
+                    let trimmed = title.trim();
+                    if !trimmed.is_empty() {
+                        if self.is_youtube {
+                            let current_vid =
+                                self.current_file.as_deref().and_then(extract_youtube_id);
+                            if self.youtube_title_resolved
+                                || Self::is_raw_youtube_title_fallback(
+                                    trimmed,
+                                    current_vid.as_deref(),
+                                )
+                            {
+                                return;
+                            }
+                        }
+                        self.current_title = Some(trimmed.to_string());
                         self.ui.window_title = self.formatted_window_title();
-                        self.update_smtc_metadata(title);
+                        self.update_smtc_metadata(trimmed);
                     }
                 }
             }
@@ -1793,7 +2472,7 @@ impl MediaBridge {
                 if let Some((w, h)) = extract_video_dimensions(value) {
                     self.video_dimensions = Some((w, h));
                     if h > 0 {
-                        self.ui.video_aspect_ratio = ((w as f32) / (h as f32)).clamp(0.5, 2.5);
+                        self.ui.video_aspect_ratio = ((w as f32) / (h as f32)).clamp(0.1, 10.0);
                     }
                     self.ui.stats_overlay.resolution = format!("{w}x{h}");
                 }
@@ -1833,9 +2512,18 @@ impl MediaBridge {
                     .unwrap_or("no (sw)")
                     .to_string();
             }
-            "drop-frame-count" | "frame-drop-count" | "decoder-frame-drop-count" => {
+            "drop-frame-count" | "frame-drop-count" => {
                 if let Some(n) = value.as_u64() {
-                    self.ui.stats_overlay.dropped_frames = n;
+                    self.vo_dropped_frames = n;
+                    self.ui.stats_overlay.dropped_frames =
+                        self.vo_dropped_frames.saturating_add(self.decoder_dropped_frames);
+                }
+            }
+            "decoder-frame-drop-count" => {
+                if let Some(n) = value.as_u64() {
+                    self.decoder_dropped_frames = n;
+                    self.ui.stats_overlay.dropped_frames =
+                        self.vo_dropped_frames.saturating_add(self.decoder_dropped_frames);
                 }
             }
             _ => {}
@@ -1851,9 +2539,24 @@ impl MediaBridge {
         self.ui.audio_tracks.clear();
         self.ui.subtitle_tracks.clear();
 
+        let mut has_audio = false;
+        let mut has_real_video = false;
+        let mut has_albumart_video = false;
+
         let mut audio_idx = 0usize;
         for item in arr {
             let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if kind == "audio" {
+                has_audio = true;
+            } else if kind == "video" {
+                let is_albumart = item.get("albumart").and_then(|v| v.as_bool()).unwrap_or(false)
+                    || item.get("image").and_then(|v| v.as_bool()).unwrap_or(false);
+                if is_albumart {
+                    has_albumart_video = true;
+                } else {
+                    has_real_video = true;
+                }
+            }
             let id = item.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
             let title = item
                 .get("title")
@@ -1952,6 +2655,16 @@ impl MediaBridge {
                 });
             }
         }
+
+        let is_audio_only =
+            has_audio && (!has_real_video || (has_albumart_video && !has_real_video));
+        self.ui.is_audio_only = is_audio_only;
+        if is_audio_only {
+            self.ui.loading_visible = false;
+            self.ui.video_curtain_visible = false;
+            self.video_dimensions = None;
+        }
+        self.apply_pending_quality_track_restore();
     }
 
     fn recompute_chapter_positions(&mut self) {
@@ -2013,7 +2726,7 @@ impl MediaBridge {
         }
     }
 
-    fn handle_async_msg(&mut self, msg: BridgeAsyncMsg) {
+    pub fn handle_async_msg(&mut self, msg: BridgeAsyncMsg) {
         match msg {
             BridgeAsyncMsg::PausedFrameCaptured { session_id, result } => {
                 self.paused_frame_capture_in_flight = false;
@@ -2085,10 +2798,95 @@ impl MediaBridge {
                     self.ui.set_burst_capture(count, pts);
                 }
             }
+            BridgeAsyncMsg::YoutubePotStatus { active, guard } => {
+                if let Some(g) = guard {
+                    self.pot_child_guard = Some(g);
+                }
+                if self.ui.youtube_pot_active != active {
+                    self.ui.youtube_pot_active = active;
+                    self.youtube_cache.clear();
+                    self.refresh_mpv_ytdl_options();
+                }
+                self.pot_init_resolved = true;
+                self.flush_pending_pot_mpv_load();
+            }
+            BridgeAsyncMsg::YoutubeQualitySwitchFailed { session_id, error } => {
+                if session_id == self.playback_session_id {
+                    self.pending_youtube_quality = None;
+                    if self.youtube_quality_switch_in_flight
+                        && !self.youtube_quality_switch_fallback_tried
+                        && self.is_youtube
+                    {
+                        self.youtube_quality_switch_fallback_tried = true;
+                        self.youtube_quality_switch_deadline =
+                            Some(Instant::now() + Duration::from_secs(15));
+                        self.current_youtube_quality = "auto".to_string();
+                        self.ui.youtube_quality_label = "Auto".to_string();
+                        self.push_toast(
+                            ToastKind::Info,
+                            "Selected quality failed to load, falling back to Auto",
+                        );
+                        let fmt = build_ytdl_format_with_hdr(
+                            "auto",
+                            self.current_file.as_deref(),
+                            self.video_dimensions,
+                            self.hdr_output,
+                        );
+                        let mpv_opt = self.mpv.as_ref().map(Arc::clone);
+                        if let Some(mpv) = mpv_opt {
+                            let _ = mpv.set_property_string("ytdl-format", &fmt);
+                            if let Some(target_url) = self.current_file.clone() {
+                                self.begin_loading();
+                                let mpv_clone = Arc::clone(&mpv);
+                                let playback_time = self.youtube_quality_switch_time;
+                                let tx = self.async_tx.clone();
+                                let new_session = self.playback_session_id;
+                                let seq =
+                                    self.latest_mpv_load_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                                let latest = Arc::clone(&self.latest_mpv_load_seq);
+                                self.rt.spawn(async move {
+                                    if latest.load(Ordering::Acquire) != seq {
+                                        return;
+                                    }
+                                    if let Err(err) = mpv_clone
+                                        .load_file_at(
+                                            &target_url,
+                                            (playback_time > 0.5).then_some(playback_time),
+                                        )
+                                        .await
+                                    {
+                                        if latest.load(Ordering::Acquire) == seq {
+                                            let _ = tx.send(
+                                                BridgeAsyncMsg::YoutubeQualitySwitchFailed {
+                                                    session_id: new_session,
+                                                    error: format!("Failed to reload stream: {err}"),
+                                                },
+                                            );
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                        return;
+                    }
+                    self.youtube_quality_switch_in_flight = false;
+                    self.youtube_quality_switch_fallback_tried = false;
+                    self.youtube_quality_switch_deadline = None;
+                    self.youtube_quality_switch_restore = None;
+                    self.pending_quality_restore_tracks = None;
+                    self.finish_loading(true);
+                    self.push_toast(ToastKind::Error, error);
+                    self.reset_to_idle_state();
+                }
+            }
             BridgeAsyncMsg::ClipFinished(res) => {
                 self.clip_start_secs = None;
                 self.clip_started_at = None;
+                let prev_elapsed = self.ui.clip_stop_elapsed_secs;
                 self.ui.begin_clip_stop_save(0);
+                if prev_elapsed > 0.0 {
+                    self.ui.clip_stop_elapsed_secs = prev_elapsed;
+                }
                 self.ui.recording_indicator = RecordingIndicatorMode::Saved {
                     label_frames: false,
                 };
@@ -2109,23 +2907,69 @@ impl MediaBridge {
                 }
             }
             BridgeAsyncMsg::YoutubeInfoReady {
-                video_id: _,
+                session_id,
+                video_id,
+                used_fallback,
                 result,
             } => {
-                if let Ok(info) = result {
-                    self.youtube_heights = info.heights;
-                    self.ui.youtube_quality_options = self.youtube_quality_options();
-                    self.ui.is_live_stream =
-                        info.is_live || info.live_status.as_deref() == Some("is_live");
-                    if let Some(uploader) = info.uploader.filter(|u| !u.trim().is_empty()) {
-                        self.current_uploader = Some(uploader);
-                    }
-                    if let Some(title) = info.title.filter(|t| !t.trim().is_empty()) {
-                        self.current_title = Some(title.clone());
-                        self.update_smtc_metadata(&title);
-                    }
-                    self.ui.window_title = self.formatted_window_title();
+                if !self.is_youtube || session_id != self.playback_session_id {
+                    return;
                 }
+                let current_vid = self
+                    .current_file
+                    .as_deref()
+                    .and_then(extract_youtube_id);
+                if current_vid.as_deref() != Some(video_id.as_str()) {
+                    return;
+                }
+                let probe_failed = match &result {
+                    Err(_) => true,
+                    Ok(info) => info.error.is_some() || info.heights.is_empty(),
+                };
+                if probe_failed && !used_fallback && !self.yt_use_fallback_extractor {
+                    if let Some(url) = self.current_file.clone() {
+                        self.fetch_youtube_info_async_with_fallback(video_id, url, true);
+                        return;
+                    }
+                }
+                self.ui.youtube_qualities_loading = false;
+                if let Ok(info) = result {
+                    if info.error.is_none() {
+                        self.youtube_heights = info.heights;
+                        if !self.youtube_quality_switch_in_flight
+                            && self.current_youtube_quality != "auto"
+                            && self.current_youtube_quality != "audio"
+                            && !self
+                                .youtube_heights
+                                .iter()
+                                .any(|h| h.to_string() == self.current_youtube_quality)
+                        {
+                            self.current_youtube_quality = "auto".to_string();
+                            self.ui.youtube_quality_label = "Auto".to_string();
+                            if let Some(mpv) = &self.mpv {
+                                let fmt = build_ytdl_format_with_hdr(
+                                    "auto",
+                                    self.current_file.as_deref(),
+                                    self.video_dimensions,
+                                    self.hdr_output,
+                                );
+                                let _ = mpv.set_property_string("ytdl-format", &fmt);
+                            }
+                        }
+                        self.ui.is_live_stream =
+                            info.is_live || info.live_status.as_deref() == Some("is_live");
+                        if let Some(uploader) = info.uploader.filter(|u| !u.trim().is_empty()) {
+                            self.current_uploader = Some(uploader);
+                        }
+                        if let Some(title) = info.title.filter(|t| !t.trim().is_empty()) {
+                            self.youtube_title_resolved = true;
+                            self.current_title = Some(title.clone());
+                            self.update_smtc_metadata(&title);
+                        }
+                        self.ui.window_title = self.formatted_window_title();
+                    }
+                }
+                self.ui.youtube_quality_options = self.youtube_quality_options();
             }
             BridgeAsyncMsg::YoutubePlaylistReady {
                 request_id,
@@ -2166,15 +3010,24 @@ impl MediaBridge {
                     return;
                 }
                 self.playlist.items = items;
-                self.playlist.current_index = current_id
+                let target_idx = current_id
+                    .as_deref()
                     .and_then(|id| {
                         self.playlist.items.iter().position(|item| {
-                            extract_youtube_id(&item.path).as_deref() == Some(id.as_str())
+                            extract_youtube_id(&item.path).as_deref() == Some(id)
                         })
                     })
-                    .unwrap_or(0) as isize;
+                    .unwrap_or(0);
+                self.playlist.current_index = if current_id.is_some() {
+                    target_idx as isize
+                } else {
+                    -1
+                };
                 self.playlist.set_shuffle(self.playlist.shuffle);
                 self.sync_playlist_to_ui();
+                if current_id.is_none() {
+                    self.play_playlist_index(0);
+                }
                 let count = self.playlist.items.len();
                 self.push_toast(
                     ToastKind::Info,
@@ -2183,6 +3036,23 @@ impl MediaBridge {
                         if count == 1 { "" } else { "s" }
                     ),
                 );
+            }
+            BridgeAsyncMsg::YoutubePlaylistFailed {
+                request_id,
+                source_url,
+            } => {
+                if request_id != self.youtube_playlist_request_id
+                    || self.active_youtube_playlist_url.as_deref() != Some(source_url.as_str())
+                    || !self.is_youtube
+                {
+                    return;
+                }
+                if self.playlist.items.is_empty() {
+                    let item = PlaylistItem::from_path(&source_url, true);
+                    self.playlist.add_item(item);
+                    self.sync_playlist_to_ui();
+                    self.play_playlist_index(0);
+                }
             }
             BridgeAsyncMsg::YtdlpVersionResolved(ver) => {
                 if let Some(v) = ver.filter(|s| !s.trim().is_empty()) {
@@ -2211,6 +3081,10 @@ impl MediaBridge {
                         ToastItem::new(id, ToastKind::UpdateAvailable, "yt-dlp update available");
                     toast.version_tag = check.latest_version;
                     self.ui.push_toast(toast);
+                } else if let Some(err) = check.error.as_deref() {
+                    if !self.ui.ytdlp_updating {
+                        self.ui.ytdlp_status_text = format!("Update check failed: {err}");
+                    }
                 } else if check.current_version.is_some() && check.latest_version.is_some() {
                     self.ui.ytdlp_status_text = format!(
                         "Up to date ({})",
@@ -2218,75 +3092,89 @@ impl MediaBridge {
                     );
                 }
             }
-            BridgeAsyncMsg::YtdlpUpdateChecked(res) => match res {
-                Ok(check) => {
-                    if let Some(cur) = check
-                        .current_version
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                    {
-                        self.ui.ytdlp_version = cur.to_string();
-                    }
-                    self.ui.ytdlp_update_available = check.has_update;
-                    self.ui.ytdlp_latest_version = check.latest_version.clone();
-                    self.ui.ytdlp_status_text = if check.has_update {
-                        format!(
-                            "Update available: {} -> {}",
-                            check.current_version.as_deref().unwrap_or("bundled"),
-                            check.latest_version.as_deref().unwrap_or("latest")
-                        )
-                    } else {
-                        format!(
-                            "Up to date ({})",
-                            check.current_version.as_deref().unwrap_or("ready")
-                        )
-                    };
-                    if check.has_update {
-                        let id = self.next_toast_id;
-                        self.next_toast_id += 1;
-                        let mut toast = ToastItem::new(
-                            id,
-                            ToastKind::UpdateAvailable,
-                            "yt-dlp update available",
-                        );
-                        toast.version_tag = check.latest_version;
-                        self.ui.push_toast(toast);
-                    }
-                }
-                Err(err) => {
-                    self.ui.ytdlp_status_text = format!("Update check failed: {err}");
-                }
-            },
-            BridgeAsyncMsg::YtdlpUpdateInstalled(res) => match res {
-                Ok(ver) => {
-                    self.ui.ytdlp_update_available = false;
-                    self.ui.ytdlp_latest_version = None;
-                    if !ver.trim().is_empty() {
-                        self.ui.ytdlp_version = ver.clone();
-                    }
-                    self.ui
-                        .toasts
-                        .retain(|t| t.kind != ToastKind::UpdateAvailable);
-                    self.ui.ytdlp_status_text = format!("Updated to {ver}");
-                    self.push_toast(ToastKind::UpdateSuccess, format!("yt-dlp updated to {ver}"));
-                    if let Some(mpv) = &self.mpv {
-                        let cookie_path = get_cookie_file_path(&self.user_data_dir);
-                        let _ = mpv.refresh_ytdl_options(
-                            "",
-                            cookie_path.exists().then_some(cookie_path.as_path()),
-                        );
-                    }
-                }
-                Err(err) => {
-                    for t in &mut self.ui.toasts {
-                        if t.kind == ToastKind::UpdateAvailable {
-                            t.downloading = false;
+            BridgeAsyncMsg::YtdlpUpdateChecked(res) => {
+                self.ui.ytdlp_checking = false;
+                match res {
+                    Ok(check) => {
+                        if let Some(cur) = check
+                            .current_version
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            self.ui.ytdlp_version = cur.to_string();
+                        }
+                        self.ui.ytdlp_update_available = check.has_update;
+                        self.ui.ytdlp_latest_version = check.latest_version.clone();
+                        if !self.ui.ytdlp_updating {
+                            self.ui.ytdlp_status_text = if check.has_update {
+                                format!(
+                                    "Update available: {} -> {}",
+                                    check.current_version.as_deref().unwrap_or("bundled"),
+                                    check.latest_version.as_deref().unwrap_or("latest")
+                                )
+                            } else if let Some(err) = check.error.as_deref() {
+                                format!("Update check failed: {err}")
+                            } else {
+                                format!(
+                                    "Up to date ({})",
+                                    check.current_version.as_deref().unwrap_or("ready")
+                                )
+                            };
+                        }
+                        if check.has_update {
+                            let id = self.next_toast_id;
+                            self.next_toast_id += 1;
+                            let mut toast = ToastItem::new(
+                                id,
+                                ToastKind::UpdateAvailable,
+                                "yt-dlp update available",
+                            );
+                            toast.version_tag = check.latest_version;
+                            self.ui.push_toast(toast);
                         }
                     }
-                    self.ui.ytdlp_status_text = format!("Update failed: {err}");
-                    self.push_toast(ToastKind::Error, format!("yt-dlp update failed: {err}"));
+                    Err(err) => {
+                        if !self.ui.ytdlp_updating {
+                            self.ui.ytdlp_status_text = format!("Update check failed: {err}");
+                        }
+                    }
                 }
-            },
+            }
+            BridgeAsyncMsg::YtdlpUpdateInstalled(res) => {
+                self.ui.ytdlp_updating = false;
+                match res {
+                    Ok(ver) => {
+                        self.ui.ytdlp_update_available = false;
+                        self.ui.ytdlp_latest_version = None;
+                        if !ver.trim().is_empty() && ver != "latest" {
+                            self.ui.ytdlp_version = ver.clone();
+                        }
+                        self.ui
+                            .toasts
+                            .retain(|t| t.kind != ToastKind::UpdateAvailable);
+                        self.ui.ytdlp_status_text = format!("Updated to {ver}");
+                        self.push_toast(
+                            ToastKind::UpdateSuccess,
+                            format!("yt-dlp updated to {ver}"),
+                        );
+                        self.youtube_cache.clear();
+                        let updated_bin = self.resolve_ytdlp_bin();
+                        if let (Some(mpv), Some(bin_path)) = (&self.mpv, updated_bin.as_deref()) {
+                            let _ = mpv.set_ytdl_path(Some(bin_path));
+                        }
+                        self.refresh_mpv_ytdl_options();
+                    }
+                    Err(err) => {
+                        for t in &mut self.ui.toasts {
+                            if t.kind == ToastKind::UpdateAvailable {
+                                t.downloading = false;
+                            }
+                        }
+                        self.ui.ytdlp_status_text = format!("Update failed: {err}");
+                        self.push_toast(ToastKind::Error, format!("yt-dlp update failed: {err}"));
+                    }
+                }
+            }
             BridgeAsyncMsg::YoutubeAuthStatus { text, finishing } => {
                 if let Some(win) = &self.auth_window {
                     win.set_finishing(finishing);
@@ -2294,6 +3182,7 @@ impl MediaBridge {
                 }
             }
             BridgeAsyncMsg::YoutubeAuthFinished(res) => {
+                self.ui.youtube_auth_in_flight = false;
                 if let Some(win) = self.auth_window.take() {
                     win.close();
                 }
@@ -2301,11 +3190,9 @@ impl MediaBridge {
                 self.refresh_youtube_cookie_state();
                 match res {
                     Ok(true) => {
+                        self.youtube_cache.clear();
+                        self.refresh_mpv_ytdl_options();
                         self.push_toast(ToastKind::Info, "YouTube account connected");
-                        if let Some(mpv) = &self.mpv {
-                            let cookie = get_cookie_file_path(&self.user_data_dir);
-                            let _ = mpv.refresh_ytdl_options("", Some(cookie.as_path()));
-                        }
                     }
                     Ok(false) => {
                         self.push_toast(ToastKind::Info, "YouTube sign-in cancelled");
@@ -2316,12 +3203,11 @@ impl MediaBridge {
                 }
             }
             BridgeAsyncMsg::YoutubeBrowserImportFinished(res) => {
+                self.ui.youtube_import_in_flight = false;
                 self.refresh_youtube_cookie_state();
                 if res.success {
-                    if let Some(mpv) = &self.mpv {
-                        let cookie = get_cookie_file_path(&self.user_data_dir);
-                        let _ = mpv.refresh_ytdl_options("", Some(cookie.as_path()));
-                    }
+                    self.youtube_cache.clear();
+                    self.refresh_mpv_ytdl_options();
                     let browser = res.browser.as_deref().unwrap_or("browser");
                     self.push_toast(
                         ToastKind::Info,
@@ -3079,7 +3965,7 @@ impl MediaBridge {
             HitTarget::YoutubeSignOut => self.sign_out_youtube(),
             HitTarget::YoutubeImportBrowserCookies => self.import_youtube_browser_cookies(),
             HitTarget::YoutubeImportCookiesFile => self.import_youtube_cookies_file(),
-            HitTarget::YtdlpCheckUpdate => self.check_ytdlp_update_async(),
+            HitTarget::YtdlpCheckUpdate => self.check_ytdlp_update_async(true),
             HitTarget::YtdlpPerformUpdate => self.perform_ytdlp_update_async(),
             HitTarget::ToastDismiss(id) => {
                 self.ui.toasts.retain(|t| t.id != *id);
@@ -3190,27 +4076,31 @@ impl MediaBridge {
     }
 
     pub fn youtube_quality_options(&self) -> Vec<String> {
-        let mut options: Vec<String> = self
-            .youtube_heights
-            .iter()
-            .filter(|h| **h > 0)
-            .map(|h| h.to_string())
-            .collect();
-        if options.is_empty() {
-            options = vec!["auto".to_string(), "audio".to_string()];
-        } else {
-            if !options.iter().any(|o| o.eq_ignore_ascii_case("auto")) {
-                options.insert(0, "auto".to_string());
-            }
-            if !options.iter().any(|o| o.eq_ignore_ascii_case("audio")) {
-                options.push("audio".to_string());
+        let mut options = vec!["auto".to_string(), "audio".to_string()];
+        if self.ui.youtube_qualities_loading && self.youtube_heights.is_empty() {
+            options.push("loading...".to_string());
+            return options;
+        }
+        for h in &self.youtube_heights {
+            if *h > 0 {
+                let s = h.to_string();
+                if !options.contains(&s) {
+                    options.push(s);
+                }
             }
         }
         options
     }
 
     pub fn cycle_youtube_quality(&mut self) {
-        let options = self.youtube_quality_options();
+        let options: Vec<String> = self
+            .youtube_quality_options()
+            .into_iter()
+            .filter(|o| !o.eq_ignore_ascii_case("loading...") && !o.eq_ignore_ascii_case("loading"))
+            .collect();
+        if options.is_empty() {
+            return;
+        }
         let pos = options
             .iter()
             .position(|o| o.eq_ignore_ascii_case(&self.current_youtube_quality))
@@ -3219,42 +4109,173 @@ impl MediaBridge {
         self.apply_youtube_quality(&next);
     }
 
-    pub fn apply_youtube_quality(&mut self, quality: &str) {
-        let next = quality.to_string();
-        self.current_youtube_quality = next.clone();
-        self.ui.youtube_quality_label = hybrid_core::network::map_quality_label(&next).to_string();
+    fn apply_quality_switch_playback_restore(&mut self) {
+        let Some((sess, was_paused, saved_ab)) = self.youtube_quality_switch_restore.take() else {
+            return;
+        };
+        if sess != self.playback_session_id {
+            return;
+        }
+        self.ui.ab_loop = saved_ab;
+        if let Some(mpv) = &self.mpv {
+            match saved_ab {
+                AbLoopState::Off => {
+                    let _ = mpv.clear_ab_loop();
+                }
+                AbLoopState::PointASet(a_ms) => {
+                    let _ = mpv.clear_ab_loop();
+                    let _ = mpv.set_ab_loop_a(a_ms as f64 / 1000.0);
+                }
+                AbLoopState::Active(a_ms, b_ms) => {
+                    let _ = mpv.set_ab_loop_a(a_ms as f64 / 1000.0);
+                    let _ = mpv.set_ab_loop_b(b_ms as f64 / 1000.0);
+                }
+            }
+            if was_paused {
+                self.ui.playing = false;
+                let _ = mpv.pause();
+            }
+        } else if was_paused {
+            self.ui.playing = false;
+        }
+    }
 
-        let fmt = build_ytdl_format(&next, self.current_file.as_deref(), self.video_dimensions);
-        let mpv_for_quality = self.mpv.as_ref().map(Arc::clone);
-        if let Some(mpv) = mpv_for_quality {
-            let playback_time = mpv
-                .get_property_json("time-pos")
-                .ok()
-                .and_then(|v| v.as_f64())
-                .filter(|t| t.is_finite() && *t > 0.0)
-                .unwrap_or(self.ui.current_secs);
-            let _ = mpv.set_property_string("ytdl-format", &fmt);
-            if let Some(target_url) = self.current_file.clone() {
-                self.begin_loading();
-                let mpv_clone = Arc::clone(&mpv);
-                let tx = self.async_tx.clone();
-                self.rt.spawn(async move {
-                    if let Err(err) = mpv_clone
-                        .load_file_at(&target_url, (playback_time > 0.5).then_some(playback_time))
-                        .await
-                    {
-                        let _ = tx.send(BridgeAsyncMsg::Toast {
-                            kind: ToastKind::Error,
-                            message: format!("Failed to reload stream: {err}"),
-                        });
-                    }
-                });
+    fn apply_pending_quality_track_restore(&mut self) {
+        let Some((sess, saved_aid, saved_sid, saved_sub_vis)) =
+            self.pending_quality_restore_tracks.take()
+        else {
+            return;
+        };
+        if sess != self.playback_session_id {
+            return;
+        }
+        if let Some(aid) = saved_aid {
+            if self.audio_tracks.iter().any(|t| t.id == aid) {
+                self.current_aid = Some(aid);
+                for t in &mut self.ui.audio_tracks {
+                    t.selected = t.id == aid;
+                }
+                if let Some(mpv) = &self.mpv {
+                    let _ = mpv.set_audio(&aid.to_string());
+                }
             }
         }
-        self.push_toast(
-            ToastKind::Info,
-            format!("Quality: {}", self.ui.youtube_quality_label),
+        if !saved_sub_vis {
+            self.sub_visible = false;
+            self.current_sid = None;
+            for t in &mut self.ui.subtitle_tracks {
+                t.selected = false;
+            }
+            if let Some(mpv) = &self.mpv {
+                let _ = mpv.set_sub_visibility(false);
+            }
+        } else if let Some(sid) = saved_sid {
+            if self.subtitle_tracks.iter().any(|t| t.id == sid) {
+                self.current_sid = Some(sid);
+                self.sub_visible = true;
+                for t in &mut self.ui.subtitle_tracks {
+                    t.selected = t.id == sid;
+                }
+                if let Some(mpv) = &self.mpv {
+                    let _ = mpv.set_sub(&sid.to_string());
+                    let _ = mpv.set_sub_visibility(true);
+                }
+            }
+        }
+    }
+
+    pub fn apply_youtube_quality(&mut self, quality: &str) {
+        if quality.eq_ignore_ascii_case("loading...") || quality.eq_ignore_ascii_case("loading") {
+            return;
+        }
+        if self.youtube_quality_switch_in_flight {
+            return;
+        }
+        let next = quality.to_string();
+        if next.eq_ignore_ascii_case(&self.current_youtube_quality) {
+            return;
+        }
+
+        let fmt = build_ytdl_format_with_hdr(
+            &next,
+            self.current_file.as_deref(),
+            self.video_dimensions,
+            self.hdr_output,
         );
+        let is_audio =
+            next.eq_ignore_ascii_case("audio") || next.eq_ignore_ascii_case("audio only");
+        if is_audio {
+            self.video_dimensions = None;
+        }
+        let mpv_for_quality = self.mpv.as_ref().map(Arc::clone);
+        if let Some(mpv) = mpv_for_quality {
+            if self.is_youtube && self.current_file.is_some() {
+                let playback_time = mpv
+                    .get_property_json("time-pos")
+                    .ok()
+                    .and_then(|v| v.as_f64())
+                    .filter(|t| t.is_finite() && *t > 0.0)
+                    .unwrap_or(self.ui.current_secs);
+
+                let was_paused = !self.ui.playing;
+                let saved_aid = self.current_aid;
+                let saved_sid = self.current_sid;
+                let saved_sub_vis = self.sub_visible;
+                let saved_ab = self.ui.ab_loop;
+
+                self.pot_wait_deadline = None;
+                self.pending_pot_mpv_load = None;
+                self.playback_session_id = self.playback_session_id.saturating_add(1);
+                let session_id = self.playback_session_id;
+                if let Some((_, ref mut probe_sess, _, _)) = self.youtube_probe_deadline {
+                    *probe_sess = session_id;
+                }
+                self.youtube_quality_switch_in_flight = true;
+                self.youtube_quality_switch_fallback_tried = false;
+                self.youtube_quality_switch_time = playback_time;
+                self.youtube_quality_switch_deadline =
+                    Some(Instant::now() + Duration::from_secs(15));
+                self.youtube_quality_switch_restore =
+                    Some((session_id, was_paused, saved_ab));
+                self.pending_quality_restore_tracks =
+                    Some((session_id, saved_aid, saved_sid, saved_sub_vis));
+                self.pending_youtube_quality = Some((session_id, next));
+
+                let _ = mpv.set_property_string("ytdl-format", &fmt);
+                if let Some(target_url) = self.current_file.clone() {
+                    self.begin_loading();
+                    let mpv_clone = Arc::clone(&mpv);
+                    let tx = self.async_tx.clone();
+                    let seq = self.latest_mpv_load_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                    let latest = Arc::clone(&self.latest_mpv_load_seq);
+                    self.rt.spawn(async move {
+                        if latest.load(Ordering::Acquire) != seq {
+                            return;
+                        }
+                        if let Err(err) = mpv_clone
+                            .load_file_at(&target_url, (playback_time > 0.5).then_some(playback_time))
+                            .await
+                        {
+                            if latest.load(Ordering::Acquire) == seq {
+                                let _ = tx.send(BridgeAsyncMsg::YoutubeQualitySwitchFailed {
+                                    session_id,
+                                    error: format!("Failed to reload stream: {err}"),
+                                });
+                            }
+                        }
+                    });
+                }
+            } else {
+                self.current_youtube_quality = next.clone();
+                self.ui.youtube_quality_label =
+                    hybrid_core::network::map_quality_label(&next).to_string();
+                let _ = mpv.set_property_string("ytdl-format", &fmt);
+            }
+        } else {
+            self.current_youtube_quality = next.clone();
+            self.ui.youtube_quality_label =
+                hybrid_core::network::map_quality_label(&next).to_string();
+        }
     }
 
     pub fn cycle_eq_preset(&mut self) {
@@ -3861,6 +4882,7 @@ impl MediaBridge {
         self.active_youtube_playlist_url = None;
         self.youtube_playlist_request_id = self.youtube_playlist_request_id.wrapping_add(1);
         self.ui.welcome_active = true;
+        self.ui.is_audio_only = false;
         self.ui.is_live_stream = false;
         self.ui.audio_delay_secs = 0.0;
         self.ui.current_secs = 0.0;
@@ -3878,13 +4900,17 @@ impl MediaBridge {
         self.ui.audio_tracks.clear();
         self.ui.subtitle_tracks.clear();
         self.ui.is_youtube = false;
+        self.ui.youtube_qualities_loading = false;
         self.ui.youtube_quality_label = "Auto".to_string();
+        self.pending_youtube_quality = None;
         self.ui.carousel_mode = CarouselMode::Hidden;
         self.ui.stats_overlay.resolution.clear();
         self.ui.stats_overlay.bitrate.clear();
         self.ui.stats_overlay.fps.clear();
         self.ui.stats_overlay.codec.clear();
         self.ui.stats_overlay.hwdec.clear();
+        self.vo_dropped_frames = 0;
+        self.decoder_dropped_frames = 0;
         self.ui.stats_overlay.dropped_frames = 0;
         self.ui.stats_overlay.cache_secs = 0.0;
         self.current_file = None;
@@ -3899,6 +4925,21 @@ impl MediaBridge {
         self.is_youtube = false;
         self.youtube_heights.clear();
         self.current_youtube_quality = "auto".to_string();
+        self.youtube_quality_switch_in_flight = false;
+        self.youtube_quality_switch_fallback_tried = false;
+        self.youtube_quality_switch_time = 0.0;
+        self.youtube_quality_switch_deadline = None;
+        self.youtube_quality_switch_restore = None;
+        self.pending_quality_restore_tracks = None;
+        self.youtube_title_resolved = false;
+        self.youtube_probe_deadline = None;
+        self.pending_pot_mpv_load = None;
+        self.pot_wait_deadline = None;
+        self.yt_retry_deadline = None;
+        self.yt_auto_retry_used = false;
+        self.yt_use_fallback_extractor = false;
+        self.yt_retry_in_progress = false;
+        self.ui.youtube_quality_options = self.youtube_quality_options();
         self.single_screenshot_stack.clear();
         self.deleted_screenshot_stack.clear();
         self.session_screenshots.clear();
@@ -3914,6 +4955,7 @@ impl MediaBridge {
     pub fn stop_playlist_playback(&mut self) {
         self.cancel_clip_recording(false);
         self.playback_session_id = self.playback_session_id.saturating_add(1);
+        self.latest_mpv_load_seq.fetch_add(1, Ordering::AcqRel);
         self.pending_resume_seek = None;
         self.last_skip_at = None;
         if let Some(mpv) = &self.mpv {
@@ -3927,8 +4969,11 @@ impl MediaBridge {
     pub fn reset_to_idle_state(&mut self) {
         self.cancel_clip_recording(false);
         self.playback_session_id = self.playback_session_id.saturating_add(1);
+        self.latest_mpv_load_seq.fetch_add(1, Ordering::AcqRel);
         self.pending_resume_seek = None;
         self.last_skip_at = None;
+        self.youtube_quality_switch_in_flight = false;
+        self.youtube_quality_switch_fallback_tried = false;
         self.clear_playback_ui_state("Hybrid Player");
     }
 
@@ -3936,8 +4981,11 @@ impl MediaBridge {
         self.save_current_resume_position();
         self.cancel_clip_recording(true);
         self.playback_session_id = self.playback_session_id.saturating_add(1);
+        self.latest_mpv_load_seq.fetch_add(1, Ordering::AcqRel);
         self.pending_resume_seek = None;
         self.last_skip_at = None;
+        self.youtube_quality_switch_in_flight = false;
+        self.youtube_quality_switch_fallback_tried = false;
         if let Some(mpv) = &self.mpv {
             let _ = mpv.clear_ab_loop();
             let _ = mpv.stop();
@@ -3997,11 +5045,14 @@ impl MediaBridge {
         }
         let clamped = norm.clamp(0.0, 1.0);
         if self.ui.duration_secs > 0.0 {
-            self.ui.current_secs = clamped * self.ui.duration_secs;
+            let target = clamped * self.ui.duration_secs;
+            self.ui.current_secs = target;
+            self.pending_seek = Some((target, Instant::now() + Duration::from_millis(50)));
         }
     }
 
     pub fn seek_normalized(&mut self, norm: f64) {
+        self.pending_seek = None;
         if self.ui.is_live_stream {
             return;
         }
@@ -4059,7 +5110,7 @@ impl MediaBridge {
         }
         let norm = (clamped as f64) / 100.0;
         self.db.preferences.set("volume", &json!(norm));
-        self.save_db();
+        self.db_save_deadline = Some(Instant::now() + Duration::from_millis(120));
     }
 
     pub fn toggle_mute(&mut self) {
@@ -4103,10 +5154,24 @@ impl MediaBridge {
 
     pub fn toggle_dropdown(&mut self, kind: DropdownKind) {
         self.ui.active_color_picker = None;
+        self.ui.dropdown_scroll_y = 0.0;
+        let opening = self.ui.active_dropdown != Some(kind);
         if kind == DropdownKind::YoutubeQuality {
+            if opening
+                && self.is_youtube
+                && self.youtube_heights.is_empty()
+                && !self.ui.youtube_qualities_loading
+            {
+                self.youtube_probe_deadline = None;
+                if let Some(url) = self.current_file.clone() {
+                    if let Some(vid) = extract_youtube_id(&url) {
+                        self.fetch_youtube_info_async(vid, url);
+                    }
+                }
+            }
             self.ui.youtube_quality_options = self.youtube_quality_options();
         }
-        if self.ui.active_dropdown == Some(kind) {
+        if !opening {
             self.ui.active_dropdown = None;
         } else {
             self.ui.active_dropdown = Some(kind);
@@ -4183,7 +5248,11 @@ impl MediaBridge {
                 }
             }
             DropdownKind::YoutubeQuality => {
-                let options = self.youtube_quality_options();
+                let options = if !self.ui.youtube_quality_options.is_empty() {
+                    self.ui.youtube_quality_options.clone()
+                } else {
+                    self.youtube_quality_options()
+                };
                 if let Some(q) = options.get(idx).cloned() {
                     self.apply_youtube_quality(&q);
                 }
@@ -5005,20 +6074,30 @@ impl MediaBridge {
         self.save_db();
     }
 
-    pub fn check_ytdlp_update_async(&mut self) {
+    pub fn check_ytdlp_update_async(&mut self, force: bool) {
+        if self.ui.ytdlp_checking || self.ui.ytdlp_updating {
+            return;
+        }
         let bin = self.resolve_ytdlp_bin();
+        self.ui.ytdlp_checking = true;
         self.ui.ytdlp_status_text = "Checking for updates...".to_string();
         let cache = Arc::clone(&self.release_cache);
         let tx = self.async_tx.clone();
         self.rt.spawn(async move {
-            let res = Ok(check_for_ytdlp_update(bin.as_deref(), Some(&cache), false).await);
+            let res = Ok(check_for_ytdlp_update(bin.as_deref(), Some(&cache), force).await);
             let _ = tx.send(BridgeAsyncMsg::YtdlpUpdateChecked(res));
         });
     }
 
     pub fn perform_ytdlp_update_async(&mut self) {
+        if self.ui.ytdlp_updating {
+            return;
+        }
         let target_dir = self.user_data_dir.join("bin");
         let _ = std::fs::create_dir_all(&target_dir);
+        let current_bin = self.resolve_ytdlp_bin();
+        let cache = Arc::clone(&self.release_cache);
+        self.ui.ytdlp_updating = true;
         for t in &mut self.ui.toasts {
             if t.kind == ToastKind::UpdateAvailable {
                 t.downloading = true;
@@ -5027,26 +6106,37 @@ impl MediaBridge {
         self.ui.ytdlp_status_text = "Downloading yt-dlp update...".to_string();
         let tx = self.async_tx.clone();
         self.rt.spawn(async move {
-            let res = download_ytdlp_update(&target_dir, None, None)
-                .await
-                .map(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("yt-dlp.exe")
-                        .to_string()
-                })
-                .map_err(|e| e.to_string());
+            let bin_ref = current_bin.unwrap_or_default();
+            let upd = run_ytdlp_self_update(&bin_ref, &target_dir, Some(&cache)).await;
+            let res = if upd.success {
+                Ok(upd.new_version.unwrap_or_else(|| "latest".to_string()))
+            } else {
+                Err(upd.error.unwrap_or_else(|| "yt-dlp update failed".to_string()))
+            };
             let _ = tx.send(BridgeAsyncMsg::YtdlpUpdateInstalled(res));
         });
     }
 
     pub fn start_youtube_sign_in(&mut self, switch_account: bool) {
+        self.start_youtube_sign_in_with_browser(switch_account, find_installed_chromium_browser());
+    }
+
+    pub(crate) fn start_youtube_sign_in_with_browser(
+        &mut self,
+        switch_account: bool,
+        browser: Option<ChromiumInstall>,
+    ) {
         if self.auth_controller.is_some() {
             return;
         }
-        let browser_name = find_installed_chromium_browser()
-            .map(|b| b.browser.display_name().to_string())
-            .unwrap_or_else(|| "Google Chrome".to_string());
+        let Some(install) = browser else {
+            self.push_toast(
+                ToastKind::Error,
+                "Google Chrome or Microsoft Edge is required to sign in to YouTube.",
+            );
+            return;
+        };
+        let browser_name = install.browser.display_name().to_string();
 
         let controller = Arc::new(CompanionAuthController::new());
         let handle = controller.handle();
@@ -5069,6 +6159,7 @@ impl MediaBridge {
         }
 
         self.auth_controller = Some(Arc::clone(&controller));
+        self.ui.youtube_auth_in_flight = true;
         let user_data = self.user_data_dir.clone();
         let tx = self.async_tx.clone();
 
@@ -5113,7 +6204,7 @@ impl MediaBridge {
                 }
             });
 
-            let res = run_option_a_sign_in(&user_data, &controller)
+            let res = run_option_a_sign_in_with_options(&user_data, &controller, switch_account)
                 .await
                 .map(|st| st.logged_in)
                 .map_err(|e| e.to_string());
@@ -5125,15 +6216,18 @@ impl MediaBridge {
     pub fn sign_out_youtube(&mut self) {
         let _ = sign_out_youtube_in_dir(&self.user_data_dir);
         self.refresh_youtube_cookie_state();
-        if let Some(mpv) = &self.mpv {
-            let _ = mpv.refresh_ytdl_options("", None);
-        }
+        self.youtube_cache.clear();
+        self.refresh_mpv_ytdl_options();
         self.push_toast(ToastKind::Info, "Signed out of YouTube");
     }
 
     /// Option B fallback (`youtube-auth.js:1326-1443`): extract YouTube/Google cookies from
     /// installed Chromium CDP or Firefox/yt-dlp supported browsers into `cookies.txt`.
     pub fn import_youtube_browser_cookies(&mut self) {
+        if self.ui.youtube_import_in_flight {
+            return;
+        }
+        self.ui.youtube_import_in_flight = true;
         self.push_toast(ToastKind::Info, "Importing YouTube cookies from browser...");
         let user_data = self.user_data_dir.clone();
         let ytdlp_bin = self.resolve_ytdlp_bin();
@@ -5175,9 +6269,8 @@ impl MediaBridge {
             return;
         }
         self.refresh_youtube_cookie_state();
-        if let Some(mpv) = &self.mpv {
-            let _ = mpv.refresh_ytdl_options("", Some(dest.as_path()));
-        }
+        self.youtube_cache.clear();
+        self.refresh_mpv_ytdl_options();
         self.push_toast(ToastKind::Info, "Imported YouTube cookies.txt");
     }
 
@@ -5591,25 +6684,51 @@ pub fn normalize_network_media_url(raw: &str) -> Option<String> {
     Some(format!("{scheme_lower}://{rest}"))
 }
 
+#[allow(dead_code)]
 fn build_ytdl_format(
     selected: &str,
     stream_url: Option<&str>,
     video_dimensions: Option<(u32, u32)>,
 ) -> String {
-    if selected.eq_ignore_ascii_case("audio") {
+    build_ytdl_format_with_hdr(selected, stream_url, video_dimensions, false)
+}
+
+fn build_ytdl_format_with_hdr(
+    selected: &str,
+    stream_url: Option<&str>,
+    video_dimensions: Option<(u32, u32)>,
+    hdr_output: bool,
+) -> String {
+    let trimmed = selected.trim();
+    if trimmed.eq_ignore_ascii_case("audio") || trimmed.eq_ignore_ascii_case("audio only") {
         return "bestaudio/best".to_string();
     }
-    if let Some(h) = selected.parse::<u32>().ok().or_else(|| {
-        selected
-            .strip_suffix('p')
-            .and_then(|digits| digits.parse::<u32>().ok())
-    }) {
-        let is_shorts = stream_url.is_some_and(|u| u.contains("/shorts/"))
+    let token = trimmed.split_whitespace().next().unwrap_or(trimmed);
+    let height_opt = if token.eq_ignore_ascii_case("4k") {
+        Some(2160)
+    } else if token.eq_ignore_ascii_case("8k") {
+        Some(4320)
+    } else {
+        token.parse::<u32>().ok().or_else(|| {
+            token
+                .strip_suffix(['p', 'P'])
+                .and_then(|digits| digits.parse::<u32>().ok())
+        })
+    };
+    let dr_filter = if hdr_output {
+        "[dynamic_range][dynamic_range!=SDR]"
+    } else {
+        "[dynamic_range?=SDR]"
+    };
+    if let Some(h) = height_opt {
+        let is_shorts = stream_url.is_some_and(|u| u.contains("/shorts/") || u.contains("/shorts"))
             || video_dimensions.is_some_and(|(w, vh)| w > 0 && vh > w);
         let dim = if is_shorts { "width" } else { "height" };
-        format!("bestvideo[{dim}<=?{h}]+bestaudio/best")
+        format!(
+            "bestvideo[{dim}<=?{h}]{dr_filter}+bestaudio/bestvideo[{dim}<=?{h}]+bestaudio/best[{dim}<=?{h}]/best"
+        )
     } else {
-        "bestvideo+bestaudio/best".to_string()
+        format!("bestvideo{dr_filter}+bestaudio/bestvideo+bestaudio/best")
     }
 }
 
@@ -5680,7 +6799,15 @@ mod tests {
                 Some("https://www.youtube.com/watch?v=abc"),
                 Some((1920, 1080))
             ),
-            "bestvideo+bestaudio/best"
+            "bestvideo[dynamic_range?=SDR]+bestaudio/bestvideo+bestaudio/best"
+        );
+        assert_eq!(
+            build_ytdl_format(
+                "",
+                Some("https://www.youtube.com/watch?v=abc"),
+                Some((1920, 1080))
+            ),
+            "bestvideo[dynamic_range?=SDR]+bestaudio/bestvideo+bestaudio/best"
         );
         assert_eq!(
             build_ytdl_format(
@@ -5692,15 +6819,39 @@ mod tests {
         );
         assert_eq!(
             build_ytdl_format(
+                "audio only",
+                Some("https://www.youtube.com/watch?v=abc"),
+                Some((1920, 1080))
+            ),
+            "bestaudio/best"
+        );
+        assert_eq!(
+            build_ytdl_format(
                 "720p",
                 Some("https://www.youtube.com/watch?v=abc"),
                 Some((1920, 1080))
             ),
-            "bestvideo[height<=?720]+bestaudio/best"
+            "bestvideo[height<=?720][dynamic_range?=SDR]+bestaudio/bestvideo[height<=?720]+bestaudio/best[height<=?720]/best"
+        );
+        assert_eq!(
+            build_ytdl_format(
+                "4k",
+                Some("https://www.youtube.com/watch?v=abc"),
+                Some((3840, 2160))
+            ),
+            "bestvideo[height<=?2160][dynamic_range?=SDR]+bestaudio/bestvideo[height<=?2160]+bestaudio/best[height<=?2160]/best"
+        );
+        assert_eq!(
+            build_ytdl_format(
+                "8k",
+                Some("https://www.youtube.com/watch?v=abc"),
+                Some((7680, 4320))
+            ),
+            "bestvideo[height<=?4320][dynamic_range?=SDR]+bestaudio/bestvideo[height<=?4320]+bestaudio/best[height<=?4320]/best"
         );
         assert_eq!(
             build_ytdl_format("1080p", Some("https://www.youtube.com/shorts/xyz"), None),
-            "bestvideo[width<=?1080]+bestaudio/best"
+            "bestvideo[width<=?1080][dynamic_range?=SDR]+bestaudio/bestvideo[width<=?1080]+bestaudio/best[width<=?1080]/best"
         );
         assert_eq!(
             build_ytdl_format(
@@ -5708,7 +6859,52 @@ mod tests {
                 Some("https://www.youtube.com/watch?v=abc"),
                 Some((1080, 1920))
             ),
-            "bestvideo[width<=?720]+bestaudio/best"
+            "bestvideo[width<=?720][dynamic_range?=SDR]+bestaudio/bestvideo[width<=?720]+bestaudio/best[width<=?720]/best"
+        );
+        assert_eq!(
+            build_ytdl_format(
+                "1440p (HD)",
+                Some("https://www.youtube.com/watch?v=abc"),
+                Some((2560, 1440))
+            ),
+            "bestvideo[height<=?1440][dynamic_range?=SDR]+bestaudio/bestvideo[height<=?1440]+bestaudio/best[height<=?1440]/best"
+        );
+        assert_eq!(
+            build_ytdl_format(
+                "4K (UHD)",
+                Some("https://www.youtube.com/watch?v=abc"),
+                Some((3840, 2160))
+            ),
+            "bestvideo[height<=?2160][dynamic_range?=SDR]+bestaudio/bestvideo[height<=?2160]+bestaudio/best[height<=?2160]/best"
+        );
+        assert_eq!(
+            build_ytdl_format(
+                "8K (UHD)",
+                Some("https://www.youtube.com/watch?v=abc"),
+                Some((7680, 4320))
+            ),
+            "bestvideo[height<=?4320][dynamic_range?=SDR]+bestaudio/bestvideo[height<=?4320]+bestaudio/best[height<=?4320]/best"
+        );
+        assert_eq!(
+            build_ytdl_format_with_hdr(
+                "4k",
+                Some("https://www.youtube.com/watch?v=abc"),
+                Some((3840, 2160)),
+                true
+            ),
+            "bestvideo[height<=?2160][dynamic_range][dynamic_range!=SDR]+bestaudio/bestvideo[height<=?2160]+bestaudio/best[height<=?2160]/best"
+        );
+        assert_eq!(
+            build_ytdl_format_with_hdr("auto", Some("https://www.youtube.com/watch?v=abc"), None, false),
+            "bestvideo[dynamic_range?=SDR]+bestaudio/bestvideo+bestaudio/best"
+        );
+        assert_eq!(
+            build_ytdl_format_with_hdr("auto", Some("https://www.youtube.com/watch?v=abc"), None, true),
+            "bestvideo[dynamic_range][dynamic_range!=SDR]+bestaudio/bestvideo+bestaudio/best"
+        );
+        assert_eq!(
+            build_ytdl_format_with_hdr("audio", Some("https://www.youtube.com/watch?v=abc"), None, true),
+            "bestaudio/best"
         );
     }
 
@@ -5924,6 +7120,686 @@ mod tests {
         });
         assert!(bridge.ui.hover_thumb_has_frame);
         assert_eq!(bridge.ui.anim.hover_thumb_t, 0.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn youtube_quality_options_parity_and_lock_handling() {
+        let rt = Arc::new(Runtime::new().unwrap());
+        let dir = std::env::temp_dir().join(format!(
+            "hybrid-yt-quality-test-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut bridge = MediaBridge::new(dir.clone(), rt);
+
+        // 1. Electron order parity: auto, audio, then heights
+        bridge.youtube_heights = vec![2160, 1440, 1080, 720];
+        let opts = bridge.youtube_quality_options();
+        assert_eq!(opts, vec!["auto", "audio", "2160", "1440", "1080", "720"]);
+
+        // 2. Load lock: in-flight quality switch blocks concurrent switch requests
+        bridge.is_youtube = true;
+        bridge.current_file = Some("https://www.youtube.com/watch?v=test".into());
+        bridge.current_youtube_quality = "1080".into();
+        bridge.youtube_quality_switch_in_flight = true;
+        let prev_session = bridge.playback_session_id;
+
+        bridge.apply_youtube_quality("720");
+        assert_eq!(bridge.playback_session_id, prev_session, "in-flight switch must be guarded by load lock");
+        assert_eq!(bridge.current_youtube_quality, "1080");
+
+        // 3. Stale session error is discarded
+        bridge.handle_async_msg(BridgeAsyncMsg::YoutubeQualitySwitchFailed {
+            session_id: prev_session + 999,
+            error: "network failed".into(),
+        });
+        assert!(bridge.youtube_quality_switch_in_flight, "stale session error must not alter active lock");
+
+        // 4. Same-session failure triggers fallback to Auto when fallback not yet tried
+        bridge.youtube_quality_switch_fallback_tried = false;
+        bridge.handle_async_msg(BridgeAsyncMsg::YoutubeQualitySwitchFailed {
+            session_id: prev_session,
+            error: "format unavailable".into(),
+        });
+        assert!(bridge.youtube_quality_switch_fallback_tried);
+        assert_eq!(bridge.current_youtube_quality, "auto");
+        assert_eq!(bridge.ui.youtube_quality_label, "Auto");
+
+        // 5. Subsequent failure after fallback releases lock and resets
+        bridge.handle_async_msg(BridgeAsyncMsg::YoutubeQualitySwitchFailed {
+            session_id: bridge.playback_session_id,
+            error: "auto also failed".into(),
+        });
+        assert!(!bridge.youtube_quality_switch_in_flight);
+        assert!(!bridge.youtube_quality_switch_fallback_tried);
+        assert!(bridge.ui.welcome_active);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_c1_c3_youtube_retry_playlist_pot_cache_and_updater_regressions() {
+        use hybrid_media_services::ytdlp::{YoutubePlaylistEntry, POT_EXTRACTOR_ARGS};
+
+        let rt = Arc::new(Runtime::new().unwrap());
+        let dir = std::env::temp_dir().join(format!(
+            "hybrid-audit-c1-c3-test-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut bridge = MediaBridge::new(dir.clone(), rt);
+
+        // C1-01: ensure_pot_ready_blocking drains startup POT check and preserves POT in startup config
+        bridge.ensure_pot_ready_blocking(Duration::from_millis(500));
+        bridge.ui.youtube_pot_active = true;
+        let cfg = bridge.build_mpv_startup_config(None);
+        assert!(cfg.ytdl_extractor_args.contains(POT_EXTRACTOR_ARGS));
+
+        // C1-02 & C1-03: Persistent EndFileReason::Error uses fallback extractor ONCE and never infinite-loops
+        bridge.open_url_or_path("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+        assert!(bridge.is_youtube);
+        assert!(!bridge.yt_auto_retry_used);
+        assert!(!bridge.yt_use_fallback_extractor);
+
+        // First error -> schedules single auto-retry with fallback extractor
+        bridge.handle_mpv_event(MpvEvent::EndFile {
+            reason: hybrid_mpv_engine::EndFileReason::Error,
+            error: Some("HTTP 403".into()),
+            playlist_entry_id: 0,
+        });
+        assert!(bridge.yt_auto_retry_used);
+        assert!(bridge.yt_use_fallback_extractor);
+        assert!(bridge.yt_retry_deadline.is_some());
+        let fallback_cfg = bridge.build_mpv_startup_config(None);
+        assert!(fallback_cfg.ytdl_extractor_args.contains("player_client="));
+        assert!(fallback_cfg.ytdl_extractor_args.contains(POT_EXTRACTOR_ARGS));
+
+        // Simulate retry timer firing
+        bridge.yt_retry_deadline = Some((
+            Instant::now() - Duration::from_millis(10),
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+        ));
+        let _ = bridge.poll_events();
+        assert!(bridge.yt_auto_retry_used, "auto-retry must NOT reset yt_auto_retry_used");
+        assert!(bridge.yt_use_fallback_extractor);
+
+        // Second error -> must NOT schedule another auto-retry
+        bridge.ui.toasts.clear();
+        bridge.handle_mpv_event(MpvEvent::EndFile {
+            reason: hybrid_mpv_engine::EndFileReason::Error,
+            error: Some("HTTP 403 again".into()),
+            playlist_entry_id: 0,
+        });
+        assert!(bridge.yt_retry_deadline.is_none(), "second error must stop auto-retrying");
+        assert!(
+            bridge.ui.toasts.iter().any(|t| t.kind == ToastKind::Error),
+            "persistent failure must surface manual error toast"
+        );
+
+        // Fresh user open resets both flags back to preferred 4K/8K config
+        bridge.open_url_or_path("https://www.youtube.com/watch?v=BaW_jenozKc");
+        assert!(!bridge.yt_auto_retry_used);
+        assert!(!bridge.yt_use_fallback_extractor);
+
+        // C1-04: /playlist?list=... without v= preserves is_youtube and accepts fetched entries
+        bridge.open_url_or_path("https://www.youtube.com/playlist?list=PLtest123");
+        assert!(bridge.is_youtube, "/playlist?list= must keep is_youtube = true");
+        assert!(bridge.ui.is_youtube, "#btnYoutubeQuality must remain visible for playlist URL");
+        let req_id = bridge.youtube_playlist_request_id;
+        bridge.handle_async_msg(BridgeAsyncMsg::YoutubePlaylistReady {
+            request_id: req_id,
+            source_url: "https://www.youtube.com/playlist?list=PLtest123".into(),
+            entries: vec![
+                YoutubePlaylistEntry {
+                    id: "dQw4w9WgXcQ".into(),
+                    url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+                    title: Some("Track One".into()),
+                    duration: Some(120.0),
+                },
+                YoutubePlaylistEntry {
+                    id: "BaW_jenozKc".into(),
+                    url: "https://www.youtube.com/watch?v=BaW_jenozKc".into(),
+                    title: Some("Track Two".into()),
+                    duration: Some(60.0),
+                },
+            ],
+        });
+        assert_eq!(bridge.playlist.items.len(), 2, "playlist entries must not be dropped");
+        assert_eq!(
+            bridge.current_file.as_deref(),
+            Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+        );
+
+        // [H-1] & [H-2]: initial probe is deferred 3.5s until dropdown opens (or timer elapses)
+        assert!(bridge.youtube_probe_deadline.is_some(), "initial YouTube probe must be deferred 3.5s");
+        assert!(!bridge.ui.youtube_qualities_loading);
+        bridge.toggle_dropdown(DropdownKind::YoutubeQuality);
+        assert!(bridge.youtube_probe_deadline.is_none(), "opening quality dropdown cancels pending timer");
+
+        // C3-01: Stale YoutubeInfoReady ignored; valid YoutubeInfoReady clears loading & validates current quality
+        assert!(bridge.ui.youtube_qualities_loading);
+        assert!(bridge.youtube_quality_options().contains(&"loading...".to_string()));
+        bridge.current_youtube_quality = "2160".into();
+        bridge.ui.youtube_quality_label = "4K".into();
+        bridge.handle_async_msg(BridgeAsyncMsg::YoutubeInfoReady {
+            session_id: bridge.playback_session_id,
+            video_id: "OTHER_VIDEO".into(),
+            used_fallback: false,
+            result: Ok(Box::new(YoutubeVideoInfo {
+                video_id: Some("OTHER_VIDEO".into()),
+                heights: vec![360],
+                title: Some("Stale".into()),
+                uploader: None,
+                duration: None,
+                is_live: false,
+                live_status: None,
+                thumbnail: None,
+                webpage_url: "https://www.youtube.com/watch?v=OTHER_VIDEO".into(),
+                error: None,
+                code: None,
+            })),
+        });
+        assert!(bridge.youtube_heights.is_empty(), "stale video_id must be ignored");
+        bridge.handle_async_msg(BridgeAsyncMsg::YoutubeInfoReady {
+            session_id: bridge.playback_session_id,
+            video_id: "dQw4w9WgXcQ".into(),
+            used_fallback: false,
+            result: Ok(Box::new(YoutubeVideoInfo {
+                video_id: Some("dQw4w9WgXcQ".into()),
+                heights: vec![1080, 720],
+                title: Some("Actual Title".into()),
+                uploader: Some("Channel".into()),
+                duration: Some(120.0),
+                is_live: false,
+                live_status: None,
+                thumbnail: None,
+                webpage_url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+                error: None,
+                code: None,
+            })),
+        });
+        assert!(!bridge.ui.youtube_qualities_loading);
+        assert_eq!(bridge.youtube_heights, vec![1080, 720]);
+        assert_eq!(
+            bridge.current_youtube_quality, "auto",
+            "unavailable 2160 height must reset to auto"
+        );
+        assert!(!bridge.youtube_quality_options().contains(&"loading...".to_string()));
+
+        // C3-01: Cookie changes clear youtube_cache
+        bridge.youtube_cache.insert(
+            "dQw4w9WgXcQ",
+            YoutubeVideoInfo {
+                video_id: Some("dQw4w9WgXcQ".into()),
+                heights: vec![1080],
+                title: None,
+                uploader: None,
+                duration: None,
+                is_live: false,
+                live_status: None,
+                thumbnail: None,
+                webpage_url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+                error: None,
+                code: None,
+            },
+        );
+        bridge.sign_out_youtube();
+        assert!(bridge.youtube_cache.get("dQw4w9WgXcQ").is_none());
+
+        // C1-04: stale YoutubePlaylistReady from an earlier playlist URL must be ignored after opening a standalone video
+        let stale_pl_req = bridge.youtube_playlist_request_id;
+        bridge.active_youtube_playlist_url = Some("https://www.youtube.com/playlist?list=PLold".into());
+        bridge.open_url_or_path("https://www.youtube.com/watch?v=9bZkp7q19f0");
+        assert!(bridge.active_youtube_playlist_url.is_none());
+        bridge.handle_async_msg(BridgeAsyncMsg::YoutubePlaylistReady {
+            request_id: stale_pl_req,
+            source_url: "https://www.youtube.com/playlist?list=PLold".into(),
+            entries: vec![YoutubePlaylistEntry {
+                id: "dQw4w9WgXcQ".into(),
+                url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+                title: Some("Stale Track".into()),
+                duration: Some(120.0),
+            }],
+        });
+        assert_eq!(bridge.playlist.items.len(), 1);
+        assert_eq!(
+            bridge.current_file.as_deref(),
+            Some("https://www.youtube.com/watch?v=9bZkp7q19f0")
+        );
+
+        // C3-02: Updater guard + YtdlpUpdateInstalled clears guard and preserves POT;
+        // late YtdlpUpdateChecked does not clobber active update status text
+        bridge.ui.youtube_pot_active = true;
+        bridge.ui.ytdlp_updating = true;
+        bridge.ui.ytdlp_status_text = "Downloading yt-dlp update...".into();
+        bridge.handle_async_msg(BridgeAsyncMsg::YtdlpUpdateChecked(Err("timeout".into())));
+        assert_eq!(bridge.ui.ytdlp_status_text, "Downloading yt-dlp update...");
+        bridge.handle_async_msg(BridgeAsyncMsg::YtdlpUpdateInstalled(Ok("2025.05.01".into())));
+        assert!(!bridge.ui.ytdlp_updating);
+        assert_eq!(bridge.ui.ytdlp_version, "2025.05.01");
+        assert!(bridge.ui.youtube_pot_active);
+
+        // C3-03: pending_youtube_quality commits only on FileLoaded
+        bridge.current_youtube_quality = "auto".into();
+        bridge.ui.youtube_quality_label = "Auto".into();
+        let sess = bridge.playback_session_id;
+        bridge.pending_youtube_quality = Some((sess, "1080".into()));
+        bridge.handle_mpv_event(MpvEvent::FileLoaded);
+        assert_eq!(bridge.current_youtube_quality, "1080");
+        assert_eq!(bridge.ui.youtube_quality_label, "1080p");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn youtube_audit_regressions_deferred_probe_retry_title_cookies_pot_auth_and_aspect() {
+        let dir = std::env::temp_dir().join(format!(
+            "hybrid_yt_audit_regressions_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let rt = Arc::new(Runtime::new().unwrap());
+        let _ = std::fs::create_dir_all(&dir);
+        let mut bridge = MediaBridge::new(dir.clone(), rt);
+
+        // [H-4]: Cookie resolution uses resolve_yt_dlp_cookies_path and detects authenticated session
+        let cookie_file = hybrid_media_services::youtube_auth::get_cookie_file_path(&dir);
+        std::fs::write(
+            &cookie_file,
+            "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tSAPISID\tabc\n",
+        )
+        .unwrap();
+        bridge.refresh_youtube_cookie_state();
+        assert!(bridge.ui.youtube_signed_in);
+
+        // [H-5]: load_media_item resets quality switch state and defers probe [H-1]
+        bridge.youtube_quality_switch_in_flight = true;
+        bridge.youtube_quality_switch_fallback_tried = true;
+        bridge.youtube_quality_switch_time = 42.0;
+        bridge.open_url_or_path("https://www.youtube.com/watch?v=aqz-KE-bpKQ");
+        assert!(!bridge.youtube_quality_switch_in_flight);
+        assert!(!bridge.youtube_quality_switch_fallback_tried);
+        assert_eq!(bridge.youtube_quality_switch_time, 0.0);
+        assert!(bridge.youtube_probe_deadline.is_some());
+        assert!(!bridge.ui.youtube_qualities_loading);
+
+        // [H-6]: POT init resolves asynchronously without blocking; YoutubePotStatus marks resolved & flushes
+        assert!(!bridge.pot_init_resolved);
+        bridge.pending_pot_mpv_load = Some((bridge.playback_session_id, "https://www.youtube.com/watch?v=aqz-KE-bpKQ".into()));
+        bridge.pot_wait_deadline = Some(Instant::now() + Duration::from_secs(3));
+        bridge.handle_async_msg(BridgeAsyncMsg::YoutubePotStatus {
+            active: true,
+            guard: None,
+        });
+        assert!(bridge.pot_init_resolved);
+        assert!(bridge.ui.youtube_pot_active);
+        assert!(bridge.pending_pot_mpv_load.is_none());
+        assert!(bridge.pot_wait_deadline.is_none());
+
+        // [GUI-2]: Raw URL / watch?v=... / bare ID media-title updates are ignored for YouTube
+        bridge.current_title = Some("Initial".into());
+        for bad in [
+            "watch?v=aqz-KE-bpKQ",
+            "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+            "youtu.be/aqz-KE-bpKQ",
+            "aqz-KE-bpKQ",
+        ] {
+            bridge.handle_mpv_property("media-title", &serde_json::Value::String(bad.into()));
+            assert_eq!(bridge.current_title.as_deref(), Some("Initial"), "rejected fallback title `{bad}`");
+        }
+
+        // [H-8]: YoutubeInfoReady does not reset current_youtube_quality while switch is in flight
+        bridge.current_youtube_quality = "1080".into();
+        bridge.ui.youtube_quality_label = "1080p".into();
+        bridge.youtube_quality_switch_in_flight = true;
+        bridge.handle_async_msg(BridgeAsyncMsg::YoutubeInfoReady {
+            session_id: bridge.playback_session_id,
+            video_id: "aqz-KE-bpKQ".into(),
+            used_fallback: false,
+            result: Ok(Box::new(YoutubeVideoInfo {
+                video_id: Some("aqz-KE-bpKQ".into()),
+                heights: vec![720, 480],
+                title: Some("Big Buck Bunny 60fps 4K".into()),
+                uploader: Some("Blender Foundation".into()),
+                duration: Some(634.0),
+                is_live: false,
+                live_status: None,
+                thumbnail: None,
+                webpage_url: "https://www.youtube.com/watch?v=aqz-KE-bpKQ".into(),
+                error: None,
+                code: None,
+            })),
+        });
+        assert_eq!(bridge.current_youtube_quality, "1080");
+        assert!(bridge.youtube_title_resolved);
+        assert_eq!(bridge.current_title.as_deref(), Some("Big Buck Bunny 60fps 4K"));
+
+        // [GUI-2]: Once resolved via YoutubeInfoReady, mpv media-title cannot clobber title
+        bridge.handle_mpv_property("media-title", &serde_json::Value::String("Something Else".into()));
+        assert_eq!(bridge.current_title.as_deref(), Some("Big Buck Bunny 60fps 4K"));
+
+        // [C-2] & [H-3]: Primary probe failure triggers fallback retry when !used_fallback, and does not loop when used_fallback=true
+        bridge.youtube_quality_switch_in_flight = false;
+        bridge.ui.youtube_qualities_loading = true;
+        bridge.handle_async_msg(BridgeAsyncMsg::YoutubeInfoReady {
+            session_id: bridge.playback_session_id,
+            video_id: "aqz-KE-bpKQ".into(),
+            used_fallback: true,
+            result: Err("fallback failed".into()),
+        });
+        assert!(!bridge.ui.youtube_qualities_loading, "failed fallback probe must stop loading without infinite loop");
+
+        // [M-3]: Ultrawide video aspect ratio > 2.5 is preserved (not clamped at 2.5)
+        bridge.handle_mpv_property(
+            "video-params",
+            &serde_json::json!({ "w": 3840, "h": 1080 }),
+        );
+        assert!(bridge.ui.video_aspect_ratio > 3.5, "aspect ratio {} was clamped", bridge.ui.video_aspect_ratio);
+
+        // [H-7]: Missing Chromium browser shows error toast and does not open companion auth
+        bridge.ui.toasts.clear();
+        bridge.start_youtube_sign_in_with_browser(false, None);
+        assert!(bridge.auth_controller.is_none());
+        assert!(bridge.ui.toasts.iter().any(|t| t.kind == ToastKind::Error));
+
+        // [GUI-1]: First YouTube EndFile::Error keeps player/loading active during retry window
+        bridge.ui.welcome_active = false;
+        bridge.yt_auto_retry_used = false;
+        bridge.handle_mpv_event(MpvEvent::EndFile {
+            reason: hybrid_mpv_engine::EndFileReason::Error,
+            error: Some("Sign in to confirm".into()),
+            playlist_entry_id: 0,
+        });
+        assert!(!bridge.ui.welcome_active);
+        assert!(bridge.ui.loading_visible);
+        assert!(bridge.current_file.is_some());
+        assert!(bridge.yt_retry_deadline.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn youtube_deferred_probe_timer_and_mock_ytdlp_fallback_retry() {
+        let dir = std::env::temp_dir().join(format!(
+            "hybrid_yt_e2e_mock_{}_{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let log_path = dir.join("calls.log");
+        let mock_bin = dir.join("mock-yt-dlp.cmd");
+        let script = format!(
+            "@echo off\r\n\
+             echo %*>>\"{}\"\r\n\
+             echo %* | findstr /C:\"web_embedded\" >nul\r\n\
+             if errorlevel 1 (\r\n\
+               echo ERROR: Sign in to confirm you're not a bot 1>&2\r\n\
+               exit /b 1\r\n\
+             )\r\n\
+             echo %* | findstr /C:\"flat-playlist\" >nul\r\n\
+             if not errorlevel 1 (\r\n\
+               echo {{\"title\":\"Mock PL\",\"entries\":[{{\"id\":\"aqz-KE-bpKQ\",\"title\":\"PL Track 1\",\"duration\":634}}]}}\r\n\
+               exit /b 0\r\n\
+             )\r\n\
+             echo {{\"id\":\"aqz-KE-bpKQ\",\"title\":\"Big Buck Bunny 60fps 4K\",\"uploader\":\"Blender Foundation\",\"duration\":634,\"formats\":[{{\"height\":1080,\"vcodec\":\"avc1\"}},{{\"height\":720,\"vcodec\":\"avc1\"}}]}}\r\n\
+             exit /b 0\r\n",
+            log_path.display()
+        );
+        std::fs::write(&mock_bin, script).unwrap();
+
+        let rt = Arc::new(Runtime::new().unwrap());
+        let mut bridge = MediaBridge::new(dir.clone(), rt);
+        bridge.ytdlp_bin_override = Some(mock_bin);
+
+        // Ensure drain_pot_status_nonblocking clears cache when pot state changes
+        bridge.youtube_cache.insert(
+            "stale",
+            YoutubeVideoInfo {
+                video_id: Some("stale".into()),
+                heights: vec![720],
+                title: None,
+                uploader: None,
+                duration: None,
+                is_live: false,
+                live_status: None,
+                thumbnail: None,
+                webpage_url: "https://www.youtube.com/watch?v=stale".into(),
+                error: None,
+                code: None,
+            },
+        );
+        let _ = bridge.async_tx.send(BridgeAsyncMsg::YoutubePotStatus {
+            active: true,
+            guard: None,
+        });
+        bridge.drain_pot_status_nonblocking();
+        assert!(bridge.pot_init_resolved);
+        assert!(bridge.ui.youtube_pot_active);
+        assert!(bridge.youtube_cache.get("stale").is_none());
+
+        // [GUI-2]: shorts/ and playlist?list= fallback titles are rejected
+        bridge.is_youtube = true;
+        bridge.current_title = Some("Initial".into());
+        for bad in ["shorts/aqz-KE-bpKQ", "playlist?list=PL123"] {
+            bridge.handle_mpv_property("media-title", &serde_json::Value::String(bad.into()));
+            assert_eq!(bridge.current_title.as_deref(), Some("Initial"));
+        }
+
+        // [H-1] & [C-2]/[H-3]: Open playlist + video URL, let 3.5s probe deadline fire via poll_events,
+        // verify primary probe fails and automatically retries with fallback extractor args to completion.
+        bridge.open_url_or_path("https://www.youtube.com/watch?v=aqz-KE-bpKQ&list=PLfallback");
+        assert!(bridge.youtube_probe_deadline.is_some());
+        assert!(!bridge.ui.youtube_qualities_loading);
+
+        // Expire the 3.5s deferred probe deadline and pump poll_events()
+        if let Some((ref mut deadline, _, _, _)) = bridge.youtube_probe_deadline {
+            *deadline = Instant::now() - Duration::from_millis(10);
+        }
+        assert!(bridge.poll_events());
+        assert!(bridge.youtube_probe_deadline.is_none());
+        assert!(bridge.ui.youtube_qualities_loading);
+
+        let wait_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < wait_deadline {
+            let _ = bridge.poll_events();
+            let pl_ready = bridge
+                .playlist
+                .items
+                .first()
+                .is_some_and(|it| it.title == "PL Track 1");
+            if !bridge.ui.youtube_qualities_loading && bridge.youtube_title_resolved && pl_ready {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        assert!(
+            !bridge.ui.youtube_qualities_loading,
+            "fallback probe must finish and clear loading flag"
+        );
+        assert_eq!(bridge.youtube_heights, vec![1080, 720]);
+        assert!(bridge.youtube_title_resolved);
+        assert_eq!(
+            bridge.current_title.as_deref(),
+            Some("Big Buck Bunny 60fps 4K")
+        );
+        assert_eq!(bridge.playlist.items[0].title, "PL Track 1");
+
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        assert!(logged.contains("aqz-KE-bpKQ"));
+        assert!(
+            logged.contains("web_embedded"),
+            "fallback retry must pass web_embedded extractor args, log:\n{logged}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_fixes_yt_f1_f4_f5_f6_and_ux_c1_media_bridge_regressions() {
+        let rt = Arc::new(Runtime::new().unwrap());
+        let dir = std::env::temp_dir().join(format!(
+            "hybrid-audit-bridge-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let mut bridge = MediaBridge::new(dir.clone(), rt);
+
+        // YT-F1: parse_track_list sets is_audio_only explicitly both true and false, and load_media_item/clear resets it
+        bridge.parse_track_list(&serde_json::json!([
+            { "id": 1, "type": "audio", "selected": true },
+            { "id": 2, "type": "video", "albumart": true, "selected": true }
+        ]));
+        assert!(bridge.ui.is_audio_only, "audio + albumart must be audio-only");
+        bridge.parse_track_list(&serde_json::json!([
+            { "id": 1, "type": "audio", "selected": true },
+            { "id": 2, "type": "video", "albumart": false, "selected": true }
+        ]));
+        assert!(!bridge.ui.is_audio_only, "subsequent real video track must clear is_audio_only");
+
+        bridge.ui.is_audio_only = true;
+        bridge.open_url_or_path("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+        assert!(!bridge.ui.is_audio_only, "loading a new item must reset is_audio_only");
+        bridge.ui.is_audio_only = true;
+        bridge.clear_playback_ui_state("Hybrid Player");
+        assert!(!bridge.ui.is_audio_only, "clear_playback_ui_state must reset is_audio_only");
+
+        // YT-F4: Auto-retry preserves playlist & resets fallback flags on switching to next playlist track
+        bridge.playlist.clear();
+        bridge.playlist.add_item(PlaylistItem::from_path("https://www.youtube.com/watch?v=dQw4w9WgXcQ", true));
+        bridge.playlist.add_item(PlaylistItem::from_path("https://www.youtube.com/watch?v=BaW_jenozKc", true));
+        bridge.play_playlist_index(0);
+        assert_eq!(bridge.playlist.items.len(), 2);
+        bridge.ui.welcome_active = false;
+        bridge.yt_auto_retry_used = false;
+        bridge.handle_mpv_event(MpvEvent::EndFile {
+            reason: hybrid_mpv_engine::EndFileReason::Error,
+            error: Some("Sign in to confirm".into()),
+            playlist_entry_id: 0,
+        });
+        assert!(bridge.yt_auto_retry_used);
+        assert!(bridge.yt_use_fallback_extractor);
+        if let Some((ref mut dl, _)) = bridge.yt_retry_deadline {
+            *dl = Instant::now() - Duration::from_millis(10);
+        }
+        assert!(bridge.poll_events());
+        assert_eq!(bridge.playlist.items.len(), 2, "auto-retry must NOT wipe active playlist");
+        assert!(bridge.yt_auto_retry_used, "active retry preserves yt_auto_retry_used during reload");
+        assert!(bridge.yt_use_fallback_extractor, "active retry preserves fallback extractor during reload");
+        // Advancing to track 1 resets retry/fallback budget cleanly
+        bridge.play_playlist_index(1);
+        assert!(!bridge.yt_auto_retry_used, "next playlist track must reset yt_auto_retry_used");
+        assert!(!bridge.yt_use_fallback_extractor, "next playlist track must reset yt_use_fallback_extractor");
+
+        // YT-F5: YoutubeInfoReady ignores stale playback_session_id even for the SAME video_id
+        bridge.youtube_heights.clear();
+        let stale_sess = bridge.playback_session_id.saturating_sub(1);
+        bridge.handle_async_msg(BridgeAsyncMsg::YoutubeInfoReady {
+            session_id: stale_sess,
+            video_id: "BaW_jenozKc".into(),
+            used_fallback: false,
+            result: Ok(Box::new(YoutubeVideoInfo {
+                video_id: Some("BaW_jenozKc".into()),
+                heights: vec![360],
+                title: Some("Stale Session Same ID".into()),
+                uploader: None,
+                duration: None,
+                is_live: false,
+                live_status: None,
+                thumbnail: None,
+                webpage_url: "https://www.youtube.com/watch?v=BaW_jenozKc".into(),
+                error: None,
+                code: None,
+            })),
+        });
+        assert!(bridge.youtube_heights.is_empty(), "stale playback_session_id must be ignored even for same video_id");
+
+        // YT-F5: quality switch failsafe deadline unlocks stuck youtube_quality_switch_in_flight
+        bridge.youtube_quality_switch_in_flight = true;
+        bridge.youtube_quality_switch_deadline = Some(Instant::now() - Duration::from_millis(10));
+        assert!(bridge.poll_events());
+        assert!(!bridge.youtube_quality_switch_in_flight);
+
+        // YT-F6: ytdl:// YouTube URL recognized as YouTube
+        bridge.open_url_or_path("ytdl://dQw4w9WgXcQ");
+        assert!(bridge.is_youtube);
+        assert!(bridge.ui.is_youtube);
+
+        // YT-F6: ToastKind::UpdateAvailable deduplicated cleanly
+        bridge.ui.toasts.clear();
+        bridge.handle_async_msg(BridgeAsyncMsg::YtdlpBackgroundUpdateChecked(UpdateCheckResult {
+            has_update: true,
+            current_version: Some("2025.01.01".into()),
+            latest_version: Some("2025.03.31".into()),
+            error: None,
+        }));
+        bridge.handle_async_msg(BridgeAsyncMsg::YtdlpUpdateChecked(Ok(UpdateCheckResult {
+            has_update: true,
+            current_version: Some("2025.01.01".into()),
+            latest_version: Some("2025.03.31".into()),
+            error: None,
+        })));
+        let update_toasts = bridge
+            .ui
+            .toasts
+            .iter()
+            .filter(|t| t.kind == ToastKind::UpdateAvailable)
+            .count();
+        assert_eq!(update_toasts, 1, "UpdateAvailable toast must be deduplicated");
+
+        // UX-C1: switching to "audio" clears video_dimensions
+        bridge.video_dimensions = Some((1920, 1080));
+        bridge.apply_youtube_quality("audio");
+        assert!(bridge.video_dimensions.is_none());
+
+        // YT-F6: frame-drop-count=5 followed by decoder-frame-drop-count=0 does not clobber dropped_frames
+        bridge.handle_mpv_property("frame-drop-count", &serde_json::json!(5));
+        bridge.handle_mpv_property("decoder-frame-drop-count", &serde_json::json!(0));
+        assert_eq!(bridge.ui.stats_overlay.dropped_frames, 5);
+        bridge.handle_mpv_property("decoder-frame-drop-count", &serde_json::json!(2));
+        assert_eq!(bridge.ui.stats_overlay.dropped_frames, 7);
+
+        // YT-F5: standalone /playlist?list= clears prior current_file and loads entry 0 on YoutubePlaylistReady
+        // even when entry 0 matches the previously playing video URL
+        let mock_yt = dir.join("mock-yt-pl.cmd");
+        std::fs::write(&mock_yt, "@echo off\r\necho {}\r\n").unwrap();
+        bridge.ytdlp_bin_override = Some(mock_yt);
+        bridge.open_url_or_path("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+        assert_eq!(
+            bridge.current_file.as_deref(),
+            Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+        );
+        let prev_sess = bridge.playback_session_id;
+        bridge.open_url_or_path("https://www.youtube.com/playlist?list=PLstandalone123");
+        assert!(
+            bridge.current_file.is_none(),
+            "standalone playlist startup must clear prior current_file while fetching"
+        );
+        assert!(bridge.playback_session_id > prev_sess);
+        let req_id = bridge.youtube_playlist_request_id;
+        bridge.handle_async_msg(BridgeAsyncMsg::YoutubePlaylistReady {
+            request_id: req_id,
+            source_url: "https://www.youtube.com/playlist?list=PLstandalone123".into(),
+            entries: vec![hybrid_media_services::ytdlp::YoutubePlaylistEntry {
+                id: "dQw4w9WgXcQ".into(),
+                url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+                title: Some("Entry 0".into()),
+                duration: Some(212.0),
+            }],
+        });
+        assert_eq!(
+            bridge.current_file.as_deref(),
+            Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            "YoutubePlaylistReady must load entry 0 even if it matched the prior file"
+        );
+        assert_eq!(bridge.current_title.as_deref(), Some("Entry 0"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

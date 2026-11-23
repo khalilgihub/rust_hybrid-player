@@ -1,6 +1,8 @@
 struct GlassGlobals {
     // xy = viewport_size (pixels), z = time (seconds), w = unused
     viewport_time: vec4<f32>,
+    // x = output_mode (0=SDR, 1=scRGB linear, 2=HDR10 PQ), y = sdr_white_nits
+    hdr_params: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -174,7 +176,14 @@ fn sample_blur_pyramid(uv: vec2<f32>, blur_px: f32, saturation: f32) -> vec3<f32
     }
 
     let lum = dot(col, vec3<f32>(0.2126, 0.7152, 0.0722));
-    return clamp(mix(vec3<f32>(lum), col, saturation), vec3<f32>(0.0), vec3<f32>(1.0));
+    let saturated = mix(vec3<f32>(lum), col, saturation);
+    let is_scrgb_video = u_glass.hdr_params.z > 0.5
+        && u_glass.hdr_params.x > 0.5
+        && u_glass.hdr_params.x < 1.5;
+    if (is_scrgb_video) {
+        return max(saturated, vec3<f32>(0.0));
+    }
+    return clamp(saturated, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn linear_gradient_t(local_px: vec2<f32>, half_size: vec2<f32>, angle_deg: f32) -> f32 {
@@ -202,6 +211,48 @@ fn eval_gradient_3(c0: vec4<f32>, c1: vec4<f32>, c2: vec4<f32>, t: f32) -> vec4<
         return mix_premultiplied(c0, c1, t * 2.0);
     }
     return mix_premultiplied(c1, c2, (t - 0.5) * 2.0);
+}
+
+fn glass_srgb_to_linear_ch(c: f32) -> f32 {
+    if (c <= 0.04045) {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn glass_linear_to_pq_ch(l_in: f32) -> f32 {
+    let l = clamp(l_in, 0.0, 1.0);
+    let m1 = 0.1593017578125;
+    let m2 = 78.84375;
+    let c1 = 0.8359375;
+    let c2 = 18.8515625;
+    let c3 = 18.6875;
+    let lp = pow(l, m1);
+    return pow((c1 + c2 * lp) / (1.0 + c3 * lp), m2);
+}
+
+fn glass_encode_srgb_output(srgb: vec3<f32>, mode: f32, sdr_white_nits: f32) -> vec3<f32> {
+    if (mode < 0.5) {
+        return srgb;
+    }
+    let lin709 = vec3<f32>(
+        glass_srgb_to_linear_ch(max(srgb.r, 0.0)),
+        glass_srgb_to_linear_ch(max(srgb.g, 0.0)),
+        glass_srgb_to_linear_ch(max(srgb.b, 0.0))
+    );
+    if (mode < 1.5) {
+        let scale = max(sdr_white_nits, 80.0) / 80.0;
+        return lin709 * scale;
+    }
+    let r2020 = 0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b;
+    let g2020 = 0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b;
+    let b2020 = 0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b;
+    let scale = max(sdr_white_nits, 80.0) / 10000.0;
+    return vec3<f32>(
+        glass_linear_to_pq_ch(r2020 * scale),
+        glass_linear_to_pq_ch(g2020 * scale),
+        glass_linear_to_pq_ch(b2020 * scale)
+    );
 }
 
 @fragment
@@ -285,18 +336,29 @@ fn fs_sdf_glass(in: GlassVertexOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // Composite padding-box over blurred backdrop
-    var interior_rgb = mix(backdrop_rgb, fill_col.rgb, fill_col.a);
+    // Composite padding-box over blurred backdrop (convert sRGB UI layers to HDR target when needed)
+    let hdr_mode = u_glass.hdr_params.x;
+    let sdr_white_nits = u_glass.hdr_params.y;
+    let backdrop_is_pq = u_glass.hdr_params.z > 0.5;
+    let encoded_backdrop = select(
+        glass_encode_srgb_output(backdrop_rgb, hdr_mode, sdr_white_nits),
+        backdrop_rgb,
+        backdrop_is_pq
+    );
+    let encoded_fill = glass_encode_srgb_output(fill_col.rgb, hdr_mode, sdr_white_nits);
+    var interior_rgb = mix(encoded_backdrop, encoded_fill, fill_col.a);
 
     // Inset top 1px highlight (inset 0 1px 0 ...)
     if (in.inset_highlight.a > 0.001 && top_left_px.y >= border_w && top_left_px.y <= border_w + 1.25) {
-        interior_rgb = mix(interior_rgb, in.inset_highlight.rgb, in.inset_highlight.a);
+        let encoded_hi = glass_encode_srgb_output(in.inset_highlight.rgb, hdr_mode, sdr_white_nits);
+        interior_rgb = mix(interior_rgb, encoded_hi, in.inset_highlight.a);
     }
 
     // Border-box gradient border composited over the darkened glass interior
     let border_t = linear_gradient_t(in.local_px, in.half_size, in.extra.y);
     let border_col = eval_gradient_3(in.border_color_0, in.border_color_1, in.border_color_2, border_t);
-    let border_rgb = mix(interior_rgb, border_col.rgb, border_col.a);
+    let encoded_border = glass_encode_srgb_output(border_col.rgb, hdr_mode, sdr_white_nits);
+    let border_rgb = mix(interior_rgb, encoded_border, border_col.a);
 
     // Combine interior + border inside outer_cov
     let glass_rgb = mix(border_rgb, interior_rgb, inner_cov / max(outer_cov, 0.0001));
@@ -305,7 +367,9 @@ fn fs_sdf_glass(in: GlassVertexOut) -> @location(0) vec4<f32> {
     // Combine shadow + ring behind glass (sequential straight-alpha blend)
     let r_a = ring_cov * in.ring_color.a;
     let bg_effect_alpha = r_a + shadow_alpha * (1.0 - r_a);
-    let bg_effect_rgb = mix(in.shadow_color.rgb, in.ring_color.rgb, r_a / max(bg_effect_alpha, 0.0001));
+    let encoded_shadow = glass_encode_srgb_output(in.shadow_color.rgb, hdr_mode, sdr_white_nits);
+    let encoded_ring = glass_encode_srgb_output(in.ring_color.rgb, hdr_mode, sdr_white_nits);
+    let bg_effect_rgb = mix(encoded_shadow, encoded_ring, r_a / max(bg_effect_alpha, 0.0001));
 
     let out_alpha = glass_alpha + bg_effect_alpha * (1.0 - glass_alpha);
     let out_rgb = mix(bg_effect_rgb, glass_rgb, glass_alpha / max(out_alpha, 0.0001));

@@ -130,6 +130,7 @@ pub struct InputContext {
     pub has_active_media: bool,
     pub is_playing: bool,
     pub is_fullscreen: bool,
+    pub prevent_exit_fullscreen: bool,
     pub is_locked: bool,
     pub modal_open: bool,
     pub bg_accordion_open: bool,
@@ -344,19 +345,42 @@ impl InputController {
             }
         }
 
-        // Escape priority cascade (`shortcuts.js:932-964`)
-        if code == "Escape" || action.as_deref() == Some("exit-fullscreen") {
+        // UI lock guard (`shortcuts.js:619-629`) MUST run before Escape / exit-fullscreen
+        // so pressing Escape cannot bypass UI Lock, while allowed actions still pass through
+        // subsequent modal/media/repeat guards.
+        if ctx.is_locked {
+            let allowed = action
+                .as_deref()
+                .is_some_and(ShortcutManager::is_action_allowed_when_locked);
+            if !allowed {
+                return Vec::new();
+            }
+        }
+
+        // Escape priority cascade (`shortcuts.js:932-964`):
+        // - Always allow Escape to dismiss open overlays/modals/playlist.
+        // - Only trigger exit-fullscreen via the resolved `exit-fullscreen` shortcut binding
+        //   (so users can rebind or unbind `exit-fullscreen`), and respect `prevent_exit_fullscreen`.
+        if action.as_deref() == Some("exit-fullscreen") {
+            let resolved = self.resolve_escape_action(ctx);
+            if resolved == InputAction::ExitFullscreen && ctx.prevent_exit_fullscreen {
+                return Vec::new();
+            }
+            return vec![resolved];
+        }
+        if code == "Escape"
+            && (ctx.carousel_open
+                || ctx.dropdown_open
+                || ctx.modal_open
+                || ctx.bg_accordion_open
+                || ctx.playlist_open)
+        {
             return vec![self.resolve_escape_action(ctx)];
         }
 
         let Some(action_id) = action else {
             return Vec::new();
         };
-
-        // UI lock guard (`shortcuts.js:619-629`)
-        if ctx.is_locked && !ShortcutManager::is_action_allowed_when_locked(&action_id) {
-            return Vec::new();
-        }
 
         // Modal guard (`shortcuts.js:635-640`)
         if ctx.modal_open && (action_id != "toggle-play" || ctx.interactive_control_focused) {
@@ -380,7 +404,11 @@ impl InputController {
             if !is_repeat {
                 self.active_hold = Some((BurstTrigger::Key(key_id), now));
             } else if !self.burst_active {
+                if self.active_hold.is_none() {
+                    self.active_hold = Some((BurstTrigger::Key(key_id), now));
+                }
                 self.burst_active = true;
+                self.burst_seq = 0;
                 self.last_burst_tick = Some(now);
                 return vec![InputAction::StartBurstCapture];
             }

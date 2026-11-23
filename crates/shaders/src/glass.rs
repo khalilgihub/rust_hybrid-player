@@ -2,13 +2,15 @@ use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
 use crate::blur::DualKawaseBlur;
-use crate::types::{ThemeMode, WelcomeBackgroundKind};
+use crate::types::{OutputColorMode, ThemeMode, WelcomeBackgroundKind};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct GlassGlobals {
     // xy = viewport_size (px), z = time (s), w = unused
     viewport_time: [f32; 4],
+    // x = output_mode (0=SDR, 1=scRGB, 2=HDR10 PQ), y = sdr_white_nits, z = backdrop_is_pq
+    hdr_params: [f32; 4],
 }
 
 /// GPU per-instance layout matching `GlassInstanceInput` in `sdf_glass.wgsl`.
@@ -656,6 +658,9 @@ pub struct SdfGlassPass {
     bind_group: wgpu::BindGroup,
     instance_buf: wgpu::Buffer,
     instance_capacity: usize,
+    output_mode: OutputColorMode,
+    sdr_white_nits: f32,
+    backdrop_is_pq: bool,
 }
 
 impl SdfGlassPass {
@@ -836,6 +841,7 @@ impl SdfGlassPass {
 
         let globals = GlassGlobals {
             viewport_time: [1280.0, 720.0, 0.0, 0.0],
+            hdr_params: [0.0, 203.0, 0.0, 0.0],
         };
         let globals_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("sdf-glass-globals"),
@@ -867,7 +873,19 @@ impl SdfGlassPass {
             bind_group,
             instance_buf,
             instance_capacity: Self::INITIAL_CAPACITY,
+            output_mode: OutputColorMode::Sdr,
+            sdr_white_nits: 203.0,
+            backdrop_is_pq: false,
         }
+    }
+
+    pub fn set_output_color_space(&mut self, mode: OutputColorMode, sdr_white_nits: f32) {
+        self.output_mode = mode;
+        self.sdr_white_nits = sdr_white_nits.max(80.0);
+    }
+
+    pub fn set_backdrop_is_pq(&mut self, is_pq: bool) {
+        self.backdrop_is_pq = is_pq;
     }
 
     fn create_bind_group(
@@ -957,6 +975,12 @@ impl SdfGlassPass {
                 viewport_w.max(1) as f32,
                 viewport_h.max(1) as f32,
                 time_secs,
+                0.0,
+            ],
+            hdr_params: [
+                self.output_mode as u32 as f32,
+                self.sdr_white_nits,
+                if self.backdrop_is_pq { 1.0 } else { 0.0 },
                 0.0,
             ],
         };

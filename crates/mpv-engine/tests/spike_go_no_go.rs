@@ -23,9 +23,9 @@ fn workspace_root() -> PathBuf {
 
 #[test]
 fn startup_options_and_observed_properties_match_spec() {
-    assert_eq!(OBSERVED_PROPERTIES.len(), 21);
+    assert_eq!(OBSERVED_PROPERTIES.len(), 28);
     let unique: HashSet<&str> = OBSERVED_PROPERTIES.iter().copied().collect();
-    assert_eq!(unique.len(), 21);
+    assert_eq!(unique.len(), 28);
 
     let cfg = MpvStartupConfig {
         ytdl_path: Some(PathBuf::from("C:\\tools\\yt-dlp.exe")),
@@ -73,6 +73,12 @@ fn startup_options_and_observed_properties_match_spec() {
     assert_eq!(find_opt("cache").as_deref(), Some("yes"));
     assert_eq!(find_opt("demuxer-max-bytes").as_deref(), Some("150MiB"));
     assert_eq!(find_opt("demuxer-max-back-bytes").as_deref(), Some("50MiB"));
+    assert_eq!(find_opt("dither-depth").as_deref(), Some("8"));
+    assert_eq!(find_opt("dither").as_deref(), Some("fruit"));
+    assert_eq!(find_opt("scale").as_deref(), Some("spline36"));
+    assert_eq!(find_opt("dscale").as_deref(), Some("mitchell"));
+    assert_eq!(find_opt("cscale").as_deref(), Some("spline36"));
+    assert_eq!(find_opt("tone-mapping").as_deref(), Some("bt.2446a"));
     assert_eq!(find_opt("input-default-bindings").as_deref(), Some("no"));
     assert_eq!(find_opt("cursor-autohide").as_deref(), Some("no"));
     assert_eq!(find_opt("hr-seek").as_deref(), Some("yes"));
@@ -87,7 +93,17 @@ fn startup_options_and_observed_properties_match_spec() {
 #[test]
 fn ytdl_formatting_and_rotation_dimensions() {
     assert_eq!(format_ytdl_option_value("simple"), "simple");
-    assert_eq!(format_ytdl_option_value("foo=bar,baz"), "%11%foo=bar,baz");
+    assert_eq!(format_ytdl_option_value("foo=bar,baz"), "[foo=bar,baz]");
+    assert_eq!(
+        format_ytdl_option_value("youtube:player_client=web_safari,tv_samsung"),
+        "[youtube:player_client=web_safari,tv_samsung]"
+    );
+    assert_eq!(format_ytdl_option_value("[already=wrapped]"), "[already=wrapped]");
+    assert_eq!(
+        format_ytdl_option_value(r"C:\Users\[test]\cookies.txt"),
+        r"%27%C:\Users\[test]\cookies.txt"
+    );
+    assert_eq!(format_ytdl_option_value("[a]b[c]"), "%7%[a]b[c]");
 
     let normal = json!({ "w": 1920, "h": 1080, "rotate": 0 });
     assert_eq!(extract_video_dimensions(&normal), Some((1920, 1080)));
@@ -454,4 +470,29 @@ async fn spike_go_no_go_dx12_wgl_interop_render_resize_and_thumb() {
 
     drop(engine);
     let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn ytdl_raw_options_preserves_ua_for_mixed_web_and_mobile_clients() {
+    use hybrid_mpv_engine::{build_ytdl_raw_options, DEFAULT_USER_AGENT};
+
+    let mixed = build_ytdl_raw_options(
+        "youtube:player_client=web_embedded,android_vr",
+        DEFAULT_USER_AGENT,
+        None,
+    );
+    assert!(
+        mixed.contains("user-agent="),
+        "mixed web+android client args must retain desktop user-agent: {mixed}"
+    );
+
+    let pure_mobile = build_ytdl_raw_options(
+        "youtube:player_client=android_vr,ios",
+        DEFAULT_USER_AGENT,
+        None,
+    );
+    assert!(
+        !pure_mobile.contains("user-agent="),
+        "pure mobile client args should omit desktop user-agent: {pure_mobile}"
+    );
 }

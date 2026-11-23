@@ -3,6 +3,7 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -26,6 +27,8 @@ pub enum UpdaterError {
     BinaryTooSmall,
     #[error("Checksum verification failed (expected: {expected}, got: {actual})")]
     ChecksumMismatch { expected: String, actual: String },
+    #[error("Checksum verification unavailable: could not fetch or parse SHA2-256SUMS for {0}")]
+    ChecksumUnavailable(String),
     #[error("Failed to install updated binary: {0}")]
     InstallFailed(String),
     #[error("Update is already in progress")]
@@ -34,11 +37,32 @@ pub enum UpdaterError {
     SelfUpdateFailed(String),
 }
 
+static UPDATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct UpdateInFlightGuard;
+
+impl UpdateInFlightGuard {
+    fn try_acquire() -> Option<Self> {
+        UPDATE_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for UpdateInFlightGuard {
+    fn drop(&mut self) {
+        UPDATE_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateCheckResult {
     pub has_update: bool,
     pub current_version: Option<String>,
     pub latest_version: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,6 +215,7 @@ pub async fn get_ytdlp_version(bin: &Path) -> Option<String> {
         use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    cmd.kill_on_drop(true);
 
     let output = tokio::time::timeout(
         Duration::from_millis(YTDLP_VERSION_TIMEOUT_MS),
@@ -288,7 +313,22 @@ pub async fn check_for_ytdlp_update(
         Some(p) => get_ytdlp_version(p).await,
         None => None,
     };
-    let latest_version = get_latest_ytdlp_release_tag().await;
+    let (latest_version, error) = if bin.is_none() {
+        (None, Some("yt-dlp executable not found".to_string()))
+    } else if current_version.is_none() {
+        (
+            None,
+            Some("Failed to read installed yt-dlp version".to_string()),
+        )
+    } else {
+        let latest = get_latest_ytdlp_release_tag().await;
+        let err = if latest.is_none() {
+            Some("Failed to fetch latest yt-dlp release version".to_string())
+        } else {
+            None
+        };
+        (latest, err)
+    };
     let has_update = match (latest_version.as_deref(), current_version.as_deref()) {
         (Some(latest), Some(cur)) => is_newer_calver(latest, cur),
         _ => false,
@@ -298,9 +338,12 @@ pub async fn check_for_ytdlp_update(
         has_update,
         current_version,
         latest_version,
+        error,
     };
-    if let Some(c) = cache {
-        c.set(result.clone(), Instant::now());
+    if result.error.is_none() {
+        if let Some(c) = cache {
+            c.set(result.clone(), Instant::now());
+        }
     }
     result
 }
@@ -343,6 +386,15 @@ pub async fn download_ytdlp_update(
     target_tag: Option<&str>,
     download_base_override: Option<&str>,
 ) -> Result<PathBuf, UpdaterError> {
+    let _guard = UpdateInFlightGuard::try_acquire().ok_or(UpdaterError::AlreadyUpdating)?;
+    download_ytdlp_update_inner(user_data_bin_dir, target_tag, download_base_override).await
+}
+
+async fn download_ytdlp_update_inner(
+    user_data_bin_dir: &Path,
+    target_tag: Option<&str>,
+    download_base_override: Option<&str>,
+) -> Result<PathBuf, UpdaterError> {
     let tag = match target_tag {
         Some(t) if !t.trim().is_empty() => t.trim().to_string(),
         _ => get_latest_ytdlp_release_tag()
@@ -371,7 +423,7 @@ pub async fn download_ytdlp_update(
 
     let client = build_http_client_default()?;
 
-    // Fetch SHA2-256SUMS if available
+    // Fetch and require SHA2-256SUMS (fail closed if unavailable or missing entry)
     let sums_url = format!("{base_url}/SHA2-256SUMS");
     let mut expected_sha: Option<String> = None;
     if let Ok(res) = client
@@ -386,6 +438,8 @@ pub async fn download_ytdlp_update(
             }
         }
     }
+    let expected = expected_sha
+        .ok_or_else(|| UpdaterError::ChecksumUnavailable(binary_filename.to_string()))?;
 
     let bin_url = format!("{base_url}/{binary_filename}");
     let bin_res = client
@@ -411,11 +465,9 @@ pub async fn download_ytdlp_update(
         return Err(UpdaterError::BinaryTooSmall);
     }
 
-    if let Some(expected) = expected_sha {
-        let actual = compute_sha256_hex(&bytes);
-        if actual != expected {
-            return Err(UpdaterError::ChecksumMismatch { expected, actual });
-        }
+    let actual = compute_sha256_hex(&bytes);
+    if actual != expected {
+        return Err(UpdaterError::ChecksumMismatch { expected, actual });
     }
 
     fs::write(&temp_path, &bytes).map_err(|e| UpdaterError::InstallFailed(e.to_string()))?;
@@ -435,26 +487,31 @@ pub async fn run_ytdlp_self_update(
     user_data_bin_dir: &Path,
     cache: Option<&ReleaseCheckCache>,
 ) -> SelfUpdateResult {
-    if !current_binary.is_file() {
+    let Some(_guard) = UpdateInFlightGuard::try_acquire() else {
         return SelfUpdateResult {
             success: false,
             old_version: None,
             new_version: None,
             message: None,
-            error: Some("yt-dlp executable not found".to_string()),
+            error: Some(UpdaterError::AlreadyUpdating.to_string()),
         };
-    }
-
-    let old_version = get_ytdlp_version(current_binary).await;
+    };
+    let has_current = current_binary.is_file();
+    let old_version = if has_current {
+        get_ytdlp_version(current_binary).await
+    } else {
+        None
+    };
     let latest_version = get_latest_ytdlp_release_tag().await;
 
-    match download_ytdlp_update(user_data_bin_dir, latest_version.as_deref(), None).await {
+    match download_ytdlp_update_inner(user_data_bin_dir, latest_version.as_deref(), None).await {
         Ok(downloaded_path) => {
             if let Some(c) = cache {
                 c.invalidate();
             }
             let new_version = get_ytdlp_version(&downloaded_path)
                 .await
+                .or_else(|| latest_version.clone())
                 .or_else(|| old_version.clone());
             let ver_label = new_version.as_deref().unwrap_or("latest");
             SelfUpdateResult {
@@ -468,6 +525,15 @@ pub async fn run_ytdlp_self_update(
             }
         }
         Err(download_err) => {
+            if !has_current {
+                return SelfUpdateResult {
+                    success: false,
+                    old_version,
+                    new_version: None,
+                    message: None,
+                    error: Some(download_err.to_string()),
+                };
+            }
             let mut cmd = Command::new(current_binary);
             cmd.arg("-U")
                 .stdin(Stdio::null())
@@ -479,6 +545,7 @@ pub async fn run_ytdlp_self_update(
                 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
                 cmd.creation_flags(CREATE_NO_WINDOW);
             }
+            cmd.kill_on_drop(true);
 
             let res = tokio::time::timeout(
                 Duration::from_millis(YTDLP_SELF_UPDATE_TIMEOUT_MS),

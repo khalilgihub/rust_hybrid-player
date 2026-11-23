@@ -10,9 +10,9 @@ use accesskit::{Action, ActionData, ActionRequest};
 use accesskit_winit::Adapter as AccessKitAdapter;
 use hybrid_core::binary_resolver::BinarySearchPaths;
 use hybrid_shaders::{
-    BlurRequests, EffectInstanceConfig, FrameCompositor, GpuContext, SceneSource, SdfGlassRect,
-    ThemeMode, UiSampleMode, UiTextureId, UiTexturedQuad, VideoFitMode, VideoFrameTransform,
-    WelcomeBackgroundKind,
+    BlurRequests, EffectInstanceConfig, FrameCompositor, GpuContext, OutputColorMode, SceneSource,
+    SdfGlassRect, ThemeMode, UiSampleMode, UiTextureId, UiTexturedQuad, VideoFitMode,
+    VideoFrameTransform, WelcomeBackgroundKind,
 };
 use hybrid_ui::fonts::{FontRole, TextEngine};
 use hybrid_ui::icons::{SvgRasterizer, SvgVariant};
@@ -314,6 +314,11 @@ impl UiGpuBridge {
                 }
             }
         }
+        if self.svg_textures.len() > 512 {
+            for (_, tex_id) in self.svg_textures.drain() {
+                self.compositor.remove_texture(tex_id);
+            }
+        }
 
         let glass_rects: Vec<SdfGlassRect> = frame
             .glass_panels
@@ -564,7 +569,17 @@ impl UiGpuBridge {
             }
             TextAlign::Right => (box_w_px as f32 - metrics.width).max(0.0).round() as i32,
         };
-        let y_offset = (((box_h_px as f32 - metrics.height).max(0.0)) * 0.5).round() as i32;
+        // Center the visible glyphs, not the line box. `metrics.height` is
+        // `line_count * line_height`, which is ~1px taller than the actual ink
+        // for most strings (ascent/descent are asymmetric about the line box),
+        // so centering on it leaves text sitting slightly low.
+        let ink_min_y = glyphs.iter().map(|g| g.y).min().unwrap_or(0);
+        let ink_max_y = glyphs
+            .iter()
+            .map(|g| g.y.saturating_add(g.height as i32))
+            .max()
+            .unwrap_or(0);
+        let y_offset = ((box_h_px as i32 - ink_min_y - ink_max_y) as f32 * 0.5).round() as i32;
 
         let mut bitmap = vec![0u8; (box_w_px as usize) * (box_h_px as usize) * 4];
         for g in glyphs {
@@ -952,6 +967,18 @@ pub fn render_headless_snapshot(opts: &HeadlessSnapshotOptions) -> Result<(), St
         ..Default::default()
     };
     ui_state.playlist.open = opts.playlist_open;
+    ui_state.loading_visible = opts.loading;
+    ui_state.network_loading_visible = opts.network_loading;
+    if opts.quality_dropdown {
+        ui_state.welcome_active = false;
+        ui_state.active_dropdown = Some(DropdownKind::YoutubeQuality);
+        ui_state.youtube_quality_options = vec![
+            "auto".into(), "audio".into(), "1440".into(), "1080".into(),
+            "720".into(), "480".into(), "360".into(), "240".into(), "144".into(),
+        ];
+        ui_state.youtube_quality_label = "auto".into();
+        ui_state.anim.dropdown_t = 1.0;
+    }
 
     if let Some(t) = opts.screenshot_anim_t {
         ui_state.carousel_mode = CarouselMode::SinglePreview;
@@ -1141,18 +1168,172 @@ impl From<accesskit_winit::Event> for AppUserEvent {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SurfaceHdrNegotiation {
+    format: wgpu::TextureFormat,
+    color_space: wgpu::SurfaceColorSpace,
+    output_mode: OutputColorMode,
+    sdr_white_nits: f32,
+    peak_nits: Option<f32>,
+}
+
+fn negotiate_surface_color_config(
+    caps: &wgpu::SurfaceCapabilities,
+    adapter_info: &wgpu::AdapterInfo,
+    hdr_info: &wgpu::DisplayHdrInfo,
+) -> SurfaceHdrNegotiation {
+    let display_hdr_active = hdr_info
+        .coarse
+        .and_then(|c| c.high_dynamic_range)
+        == Some(true);
+    let sdr_white_nits = hdr_info
+        .luminance
+        .and_then(|l| l.sdr_white_nits)
+        .filter(|v| v.is_finite() && *v >= 80.0)
+        .unwrap_or(203.0);
+    let peak_nits = hdr_info
+        .luminance
+        .and_then(|l| l.max_nits)
+        .filter(|v| v.is_finite() && *v >= 100.0);
+
+    let is_dx12_hw = adapter_info.backend == wgpu::Backend::Dx12
+        && adapter_info.device_type != wgpu::DeviceType::Cpu;
+
+    if is_dx12_hw && display_hdr_active {
+        if caps
+            .color_spaces(wgpu::TextureFormat::Rgb10a2Unorm)
+            .contains(wgpu::SurfaceColorSpaces::BT2100_PQ)
+        {
+            return SurfaceHdrNegotiation {
+                format: wgpu::TextureFormat::Rgb10a2Unorm,
+                color_space: wgpu::SurfaceColorSpace::Bt2100Pq,
+                output_mode: OutputColorMode::Hdr10Pq,
+                sdr_white_nits,
+                peak_nits,
+            };
+        }
+        if caps
+            .color_spaces(wgpu::TextureFormat::Rgba16Float)
+            .contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR)
+        {
+            return SurfaceHdrNegotiation {
+                format: wgpu::TextureFormat::Rgba16Float,
+                color_space: wgpu::SurfaceColorSpace::ExtendedSrgbLinear,
+                output_mode: OutputColorMode::ScRgbLinear,
+                sdr_white_nits,
+                peak_nits,
+            };
+        }
+    }
+
+    let prefer_10bit_sdr =
+        is_dx12_hw && caps.formats.contains(&wgpu::TextureFormat::Rgb10a2Unorm);
+    let format = if prefer_10bit_sdr {
+        wgpu::TextureFormat::Rgb10a2Unorm
+    } else {
+        caps.formats
+            .iter()
+            .copied()
+            .find(|f| !f.is_srgb())
+            .or_else(|| caps.formats.first().copied())
+            .unwrap_or(wgpu::TextureFormat::Bgra8Unorm)
+    };
+    SurfaceHdrNegotiation {
+        format,
+        color_space: wgpu::SurfaceColorSpace::Auto,
+        output_mode: OutputColorMode::Sdr,
+        sdr_white_nits,
+        peak_nits,
+    }
+}
+
+fn sync_mpv_hdr_options(
+    mpv: &hybrid_mpv_engine::MpvClient,
+    neg: SurfaceHdrNegotiation,
+    effective_10bit: bool,
+) {
+    let depth = if effective_10bit { "10" } else { "8" };
+    let _ = mpv.set_property_string("dither-depth", depth);
+    match neg.output_mode {
+        OutputColorMode::Hdr10Pq => {
+            let _ = mpv.set_property_string("target-prim", "bt.2020");
+            let _ = mpv.set_property_string("target-trc", "pq");
+            let _ = mpv.set_property_string("tone-mapping", "auto");
+            if let Some(peak) = neg.peak_nits {
+                let _ = mpv.set_property_string("target-peak", &format!("{}", peak.round() as u32));
+            }
+        }
+        OutputColorMode::ScRgbLinear => {
+            let _ = mpv.set_property_string("target-prim", "bt.709");
+            let _ = mpv.set_property_string("target-trc", "linear");
+            let _ = mpv.set_property_string("tone-mapping", "auto");
+        }
+        OutputColorMode::Sdr => {
+            let _ = mpv.set_property_string("target-prim", "auto");
+            let _ = mpv.set_property_string("target-trc", "auto");
+            let _ = mpv.set_property_string("tone-mapping", "bt.2446a");
+        }
+    }
+}
+
+fn refresh_surface_hdr_if_needed(
+    st: &mut DesktopSurfaceState,
+    bridge: &mut MediaBridge,
+) -> (bool, bool) {
+    let caps = st.surface.get_capabilities(&st.adapter);
+    let adapter_info = st.adapter.get_info();
+    let hdr_info = st.surface.display_hdr_info(&st.adapter);
+    let next_neg = negotiate_surface_color_config(&caps, &adapter_info, &hdr_info);
+    if next_neg.format != st.surface_config.format {
+        return (false, false);
+    }
+    let changed = next_neg.color_space != st.surface_config.color_space
+        || next_neg.output_mode != st.hdr_negotiation.output_mode
+        || (next_neg.sdr_white_nits - st.hdr_negotiation.sdr_white_nits).abs() > 0.5
+        || next_neg.peak_nits != st.hdr_negotiation.peak_nits;
+    if !changed {
+        return (false, false);
+    }
+    let needs_reconfigure = next_neg.color_space != st.surface_config.color_space;
+    st.surface_config.color_space = next_neg.color_space;
+    st.hdr_negotiation = next_neg;
+    st.gpu_bridge
+        .compositor
+        .set_output_color_space(next_neg.output_mode, next_neg.sdr_white_nits);
+    bridge.hdr_output = next_neg.output_mode != OutputColorMode::Sdr;
+    if let Some(mpv) = &bridge.mpv {
+        sync_mpv_hdr_options(mpv, next_neg, st.last_dx_10bit);
+    }
+    (true, needs_reconfigure)
+}
+
+fn resize_idle_dx_bridge(st: &DesktopSurfaceState, width: u32, height: u32) {
+    if let Some(dx) = &st.dx_bridge {
+        let max_dim = st.device.limits().max_texture_dimension_2d.clamp(1, 16384);
+        if let Some((tw, th)) = hybrid_mpv_engine::clamp_dx_dimensions(width, height, max_dim) {
+            dx.resize(tw, th);
+        }
+    }
+}
+
 struct DesktopSurfaceState {
-    window: Arc<Window>,
-    surface: wgpu::Surface<'static>,
-    surface_config: wgpu::SurfaceConfiguration,
-    device: Arc<wgpu::Device>,
-    queue: Arc<wgpu::Queue>,
-    gpu_bridge: UiGpuBridge,
-    subclass: WindowSubclass,
-    accesskit: AccessKitAdapter,
+    // Drop dx_bridge (which holds Arc<Window> in its callback) and GPU resources
+    // before subclass and window teardown.
     dx_bridge: Option<hybrid_mpv_engine::DxBridge>,
+    last_dx_video_dims: Option<(u32, u32)>,
+    last_dx_10bit: bool,
+    hdr_negotiation: SurfaceHdrNegotiation,
     last_frame_output: Option<UiFrameOutput>,
     uploaded_image_sources: HashMap<String, String>,
+    gpu_bridge: UiGpuBridge,
+    accesskit: AccessKitAdapter,
+    surface: wgpu::Surface<'static>,
+    surface_config: wgpu::SurfaceConfiguration,
+    adapter: wgpu::Adapter,
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    subclass: WindowSubclass,
+    window: Arc<Window>,
 }
 
 struct DesktopApp {
@@ -1208,6 +1389,7 @@ impl DesktopApp {
             has_active_media: !self.bridge.ui.welcome_active || self.bridge.current_file.is_some(),
             is_playing: self.bridge.ui.playing,
             is_fullscreen: is_fs,
+            prevent_exit_fullscreen: self.bridge.prevent_exit_fullscreen,
             is_locked: self.bridge.ui.locked,
             modal_open: self.bridge.ui.active_modal.is_some(),
             bg_accordion_open: self.bridge.ui.bg_accordion_open,
@@ -1656,24 +1838,77 @@ impl DesktopApp {
         }
 
         let surface_tex = match st.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(tex)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
+            wgpu::CurrentSurfaceTexture::Success(tex) => tex,
+            wgpu::CurrentSurfaceTexture::Suboptimal(tex) => {
+                st.surface.configure(&st.device, &st.surface_config);
+                tex
+            }
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                let cur_size = st.window.inner_size();
+                if cur_size.width > 0 && cur_size.height > 0 {
+                    st.surface_config.width = cur_size.width;
+                    st.surface_config.height = cur_size.height;
+                    st.surface.configure(&st.device, &st.surface_config);
+                    st.gpu_bridge
+                        .resize(&st.device, cur_size.width, cur_size.height);
+                    if let Some(dx) = &st.dx_bridge {
+                        dx.request_recreate();
+                    }
+                    self.ui_dirty = true;
+                    st.window.request_redraw();
+                }
+                return;
+            }
             _ => return,
         };
         let target_view = surface_tex
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        let acquired_video = if !self.bridge.ui.welcome_active {
+        if let Some(dx) = &st.dx_bridge {
+            let is_10bit_surface = matches!(
+                st.surface_config.format,
+                wgpu::TextureFormat::Rgb10a2Unorm | wgpu::TextureFormat::Rgba16Float
+            );
+            let effective_10bit = is_10bit_surface && dx.is_10bit();
+            if effective_10bit != st.last_dx_10bit {
+                if let Some(mpv) = &self.bridge.mpv {
+                    sync_mpv_hdr_options(mpv, st.hdr_negotiation, effective_10bit);
+                }
+                st.last_dx_10bit = effective_10bit;
+            }
+        }
+
+        if let (Some(dx), Some((vw, vh))) = (&st.dx_bridge, self.bridge.video_dimensions) {
+            let max_dim = st.device.limits().max_texture_dimension_2d.clamp(1, 16384);
+            let (tw, th) = hybrid_mpv_engine::clamp_dx_dimensions(vw, vh, max_dim)
+                .unwrap_or((1, 1));
+            if st.last_dx_video_dims != Some((tw, th)) {
+                dx.resize(tw, th);
+                st.last_dx_video_dims = Some((tw, th));
+            }
+        } else if self.bridge.video_dimensions.is_none() {
+            st.last_dx_video_dims = None;
+        }
+
+        let acquired_video = if !self.bridge.ui.welcome_active
+            && !self.bridge.ui.is_audio_only
+            && self.bridge.video_dimensions.is_some()
+        {
             st.dx_bridge
                 .as_ref()
                 .and_then(|dx| dx.acquire_frame_for_submit())
         } else {
+            if let Some(dx) = &st.dx_bridge {
+                dx.clear_retained_frame();
+            }
             None
         };
 
+        let main_w = hybrid_ui::layout::compute_main_viewport_width(&self.bridge.ui);
+        let vp_w_norm = (main_w / self.bridge.ui.viewport_w.max(1.0)).clamp(0.01, 1.0);
         let scene_source = if let Some((ref video_frame, _)) = acquired_video {
-            SceneSource::Video {
+            SceneSource::VideoViewport {
                 texture_view: &video_frame.view,
                 transform: VideoFrameTransform {
                     video_width: video_frame.width.max(1),
@@ -1681,6 +1916,7 @@ impl DesktopApp {
                     fit_mode: VideoFitMode::Contain,
                     opacity: 1.0,
                 },
+                viewport_norm: [0.0, 0.0, vp_w_norm, 1.0],
             }
         } else if self.bridge.ui.welcome_active {
             SceneSource::Welcome(self.bridge.ui.welcome_background)
@@ -1781,12 +2017,45 @@ fn dropdown_meta(kind: DropdownKind, ui: &UiState) -> (HitTarget, usize) {
         DropdownKind::SettingsMouseScreenshot => (HitTarget::SettingsMouseScreenshotSelect, 4),
         DropdownKind::EqPreset => (HitTarget::EqPresetSelect, 10),
         DropdownKind::YoutubeQuality => {
-            (HitTarget::YoutubeQualityButton, ui.youtube_quality_options.len().max(2))
+            let enabled_count = ui
+                .youtube_quality_options
+                .iter()
+                .filter(|q| !q.eq_ignore_ascii_case("loading...") && !q.eq_ignore_ascii_case("loading"))
+                .count()
+                .max(2);
+            (HitTarget::YoutubeQualityButton, enabled_count)
         }
         DropdownKind::BgGridmotionAspectRatio => (
             HitTarget::BgControlInput("bgGridmotionAspectRatio".to_string()),
-            3,
+            5,
         ),
+    }
+}
+
+fn dropdown_total_items(kind: DropdownKind, ui: &UiState) -> usize {
+    match kind {
+        DropdownKind::YoutubeQuality => ui.youtube_quality_options.len().max(2),
+        _ => dropdown_meta(kind, ui).1,
+    }
+}
+
+fn clamp_dropdown_scroll_to_focus(ui: &mut UiState, kind: DropdownKind, focused_idx: usize) {
+    let total = dropdown_total_items(kind, ui);
+    let row_h = 30.0_f32;
+    let full_h = 12.0 + (total as f32) * row_h;
+    let menu_h = full_h.min(240.0);
+    let max_scroll = (full_h - menu_h).max(0.0);
+    if max_scroll <= 0.5 {
+        ui.dropdown_scroll_y = 0.0;
+        return;
+    }
+    let visible_h = (menu_h - 12.0).max(row_h);
+    let top = (focused_idx as f32) * row_h;
+    let bottom = top + row_h;
+    if top < ui.dropdown_scroll_y {
+        ui.dropdown_scroll_y = top.clamp(0.0, max_scroll);
+    } else if bottom > ui.dropdown_scroll_y + visible_h {
+        ui.dropdown_scroll_y = (bottom - visible_h).clamp(0.0, max_scroll);
     }
 }
 
@@ -1807,6 +2076,25 @@ fn log_fullscreen_event(event: &str, details: &str, user_data_dir: &std::path::P
     }
 }
 
+fn show_startup_error_dialog(title: &str, message: &str) {
+    eprintln!("[hybrid-app] {title}: {message}");
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        let msg_w: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let _ = MessageBoxW(
+                None,
+                PCWSTR(msg_w.as_ptr()),
+                PCWSTR(title_w.as_ptr()),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+}
+
 impl ApplicationHandler<AppUserEvent> for DesktopApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.state.is_some() {
@@ -1822,18 +2110,43 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
             .with_min_inner_size(LogicalSize::new(640.0, 360.0))
             .with_visible(false);
 
-        let window = Arc::new(
-            event_loop
-                .create_window(attrs)
-                .expect("create main winit window"),
-        );
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(err) => {
+                show_startup_error_dialog(
+                    "Hybrid Player Startup Error",
+                    &format!("Failed to create application window: {err}"),
+                );
+                event_loop.exit();
+                return;
+            }
+        };
         let accesskit =
             AccessKitAdapter::with_event_loop_proxy(event_loop, &window, self.proxy.clone());
 
-        let hwnd = extract_hwnd_from_winit(&window).expect("valid Win32 HWND");
+        let hwnd = match extract_hwnd_from_winit(&window) {
+            Ok(h) => h,
+            Err(err) => {
+                show_startup_error_dialog(
+                    "Hybrid Player Startup Error",
+                    &format!("Failed to extract Win32 window handle: {err}"),
+                );
+                event_loop.exit();
+                return;
+            }
+        };
         let _ = apply_null_brush(hwnd);
-        let subclass = WindowSubclass::install(hwnd, to_shell_theme(self.bridge.ui.theme))
-            .expect("install Win32 WindowSubclass");
+        let subclass = match WindowSubclass::install(hwnd, to_shell_theme(self.bridge.ui.theme)) {
+            Ok(sc) => sc,
+            Err(err) => {
+                show_startup_error_dialog(
+                    "Hybrid Player Startup Error",
+                    &format!("Failed to install Win32 window subclass: {err}"),
+                );
+                event_loop.exit();
+                return;
+            }
+        };
         let proxy_clone = self.proxy.clone();
         subclass.set_event_callback(move |ev| {
             let _ = proxy_clone.send_event(AppUserEvent::Shell(ev));
@@ -1844,27 +2157,63 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
             let _ = self.bridge.init_mpv_engine_with_wid(Some(hwnd.0 as isize));
         }
 
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::DX12,
-            flags: wgpu::InstanceFlags::default(),
-            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-            backend_options: wgpu::BackendOptions::default(),
-            display: None,
-        });
-        let surface = instance
-            .create_surface(Arc::clone(&window))
-            .expect("create wgpu surface");
-        let adapter = self
-            .rt
-            .block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-                apply_limit_buckets: true,
-            }))
-            .expect("DX12 wgpu adapter");
+        // Try hardware DX12 first, then WARP software DX12, then any available wgpu backend.
+        let acquire_gpu = |backends: wgpu::Backends,
+                           force_fallback: bool|
+         -> Result<(wgpu::Surface<'static>, wgpu::Adapter), String> {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends,
+                flags: wgpu::InstanceFlags::default(),
+                memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+                backend_options: wgpu::BackendOptions::default(),
+                display: None,
+            });
+            let surface = instance
+                .create_surface(Arc::clone(&window))
+                .map_err(|e| format!("create wgpu surface: {e}"))?;
+            let adapter = self
+                .rt
+                .block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: if force_fallback {
+                        wgpu::PowerPreference::LowPower
+                    } else {
+                        wgpu::PowerPreference::HighPerformance
+                    },
+                    compatible_surface: Some(&surface),
+                    force_fallback_adapter: force_fallback,
+                    apply_limit_buckets: true,
+                }))
+                .map_err(|e| format!("request adapter: {e}"))?;
+            Ok((surface, adapter))
+        };
 
-        let (device, queue) = self
+        let (surface, adapter) = match acquire_gpu(wgpu::Backends::DX12, false)
+            .or_else(|e1| {
+                eprintln!("[hybrid-app] Hardware DX12 adapter unavailable ({e1}); trying WARP fallback");
+                acquire_gpu(wgpu::Backends::DX12, true)
+            })
+            .or_else(|e2| {
+                eprintln!("[hybrid-app] DX12 WARP unavailable ({e2}); trying all wgpu backends");
+                acquire_gpu(wgpu::Backends::all(), false)
+            })
+            .or_else(|e3| {
+                eprintln!("[hybrid-app] Hardware backends unavailable ({e3}); trying software fallback");
+                acquire_gpu(wgpu::Backends::all(), true)
+            }) {
+            Ok(pair) => pair,
+            Err(err) => {
+                show_startup_error_dialog(
+                    "Hybrid Player Graphics Error",
+                    &format!(
+                        "Could not initialize Direct3D 12 or fallback graphics adapter.\n\nDetails: {err}"
+                    ),
+                );
+                event_loop.exit();
+                return;
+            }
+        };
+
+        let (device, queue) = match self
             .rt
             .block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("hybrid-app-device"),
@@ -1872,8 +2221,17 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                 required_limits:
                     wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
                 ..Default::default()
-            }))
-            .expect("DX12 wgpu device");
+            })) {
+            Ok(pair) => pair,
+            Err(err) => {
+                show_startup_error_dialog(
+                    "Hybrid Player Graphics Error",
+                    &format!("Failed to initialize GPU device: {err}"),
+                );
+                event_loop.exit();
+                return;
+            }
+        };
         let device = Arc::new(device);
         let queue = Arc::new(queue);
 
@@ -1883,23 +2241,22 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
         let logical_h = ((size.height as f32) / dpr).round().max(240.0) as u32;
 
         let caps = surface.get_capabilities(&adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| !f.is_srgb())
-            .unwrap_or(wgpu::TextureFormat::Bgra8Unorm);
+        let adapter_info = adapter.get_info();
+        let hdr_info = surface.display_hdr_info(&adapter);
+        let hdr_negotiation = negotiate_surface_color_config(&caps, &adapter_info, &hdr_info);
+        let format = hdr_negotiation.format;
         let alpha_mode = caps
             .alpha_modes
             .iter()
             .copied()
             .find(|m| *m == wgpu::CompositeAlphaMode::Opaque)
-            .unwrap_or(caps.alpha_modes[0]);
+            .or_else(|| caps.alpha_modes.first().copied())
+            .unwrap_or(wgpu::CompositeAlphaMode::Opaque);
 
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
-            color_space: wgpu::SurfaceColorSpace::Auto,
+            color_space: hdr_negotiation.color_space,
             width: size.width.max(1),
             height: size.height.max(1),
             present_mode: wgpu::PresentMode::Fifo,
@@ -1908,8 +2265,9 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &surface_config);
+        self.bridge.hdr_output = hdr_negotiation.output_mode != OutputColorMode::Sdr;
 
-        let mut gpu_bridge = UiGpuBridge::new(
+        let mut gpu_bridge = match UiGpuBridge::new(
             &device,
             &queue,
             format,
@@ -1921,8 +2279,20 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                 dpr,
                 ..EffectInstanceConfig::default()
             },
-        )
-        .expect("UiGpuBridge");
+        ) {
+            Ok(gb) => gb,
+            Err(err) => {
+                show_startup_error_dialog(
+                    "Hybrid Player Graphics Error",
+                    &format!("Failed to initialize UI compositor: {err}"),
+                );
+                event_loop.exit();
+                return;
+            }
+        };
+        gpu_bridge
+            .compositor
+            .set_output_color_space(hdr_negotiation.output_mode, hdr_negotiation.sdr_white_nits);
         gpu_bridge
             .compositor
             .graph
@@ -1930,6 +2300,10 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
             .faulty
             .randomize_time_offset();
 
+        let (dx_init_w, dx_init_h) = self
+            .bridge
+            .video_dimensions
+            .unwrap_or((surface_config.width, surface_config.height));
         let dx_bridge = if let Some(mpv) = &self.bridge.mpv {
             let win_clone = Arc::clone(&window);
             match hybrid_mpv_engine::DxBridge::new(
@@ -1937,12 +2311,23 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                 Arc::clone(&device),
                 Arc::clone(&queue),
                 &adapter,
-                surface_config.width,
-                surface_config.height,
-                true,
+                dx_init_w,
+                dx_init_h,
+                // mpv's FLIP_Y is for rendering into the OpenGL *default*
+                // framebuffer. We render into an FBO whose texture is later
+                // sampled by our own top-left-UV blit, so flipping here would
+                // display the video upside down.
+                false,
                 Some(Arc::new(move |_| win_clone.request_redraw())),
             ) {
-                Ok(dx) => Some(dx),
+                Ok(dx) => {
+                    let is_10bit_surface = matches!(
+                        surface_config.format,
+                        wgpu::TextureFormat::Rgb10a2Unorm | wgpu::TextureFormat::Rgba16Float
+                    );
+                    sync_mpv_hdr_options(mpv, hdr_negotiation, is_10bit_surface && dx.is_10bit());
+                    Some(dx)
+                }
                 Err(err) => {
                     if !mpv.is_subprocess() {
                         eprintln!(
@@ -1993,16 +2378,25 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
         self.last_window_title = self.bridge.ui.window_title.clone();
         window.set_title(&self.bridge.ui.window_title);
 
+        let last_dx_10bit = matches!(
+            surface_config.format,
+            wgpu::TextureFormat::Rgb10a2Unorm | wgpu::TextureFormat::Rgba16Float
+        ) && dx_bridge.as_ref().is_some_and(|dx| dx.is_10bit());
+
         self.state = Some(DesktopSurfaceState {
             window: Arc::clone(&window),
             surface,
             surface_config,
+            adapter,
             device,
             queue,
             gpu_bridge,
             subclass,
             accesskit,
             dx_bridge,
+            last_dx_video_dims: self.bridge.video_dimensions,
+            last_dx_10bit,
+            hdr_negotiation,
             last_frame_output: None,
             uploaded_image_sources: HashMap::new(),
         });
@@ -2086,11 +2480,21 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                     if let Some(st) = &mut self.state {
                         let dpr = scale_factor as f32;
                         let size = st.window.inner_size();
-                        let lw = ((size.width as f32) / dpr).round().max(320.0) as u32;
-                        let lh = ((size.height as f32) / dpr).round().max(240.0) as u32;
-                        st.gpu_bridge.update_instance_dpr(lw, lh, dpr);
-                        self.ui_dirty = true;
-                        st.window.request_redraw();
+                        if size.width > 0 && size.height > 0 {
+                            let lw = ((size.width as f32) / dpr).round().max(320.0) as u32;
+                            let lh = ((size.height as f32) / dpr).round().max(240.0) as u32;
+                            let _ = refresh_surface_hdr_if_needed(st, &mut self.bridge);
+                            st.surface_config.width = size.width;
+                            st.surface_config.height = size.height;
+                            st.surface.configure(&st.device, &st.surface_config);
+                            st.gpu_bridge.resize(&st.device, size.width, size.height);
+                            st.gpu_bridge.update_instance_dpr(lw, lh, dpr);
+                            if self.bridge.video_dimensions.is_none() {
+                                resize_idle_dx_bridge(st, size.width, size.height);
+                            }
+                            self.ui_dirty = true;
+                            st.window.request_redraw();
+                        }
                     }
                 }
                 ShellWindowEvent::FullscreenChanged(fs) => {
@@ -2196,9 +2600,21 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                         st.gpu_bridge
                             .resize(&st.device, new_size.width, new_size.height);
                         st.gpu_bridge.update_instance_dpr(lw, lh, dpr);
-                        if let Some(dx) = &st.dx_bridge {
-                            dx.resize(new_size.width, new_size.height);
+                        if self.bridge.video_dimensions.is_none() {
+                            resize_idle_dx_bridge(st, new_size.width, new_size.height);
                         }
+                        self.ui_dirty = true;
+                        st.window.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::Moved(_) => {
+                if let Some(st) = &mut self.state {
+                    let (changed, reconfig) = refresh_surface_hdr_if_needed(st, &mut self.bridge);
+                    if reconfig {
+                        st.surface.configure(&st.device, &st.surface_config);
+                    }
+                    if changed {
                         self.ui_dirty = true;
                         st.window.request_redraw();
                     }
@@ -2208,11 +2624,21 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                 if let Some(st) = &mut self.state {
                     let dpr = scale_factor as f32;
                     let size = st.window.inner_size();
-                    let lw = ((size.width as f32) / dpr).round().max(320.0) as u32;
-                    let lh = ((size.height as f32) / dpr).round().max(240.0) as u32;
-                    st.gpu_bridge.update_instance_dpr(lw, lh, dpr);
-                    self.ui_dirty = true;
-                    st.window.request_redraw();
+                    if size.width > 0 && size.height > 0 {
+                        let lw = ((size.width as f32) / dpr).round().max(320.0) as u32;
+                        let lh = ((size.height as f32) / dpr).round().max(240.0) as u32;
+                        let _ = refresh_surface_hdr_if_needed(st, &mut self.bridge);
+                        st.surface_config.width = size.width;
+                        st.surface_config.height = size.height;
+                        st.surface.configure(&st.device, &st.surface_config);
+                        st.gpu_bridge.resize(&st.device, size.width, size.height);
+                        st.gpu_bridge.update_instance_dpr(lw, lh, dpr);
+                        if self.bridge.video_dimensions.is_none() {
+                            resize_idle_dx_bridge(st, size.width, size.height);
+                        }
+                        self.ui_dirty = true;
+                        st.window.request_redraw();
+                    }
                 }
             }
             WindowEvent::ModifiersChanged(m) => {
@@ -2234,10 +2660,13 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                 if let Some((ref slider_target, rect)) = self.active_slider_drag.clone() {
                     if *slider_target == HitTarget::VolumeSlider {
                         let boost = self.bridge.ui.volume_boost_enabled;
+                        // Track is drawn inset 4px from the slider rect on each
+                        // side (layout.rs), so use the same inset bounds here or
+                        // the thumb and drag position won't line up (~4px drift).
                         let pct = self.bridge.ui.volume_spring.handle_drag(
                             self.cursor_dip.0,
-                            rect.x,
-                            rect.x + rect.width,
+                            rect.x + 4.0,
+                            rect.x + rect.width - 4.0,
                             boost,
                         );
                         self.bridge.set_volume_pct(pct);
@@ -2483,14 +2912,14 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                                 if !self.bridge.ui.is_live_stream && self.bridge.ui.duration_secs > 0.0 {
                                     self.bridge.seek_normalized(rx as f64);
                                 }
-                            }
-                            if region.target == HitTarget::VolumeSlider {
+                            } else if region.target == HitTarget::VolumeSlider {
                                 self.bridge.ui.volume_spring.dragging = true;
                                 let boost = self.bridge.ui.volume_boost_enabled;
+                                // Match the inset track geometry (layout.rs).
                                 let pct = self.bridge.ui.volume_spring.handle_drag(
                                     self.cursor_dip.0,
-                                    region.rect.x,
-                                    region.rect.x + region.rect.width,
+                                    region.rect.x + 4.0,
+                                    region.rect.x + region.rect.width - 4.0,
                                     boost,
                                 );
                                 self.bridge.set_volume_pct(pct);
@@ -2659,7 +3088,19 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                     MouseScrollDelta::PixelDelta(PhysicalPosition { x, y }) => (x as f32, y as f32),
                 };
 
-                if self.bridge.ui.active_modal == Some(ModalId::Settings) {
+                if let Some(kind) = self.bridge.ui.active_dropdown {
+                    let total = dropdown_total_items(kind, &self.bridge.ui);
+                    let max_scroll = (12.0 + (total as f32) * 30.0 - 240.0).max(0.0);
+                    if max_scroll > 0.5
+                        && matches!(
+                            hovered_target,
+                            Some(HitTarget::PopoverSurface | HitTarget::DropdownOption(_))
+                        )
+                    {
+                        self.bridge.ui.dropdown_scroll_y =
+                            (self.bridge.ui.dropdown_scroll_y + scroll_dy).clamp(0.0, max_scroll);
+                    }
+                } else if self.bridge.ui.active_modal == Some(ModalId::Settings) {
                     let over_shortcuts = self
                         .state
                         .as_ref()
@@ -2832,6 +3273,7 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                                     };
                                     self.bridge.ui.focused_target = Some(HitTarget::DropdownOption(cur));
                                     self.bridge.ui.focus_visible = true;
+                                    clamp_dropdown_scroll_to_focus(&mut self.bridge.ui, kind, cur);
                                     self.ui_dirty = true;
                                     if let Some(st) = &self.state {
                                         st.window.request_redraw();
@@ -2847,6 +3289,7 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                                     };
                                     self.bridge.ui.focused_target = Some(HitTarget::DropdownOption(cur));
                                     self.bridge.ui.focus_visible = true;
+                                    clamp_dropdown_scroll_to_focus(&mut self.bridge.ui, kind, cur);
                                     self.ui_dirty = true;
                                     if let Some(st) = &self.state {
                                         st.window.request_redraw();
@@ -2856,14 +3299,16 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                                 KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => {
                                     if let Some(HitTarget::DropdownOption(idx)) = self.bridge.ui.focused_target {
                                         self.bridge.apply_dropdown_option(idx);
-                                        self.bridge.ui.focused_target = Some(trigger);
-                                        self.bridge.ui.focus_visible = true;
-                                        self.ui_dirty = true;
-                                        if let Some(st) = &self.state {
-                                            st.window.request_redraw();
-                                        }
-                                        return;
+                                    } else {
+                                        self.bridge.ui.active_dropdown = None;
                                     }
+                                    self.bridge.ui.focused_target = Some(trigger);
+                                    self.bridge.ui.focus_visible = true;
+                                    self.ui_dirty = true;
+                                    if let Some(st) = &self.state {
+                                        st.window.request_redraw();
+                                    }
+                                    return;
                                 }
                                 _ => {}
                             }
@@ -2896,7 +3341,7 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                                 HitTarget::EqBandSlider(idx) => match code {
                                     KeyCode::ArrowLeft | KeyCode::ArrowDown => {
                                         let cur = self.bridge.equalizer.bands.get(*idx).copied().unwrap_or(0.0);
-                                        self.bridge.set_eq_band_debounced(*idx, cur - 1.0);
+                                        self.bridge.set_eq_band_debounced(*idx, cur - 0.5);
                                         self.ui_dirty = true;
                                         if let Some(st) = &self.state {
                                             st.window.request_redraw();
@@ -2905,7 +3350,7 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                                     }
                                     KeyCode::ArrowRight | KeyCode::ArrowUp => {
                                         let cur = self.bridge.equalizer.bands.get(*idx).copied().unwrap_or(0.0);
-                                        self.bridge.set_eq_band_debounced(*idx, cur + 1.0);
+                                        self.bridge.set_eq_band_debounced(*idx, cur + 0.5);
                                         self.ui_dirty = true;
                                         if let Some(st) = &self.state {
                                             st.window.request_redraw();
@@ -3383,10 +3828,18 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
         }
 
         let mut next_wake = self.input.next_wake_deadline(now, &ctx);
-        if let Some(click_deadline) = self.pending_video_click {
+        for candidate in [
+            self.pending_video_click,
+            self.drop_flush_at,
+            self.companion_subtitle_flush_at,
+            self.bridge.next_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             next_wake = Some(match next_wake {
-                Some(d) => d.min(click_deadline),
-                None => click_deadline,
+                Some(d) => d.min(candidate),
+                None => candidate,
             });
         }
         if anim_active {
@@ -3417,6 +3870,8 @@ fn has_active_ui_animations(ui: &UiState) -> bool {
         || ui.anim.modal_closing
         || ui.anim.playlist_t < 1.0
         || ui.anim.playlist_closing
+        || ui.anim.dropdown_t < 1.0
+        || ui.anim.bg_section_t < 1.0
         || ui.anim.bg_accordion_t < 1.0
         || ui.anim.bg_accordion_closing
         || ui.anim.accordion_card_animating()
@@ -3426,7 +3881,7 @@ fn has_active_ui_animations(ui: &UiState) -> bool {
         || ui
             .toasts
             .iter()
-            .any(|t| !t.downloading || t.enter_t < 1.0 || t.closing)
+            .any(|t| t.downloading || t.remaining_secs > 0.0 || t.enter_t < 1.0 || t.closing)
         || ui.anim.skip_t < 1.0
         || ui.anim.screenshot_t < 1.0
         || (ui.carousel_mode != CarouselMode::Hidden
@@ -3446,7 +3901,7 @@ fn has_active_ui_animations(ui: &UiState) -> bool {
                 | RecordingIndicatorMode::ClipActive { .. }
                 | RecordingIndicatorMode::Saved { .. }
         )
-        || ui.ab_loop != hybrid_ui::state::AbLoopState::Off
+        || (ui.ab_loop != hybrid_ui::state::AbLoopState::Off && ui.playing)
         || (ui.hover_tooltip_elapsed_secs < hybrid_ui::state::HOVER_TOOLTIP_DELAY_SECS
             && ui
                 .hovered_target
@@ -3645,7 +4100,7 @@ pub fn dispatch_accesskit_request(
                 }
                 HitTarget::EqBandSlider(idx) => {
                     let cur = bridge.equalizer.bands.get(idx).copied().unwrap_or(0.0);
-                    bridge.set_eq_band(idx, cur + dir);
+                    bridge.set_eq_band(idx, cur + dir * 0.5);
                     true
                 }
                 HitTarget::SpeedSlider => {
@@ -3674,10 +4129,19 @@ pub fn dispatch_accesskit_request(
     }
 }
 
+fn rects_overlap(a: DipRect, b: DipRect) -> bool {
+    a.x < b.x + b.width
+        && a.x + a.width > b.x
+        && a.y < b.y + b.height
+        && a.y + a.height > b.y
+}
+
 fn sync_hit_test_regions(subclass: &WindowSubclass, frame: &UiFrameOutput, _viewport_w: f32) {
-    let mut max_rect = None;
-    let mut drag_rect = None;
-    let mut exclusions = Vec::new();
+    let is_fullscreen = subclass.is_fullscreen();
+    let mut max_rect_with_z: Option<(i32, DipRect)> = None;
+    let mut drag_rect_with_z: Option<(i32, DipRect)> = None;
+    let mut prioritized_exclusions: Vec<(i32, DipRect)> = Vec::new();
+    let mut has_blocking_overlay = false;
 
     for region in &frame.hit_regions {
         let dr = DipRect::new(
@@ -3687,19 +4151,52 @@ fn sync_hit_test_regions(subclass: &WindowSubclass, frame: &UiFrameOutput, _view
             region.rect.height.round() as i32,
         );
         match region.target {
-            HitTarget::TitlebarMaximize => max_rect = Some(dr),
-            HitTarget::TitlebarDrag => drag_rect = Some(dr),
+            HitTarget::TitlebarMaximize => max_rect_with_z = Some((region.z_index, dr)),
+            HitTarget::TitlebarDrag => drag_rect_with_z = Some((region.z_index, dr)),
             HitTarget::TitlebarMinimize | HitTarget::TitlebarClose => {
-                exclusions.push(dr);
+                prioritized_exclusions.push((region.z_index, dr));
+            }
+            HitTarget::ModalBackdrop
+            | HitTarget::DropdownBackdrop
+            | HitTarget::CarouselClose
+            | HitTarget::CarouselConfirm => {
+                has_blocking_overlay = true;
+                if region.rect.y < 40.0 {
+                    prioritized_exclusions.push((region.z_index, dr));
+                }
             }
             _ => {
                 if region.rect.y < 40.0 {
-                    exclusions.push(dr);
+                    prioritized_exclusions.push((region.z_index, dr));
                 }
             }
         }
     }
 
+    // Sort highest Z-index first so RecordingStopClip (Z=2501) and modals are never starved.
+    prioritized_exclusions.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    // Suppress maximize button hit-testing when a blocking modal/overlay or higher-Z control
+    // (e.g. RecordingStopClip Z=2501) covers it. When the hover titlebar is visible in fullscreen
+    // with no modal/overlay, keep max_rect so clicking Restore exits fullscreen cleanly.
+    let max_rect = if has_blocking_overlay {
+        None
+    } else {
+        max_rect_with_z.and_then(|(max_z, mr)| {
+            let occluded = prioritized_exclusions
+                .iter()
+                .any(|(ez, er)| *ez > max_z && rects_overlap(mr, *er));
+            (!occluded).then_some(mr)
+        })
+    };
+
+    let drag_rect = if is_fullscreen || has_blocking_overlay {
+        None
+    } else {
+        drag_rect_with_z.map(|(_, dr)| dr)
+    };
+
+    let exclusions: Vec<DipRect> = prioritized_exclusions.into_iter().map(|(_, r)| r).collect();
     subclass.set_maximize_button_rect(max_rect);
     subclass.set_titlebar_drag_rect(drag_rect);
     subclass.set_hit_test_exclusions(exclusions);
@@ -3825,6 +4322,16 @@ pub fn run_desktop_app(
     user_data_dir: PathBuf,
 ) -> Result<(), String> {
     let rt = Arc::new(Runtime::new().map_err(|e| format!("tokio runtime failed: {e}"))?);
+    run_desktop_app_with_runtime(cli, single_instance, user_data_dir, rt)
+}
+
+/// Launches the live `winit` desktop player event loop using a caller-owned shared Tokio runtime.
+pub fn run_desktop_app_with_runtime(
+    cli: AppCliArgs,
+    single_instance: SingleInstanceServer,
+    user_data_dir: PathBuf,
+    rt: Arc<Runtime>,
+) -> Result<(), String> {
     let mut bridge = MediaBridge::new(user_data_dir, Arc::clone(&rt));
     if let Err(err) = bridge.init_mpv_engine() {
         eprintln!("[hybrid-app] mpv init deferred/unavailable: {err}");
@@ -3948,5 +4455,140 @@ fn is_interactive_control_for_space(target: &HitTarget) -> bool {
             .iter()
             .any(|c| c.id == id && matches!(c.input_type, BgControlInputType::Range { .. })),
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropdown_fade_keeps_the_frame_loop_awake() {
+        let mut ui = UiState::default();
+        // Nothing animating in the idle default state.
+        assert!(!has_active_ui_animations(&ui));
+
+        // Opening a dropdown resets dropdown_t to 0 on the next animation step.
+        ui.active_dropdown = Some(DropdownKind::SettingsTheme);
+        ui.step_animations(1.0 / 60.0);
+        assert!(ui.anim.dropdown_t < 1.0);
+        assert!(
+            has_active_ui_animations(&ui),
+            "an open dropdown must schedule redraws so its fade can advance while paused"
+        );
+
+        // Once the fade completes, no animation work remains.
+        for _ in 0..12 {
+            ui.step_animations(0.1);
+        }
+        assert_eq!(ui.anim.dropdown_t, 1.0);
+        assert!(!has_active_ui_animations(&ui));
+    }
+
+    #[test]
+    fn dropdown_closed_mid_fade_stops_the_frame_loop() {
+        let mut ui = UiState {
+            active_dropdown: Some(DropdownKind::SettingsTheme),
+            ..Default::default()
+        };
+        ui.step_animations(1.0 / 60.0);
+        assert!(ui.anim.dropdown_t < 1.0);
+        assert!(has_active_ui_animations(&ui));
+
+        // Dismiss while the fade is still in progress (Escape / click-outside).
+        ui.active_dropdown = None;
+        ui.step_animations(1.0 / 60.0);
+        assert_eq!(ui.anim.dropdown_t, 1.0);
+        // Let the unrelated first-frame background-section animation settle too.
+        for _ in 0..12 {
+            ui.step_animations(0.1);
+        }
+        assert!(
+            !has_active_ui_animations(&ui),
+            "a dismissed dropdown must not keep the frame loop awake forever"
+        );
+    }
+
+    #[test]
+    fn hdr_surface_negotiation_selects_hdr10_or_scrgb_only_when_display_hdr_active() {
+        let adapter_hw = wgpu::AdapterInfo {
+            name: "Mock DX12 GPU".into(),
+            vendor: 0x10DE,
+            device: 0,
+            device_type: wgpu::DeviceType::DiscreteGpu,
+            device_pci_bus_id: String::new(),
+            driver: String::new(),
+            driver_info: String::new(),
+            backend: wgpu::Backend::Dx12,
+            subgroup_min_size: 32,
+            subgroup_max_size: 32,
+            transient_saves_memory: Some(false),
+            limit_bucket: Default::default(),
+        };
+        let caps = wgpu::SurfaceCapabilities {
+            formats: vec![wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Rgb10a2Unorm],
+            format_capabilities: vec![
+                wgpu::SurfaceFormatCapabilities {
+                    format: wgpu::TextureFormat::Rgb10a2Unorm,
+                    color_spaces: wgpu::SurfaceColorSpaces::SRGB | wgpu::SurfaceColorSpaces::BT2100_PQ,
+                },
+                wgpu::SurfaceFormatCapabilities {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    color_spaces: wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR,
+                },
+            ],
+            present_modes: vec![wgpu::PresentMode::Fifo],
+            alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
+            usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        };
+
+        // 1. OS HDR OFF -> stays Auto SDR (10-bit Rgb10a2Unorm SDR)
+        let sdr_hdr = wgpu::DisplayHdrInfo {
+            coarse: Some(wgpu::DisplayCoarseRange {
+                high_dynamic_range: Some(false),
+                gamut: None,
+            }),
+            ..Default::default()
+        };
+        let neg_sdr = negotiate_surface_color_config(&caps, &adapter_hw, &sdr_hdr);
+        assert_eq!(neg_sdr.color_space, wgpu::SurfaceColorSpace::Auto);
+        assert_eq!(neg_sdr.output_mode, OutputColorMode::Sdr);
+        assert_eq!(neg_sdr.format, wgpu::TextureFormat::Rgb10a2Unorm);
+
+        // 2. OS HDR ON + BT2100_PQ supported -> HDR10 PQ
+        let hdr_on = wgpu::DisplayHdrInfo {
+            coarse: Some(wgpu::DisplayCoarseRange {
+                high_dynamic_range: Some(true),
+                gamut: Some(wgpu::DisplayGamut::Rec2020),
+            }),
+            luminance: Some(wgpu::DisplayLuminance {
+                max_nits: Some(1000.0),
+                sdr_white_nits: Some(240.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let neg_pq = negotiate_surface_color_config(&caps, &adapter_hw, &hdr_on);
+        assert_eq!(neg_pq.color_space, wgpu::SurfaceColorSpace::Bt2100Pq);
+        assert_eq!(neg_pq.output_mode, OutputColorMode::Hdr10Pq);
+        assert_eq!(neg_pq.format, wgpu::TextureFormat::Rgb10a2Unorm);
+        assert_eq!(neg_pq.sdr_white_nits, 240.0);
+        assert_eq!(neg_pq.peak_nits, Some(1000.0));
+
+        // 3. Only ExtendedSrgbLinear advertised -> scRGB linear fallback
+        let scrgb_caps = wgpu::SurfaceCapabilities {
+            formats: vec![wgpu::TextureFormat::Bgra8Unorm],
+            format_capabilities: vec![wgpu::SurfaceFormatCapabilities {
+                format: wgpu::TextureFormat::Rgba16Float,
+                color_spaces: wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR,
+            }],
+            present_modes: vec![wgpu::PresentMode::Fifo],
+            alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
+            usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        };
+        let neg_scrgb = negotiate_surface_color_config(&scrgb_caps, &adapter_hw, &hdr_on);
+        assert_eq!(neg_scrgb.color_space, wgpu::SurfaceColorSpace::ExtendedSrgbLinear);
+        assert_eq!(neg_scrgb.output_mode, OutputColorMode::ScRgbLinear);
+        assert_eq!(neg_scrgb.format, wgpu::TextureFormat::Rgba16Float);
     }
 }

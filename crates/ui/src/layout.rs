@@ -531,6 +531,51 @@ fn with_alpha(c: [f32; 4], alpha: f32) -> [f32; 4] {
     [c[0], c[1], c[2], alpha]
 }
 
+pub fn compute_main_viewport_width(state: &UiState) -> f32 {
+    let w = state.viewport_w.max(320.0);
+    let h = state.viewport_h.max(240.0);
+    let bp = BreakpointState::evaluate(w, h, state.playlist.open);
+    let raw_pw = bp.playlist_width();
+    let playlist_eased = cubic_bezier(0.16, 1.0, 0.3, 1.0, state.anim.playlist_t);
+    let playlist_w = if state.playlist.open {
+        raw_pw * playlist_eased
+    } else if state.anim.playlist_closing && state.anim.playlist_t < 1.0 {
+        raw_pw * (1.0 - playlist_eased)
+    } else {
+        0.0
+    };
+    (w - playlist_w).max(0.0)
+}
+
+fn format_youtube_quality_button_label(raw: &str) -> String {
+    if raw.eq_ignore_ascii_case("audio") || raw.eq_ignore_ascii_case("audio only") {
+        "Audio only".to_string()
+    } else if raw.eq_ignore_ascii_case("auto") {
+        "Auto".to_string()
+    } else {
+        let mapped = hybrid_core::network::map_quality_label(raw);
+        if mapped != "Auto" {
+            mapped.to_string()
+        } else if let Ok(stripped) = raw.trim_end_matches(['p', 'P']).parse::<f64>() {
+            hybrid_core::network::map_quality_label(&stripped.to_string()).to_string()
+        } else {
+            raw.to_string()
+        }
+    }
+}
+
+fn youtube_quality_button_font_and_pad(bp: BreakpointState) -> (f32, f32) {
+    if bp.max_w_1150_playlist {
+        (10.0, 4.0)
+    } else if bp.max_w_760 {
+        (10.5, 4.0)
+    } else if bp.max_w_860 {
+        (11.0, 5.0)
+    } else {
+        (13.0, 10.0)
+    }
+}
+
 /// Computes the complete `UiFrameOutput` for one frame using `taffy` flexbox/box layout.
 pub fn build_ui_frame(state: &UiState) -> UiFrameOutput {
     let w = state.viewport_w.max(320.0);
@@ -664,6 +709,84 @@ pub fn build_ui_frame(state: &UiState) -> UiFrameOutput {
             b.apply_subtree_anim(welcome_cp, w * 0.5, h * 0.72, kf, false);
             b.hit_regions.truncate(welcome_cp.hit);
         }
+    }
+
+    // 3b. Audio-Only Mode stage (`player.js:422-432`, `app.js:2335-2353`)
+    if !state.welcome_active && state.is_audio_only && !state.loading_visible {
+        let card_w = (main_w - 64.0).clamp(240.0, 420.0);
+        let card_h = 188.0;
+        let card_rect = RectPx::new(
+            (main_w - card_w) * 0.5,
+            ((h - card_h) * 0.46).max(TITLEBAR_HEIGHT + 24.0),
+            card_w,
+            card_h,
+        );
+        b.push_glass(
+            "audio-mode-stage",
+            ZIndex::VIDEO_OVERLAY_BASE,
+            card_rect,
+            RootTokens::RADIUS_LG,
+            None,
+            ChameleonSkin::None,
+            &theme,
+            None,
+        );
+        let icon_box = RectPx::new(
+            card_rect.x + (card_rect.width - 56.0) * 0.5,
+            card_rect.y + 26.0,
+            56.0,
+            56.0,
+        );
+        b.push_solid(
+            "audio-mode-icon-ring",
+            ZIndex::VIDEO_OVERLAY_BASE,
+            icon_box,
+            with_alpha(theme.accent, 0.16),
+            [28.0; 4],
+            1.0,
+            with_alpha(theme.accent, 0.45),
+            None,
+        );
+        b.push_svg(
+            "audio-mode-icon",
+            ZIndex::VIDEO_OVERLAY_BASE,
+            SvgId::CtrlAudioTrack,
+            SvgVariant::Default,
+            RectPx::new(icon_box.x + 15.0, icon_box.y + 15.0, 26.0, 26.0),
+            rgba_f32_to_u8(theme.accent),
+            None,
+        );
+        let title_text = if state.window_title.trim().is_empty()
+            || state.window_title == "Hybrid Player"
+        {
+            "Audio Playback"
+        } else {
+            state.window_title.as_str()
+        };
+        b.push_text(
+            "audio-mode-title",
+            ZIndex::VIDEO_OVERLAY_BASE,
+            RectPx::new(card_rect.x + 20.0, card_rect.y + 98.0, card_rect.width - 40.0, 24.0),
+            title_text,
+            FontRole::Display,
+            16.0,
+            600,
+            theme.text_primary,
+            TextAlign::Center,
+            Some(card_rect),
+        );
+        b.push_text(
+            "audio-mode-badge",
+            ZIndex::VIDEO_OVERLAY_BASE,
+            RectPx::new(card_rect.x + 20.0, card_rect.y + 130.0, card_rect.width - 40.0, 18.0),
+            "AUDIO ONLY",
+            FontRole::Mono,
+            11.0,
+            600,
+            theme.text_secondary,
+            TextAlign::Center,
+            Some(card_rect),
+        );
     }
 
     // 4. Control Bar & Progress Bar (`z: 1350`, or Unlock Pill `z: 56` when locked)
@@ -998,6 +1121,24 @@ fn build_titlebar(
     );
 
     let brand_l = taffy.layout(brand_node).unwrap();
+    if tb_colors.has_text_shadow {
+        for (suffix, dx, dy, alpha) in [
+            ("shadow-top", 0.0_f32, -0.75_f32, 180_u8),
+            ("shadow-left", -0.75, 0.5, 195),
+            ("shadow-right", 0.75, 0.5, 195),
+            ("shadow", 0.0, 1.25, 235),
+        ] {
+            b.push_svg(
+                format!("titlebar-brand-mark-{suffix}"),
+                ZIndex::TITLEBAR,
+                SvgId::BrandMarkTitlebar,
+                SvgVariant::Default,
+                RectPx::new(brand_l.location.x + dx, brand_l.location.y + dy, 20.0, 20.0),
+                [0, 0, 0, alpha],
+                None,
+            );
+        }
+    }
     b.push_svg(
         "titlebar-brand-mark",
         ZIndex::TITLEBAR,
@@ -1016,24 +1157,31 @@ fn build_titlebar(
         20.0,
     );
     if tb_colors.has_text_shadow {
-        b.push_text_spaced(
-            "titlebar-title-shadow",
-            ZIndex::TITLEBAR,
-            RectPx::new(
-                title_rect.x,
-                title_rect.y + 1.0,
-                title_rect.width,
-                title_rect.height,
-            ),
-            state.window_title.clone(),
-            FontRole::Display,
-            12.0,
-            600,
-            0.3,
-            [0.0, 0.0, 0.0, 0.75],
-            TextAlign::Left,
-            None,
-        );
+        for (shadow_id, dx, dy, alpha) in [
+            ("titlebar-title-shadow-top", 0.0_f32, -0.75_f32, 0.72_f32),
+            ("titlebar-title-shadow-left", -0.75, 0.5, 0.78),
+            ("titlebar-title-shadow-right", 0.75, 0.5, 0.78),
+            ("titlebar-title-shadow", 0.0, 1.25, 0.94),
+        ] {
+            b.push_text_spaced(
+                shadow_id,
+                ZIndex::TITLEBAR,
+                RectPx::new(
+                    title_rect.x + dx,
+                    title_rect.y + dy,
+                    title_rect.width,
+                    title_rect.height,
+                ),
+                state.window_title.clone(),
+                FontRole::Display,
+                12.0,
+                600,
+                0.3,
+                [0.0, 0.0, 0.0, alpha],
+                TextAlign::Left,
+                None,
+            );
+        }
     }
     b.push_text_spaced(
         "titlebar-title",
@@ -1122,22 +1270,29 @@ fn build_titlebar(
         );
         // Parity with Electron `.titlebar-btn` (`main.css:271-299`): the button surface is
         // transparent at rest, so no rounded dark backing is drawn here. Legibility over bright
-        // video comes from the icon drop shadow below.
+        // video comes from the multi-directional icon halo & drop shadow below.
         if tb_colors.has_text_shadow && !(hovered && target == HitTarget::TitlebarClose) {
-            b.push_svg(
-                format!("{id}-shadow"),
-                ZIndex::TITLEBAR,
-                svg,
-                SvgVariant::Default,
-                RectPx::new(
-                    svg_rect.x,
-                    svg_rect.y + 1.0,
-                    svg_rect.width,
-                    svg_rect.height,
-                ),
-                [0, 0, 0, 200],
-                None,
-            );
+            for (suffix, dx, dy, alpha) in [
+                ("shadow-top", 0.0_f32, -0.75_f32, 180_u8),
+                ("shadow-left", -0.75, 0.5, 195),
+                ("shadow-right", 0.75, 0.5, 195),
+                ("shadow", 0.0, 1.25, 235),
+            ] {
+                b.push_svg(
+                    format!("{id}-{suffix}"),
+                    ZIndex::TITLEBAR,
+                    svg,
+                    SvgVariant::Default,
+                    RectPx::new(
+                        svg_rect.x + dx,
+                        svg_rect.y + dy,
+                        svg_rect.width,
+                        svg_rect.height,
+                    ),
+                    [0, 0, 0, alpha],
+                    None,
+                );
+            }
         }
         let icon_tint = if hovered && target == HitTarget::TitlebarClose {
             [255, 255, 255, 255]
@@ -1777,7 +1932,7 @@ fn build_controls_bar(
         let thumb_rect = RectPx::new(hx, prog_rect.y - 120.0, 192.0, 108.0);
         b.push_glass(
             "progress-hover-thumb",
-            ZIndex::SEEK_INDICATOR,
+            ZIndex::PROGRESS_HOVER_THUMB,
             thumb_rect,
             10.0,
             None,
@@ -1787,7 +1942,7 @@ fn build_controls_bar(
         );
         b.image_slots.push(UiImageSlot {
             id: "progress-hover-thumb-img".to_string(),
-            z_index: ZIndex::SEEK_INDICATOR,
+            z_index: ZIndex::PROGRESS_HOVER_THUMB,
             rect: thumb_rect,
             corner_radius: 10.0,
             opacity: if state.hover_thumb_loading { 0.62 } else { 1.0 },
@@ -1799,7 +1954,7 @@ fn build_controls_bar(
         if state.hover_thumb_loading {
             b.push_solid(
                 "progress-hover-thumb-dim",
-                ZIndex::SEEK_INDICATOR,
+                ZIndex::PROGRESS_HOVER_THUMB,
                 thumb_rect,
                 rgba(8, 9, 11, 0.38),
                 [10.0; 4],
@@ -1812,7 +1967,7 @@ fn build_controls_bar(
                 + state.hover_thumb_shimmer_phase * (thumb_rect.width + shimmer_w);
             b.push_solid(
                 "progress-hover-thumb-shimmer",
-                ZIndex::SEEK_INDICATOR,
+                ZIndex::PROGRESS_HOVER_THUMB,
                 RectPx::new(shimmer_x, thumb_rect.y, shimmer_w, thumb_rect.height),
                 rgba(255, 255, 255, 0.13),
                 [0.0; 4],
@@ -1839,7 +1994,7 @@ fn build_controls_bar(
         );
         b.push_solid(
             "progress-hover-thumb-time-bg",
-            ZIndex::SEEK_INDICATOR + 1,
+            ZIndex::PROGRESS_HOVER_THUMB + 1,
             badge_r,
             rgba(0, 0, 0, 0.88),
             [5.0; 4],
@@ -1849,7 +2004,7 @@ fn build_controls_bar(
         );
         b.push_text(
             "progress-hover-thumb-time",
-            ZIndex::SEEK_INDICATOR + 1,
+            ZIndex::PROGRESS_HOVER_THUMB + 1,
             badge_r,
             hover_time_label,
             FontRole::Mono,
@@ -2064,7 +2219,7 @@ fn build_controls_bar(
             variant: SvgVariant::Default,
             target: HitTarget::YoutubeQualityButton,
             size: btn_sz,
-            active: false,
+            active: state.active_dropdown == Some(DropdownKind::YoutubeQuality),
         });
     }
     right_items.push(BtnItem {
@@ -2304,15 +2459,17 @@ fn build_controls_bar(
     let mut right_nodes = Vec::new();
     for item in &right_items {
         let item_w = if item.id == "btnYoutubeQuality" {
+            let (font_px, pad_x) = youtube_quality_button_font_and_pad(*bp);
+            let disp_lbl = format_youtube_quality_button_label(&state.youtube_quality_label);
             let lbl_w = measure_text_width(
-                &state.youtube_quality_label,
+                &disp_lbl,
                 FontRole::Ui,
-                12.0,
+                font_px,
                 600,
                 0.0,
                 state.font_config,
             );
-            (lbl_w + 16.0).clamp(item.size, 72.0)
+            (lbl_w + pad_x * 2.0).max(item.size)
         } else {
             item.size
         };
@@ -2709,38 +2866,20 @@ fn build_controls_bar(
                 None,
             );
         } else if item.id == "btnYoutubeQuality" {
-            let label = if state.youtube_quality_label.eq_ignore_ascii_case("audio")
-                || state.youtube_quality_label.eq_ignore_ascii_case("audio only")
-            {
-                "Audio only".to_string()
-            } else if state.youtube_quality_label.eq_ignore_ascii_case("auto") {
-                "Auto".to_string()
-            } else {
-                let mapped = hybrid_core::network::map_quality_label(&state.youtube_quality_label);
-                if mapped != "Auto" {
-                    mapped.to_string()
-                } else if let Ok(stripped) = state
-                    .youtube_quality_label
-                    .trim_end_matches(['p', 'P'])
-                    .parse::<f64>()
-                {
-                    hybrid_core::network::map_quality_label(&stripped.to_string()).to_string()
-                } else {
-                    state.youtube_quality_label.clone()
-                }
-            };
+            let (font_px, _) = youtube_quality_button_font_and_pad(*bp);
+            let label = format_youtube_quality_button_label(&state.youtube_quality_label);
             b.push_text(
                 "btnYoutubeQuality-label",
                 ctrl_z,
                 RectPx::new(
                     rect.x,
-                    rect.y + (rect.height - 16.0) * 0.5,
+                    rect.y + (rect.height - (font_px + 4.0)) * 0.5,
                     rect.width,
-                    16.0,
+                    font_px + 4.0,
                 ),
                 label,
                 FontRole::Ui,
-                12.0,
+                font_px,
                 600,
                 if item.active { theme.accent } else { [1.0; 4] },
                 TextAlign::Center,
@@ -3350,8 +3489,10 @@ fn build_overlays(
         );
     }
 
-    // Loading Spinner (`main.css:482-517`: 48x48 ring + animated accent arc dots)
-    if state.loading_visible {
+    // Loading Spinner (`main.css:482-517`: 48x48 ring + animated accent arc dots).
+    // For network/YouTube loads the 58px network spinner replaces this one;
+    // drawing both produces two concentric circles.
+    if state.loading_visible && !state.network_loading_visible {
         let rect = RectPx::new((main_w - 48.0) * 0.5, (h - 48.0) * 0.5, 48.0, 48.0);
         b.push_solid(
             "loading-spinner",
@@ -3366,19 +3507,23 @@ fn build_overlays(
         let cx = rect.x + rect.width * 0.5;
         let cy = rect.y + rect.height * 0.5;
         let base_angle = state.anim.spinner_phase * std::f32::consts::TAU;
-        for step in 0..8 {
-            let t = (step as f32) / 8.0;
-            let angle = base_angle - t * (std::f32::consts::PI * 1.15);
+        // One single circle: the 3px ring above plus one short accent arc that
+        // sits on the same radius, exactly like CSS `border-top-color` + spin.
+        const ARC_STEPS: usize = 16;
+        let arc_span = std::f32::consts::FRAC_PI_2;
+        let arc_start = base_angle - std::f32::consts::FRAC_PI_2 - arc_span * 0.5;
+        for step in 0..ARC_STEPS {
+            let t = step as f32 / ARC_STEPS as f32;
+            let angle = arc_start + t * arc_span;
             let dot_r = 18.0;
-            let dx = cx + angle.cos() * dot_r - 2.5;
-            let dy = cy + angle.sin() * dot_r - 2.5;
-            let alpha = (1.0 - t * 0.85).clamp(0.15, 1.0);
+            let px = cx + angle.cos() * dot_r;
+            let py = cy + angle.sin() * dot_r;
             b.push_solid(
                 format!("loading-spinner-dot-{step}"),
                 ZIndex::LOADING_SPINNER,
-                RectPx::new(dx, dy, 5.0, 5.0),
-                with_alpha(theme.accent, alpha),
-                [2.5; 4],
+                RectPx::new(px - 1.5, py - 1.5, 3.0, 3.0),
+                with_alpha(theme.accent, 1.0),
+                [1.5; 4],
                 0.0,
                 [0.0; 4],
                 None,
@@ -3402,19 +3547,23 @@ fn build_overlays(
         let cx = rect.x + rect.width * 0.5;
         let cy = rect.y + rect.height * 0.5;
         let base_angle = state.anim.spinner_phase * std::f32::consts::TAU;
-        for step in 0..10 {
-            let t = (step as f32) / 10.0;
-            let angle = base_angle - t * (std::f32::consts::PI * 0.9);
+        // One single circle: a 3px translucent ring with a single 90° accent
+        // arc on the same radius, exactly like Electron's CSS spinner.
+        const ARC_STEPS: usize = 16;
+        let arc_span = std::f32::consts::FRAC_PI_2;
+        let arc_start = base_angle - std::f32::consts::FRAC_PI_2 - arc_span * 0.5;
+        for step in 0..ARC_STEPS {
+            let t = step as f32 / ARC_STEPS as f32;
+            let angle = arc_start + t * arc_span;
             let dot_r = 26.0;
-            let dx = cx + angle.cos() * dot_r - 2.5;
-            let dy = cy + angle.sin() * dot_r - 2.5;
-            let alpha = (1.0 - t * 0.9).clamp(0.1, 1.0);
+            let px = cx + angle.cos() * dot_r;
+            let py = cy + angle.sin() * dot_r;
             b.push_solid(
                 format!("network-loading-dot-{step}"),
                 ZIndex::NETWORK_LOADING_SPINNER,
-                RectPx::new(dx, dy, 5.0, 5.0),
-                with_alpha(theme.accent, alpha),
-                [2.5; 4],
+                RectPx::new(px - 1.5, py - 1.5, 3.0, 3.0),
+                with_alpha(theme.accent, 1.0),
+                [1.5; 4],
                 0.0,
                 [0.0; 4],
                 None,
@@ -3566,7 +3715,7 @@ fn build_overlays(
                     .trim_end_matches('.')
             )
         };
-        let stats_rows = [
+        let mut stats_rows = vec![
             ("Resolution:", fallback(&state.stats_overlay.resolution)),
             ("Bitrate:", fallback(&state.stats_overlay.bitrate)),
             (
@@ -3575,15 +3724,20 @@ fn build_overlays(
             ),
             ("FPS:", fallback(&state.stats_overlay.fps)),
             ("Codec:", fallback(&state.stats_overlay.codec)),
+            ("HWDec:", fallback(&state.stats_overlay.hwdec)),
             ("Speed:", speed_str),
             ("Buffer:", format!("{:.1}s", state.stats_overlay.cache_secs)),
         ];
+        if state.is_youtube {
+            stats_rows.push(("YT Quality:", fallback(&state.youtube_quality_label)));
+        }
         let max_val_w = stats_rows
             .iter()
             .map(|(_, v)| measure_text_width(v, FontRole::Mono, 12.0, 600, 0.0, state.font_config))
             .fold(0.0_f32, f32::max);
         let overlay_w = (156.0 + max_val_w).clamp(260.0, (main_w - 30.0).max(260.0));
-        let rect = RectPx::new(15.0, 50.0, overlay_w, 186.0);
+        let overlay_h = 12.0 + (stats_rows.len() as f32) * 23.0 + 13.0;
+        let rect = RectPx::new(15.0, 50.0, overlay_w, overlay_h);
         b.push_glass(
             "stats-overlay",
             ZIndex::STATS_AND_AB_LOOP,
@@ -4224,26 +4378,25 @@ fn build_overlays(
             if let Some(last) = b.glass_panels.last_mut() {
                 last.glass.fill_color_0 = [18.0 / 255.0, 18.0 / 255.0, 18.0 / 255.0, 0.96];
                 last.glass.fill_color_1 = [18.0 / 255.0, 18.0 / 255.0, 18.0 / 255.0, 0.96];
+                // Match Electron `.screenshot-preview` (main.css:1113):
+                // `box-shadow: 0 12px 36px rgba(0,0,0,0.75), 0 0 0 1px rgba(255,255,255,0.18)`.
+                // CSS box-shadow rings are drawn OUTSIDE the box, so use the
+                // shader's outer ring (not border_width, which paints inside
+                // and doubled the apparent ring to 4px).
                 last.glass.shadow_blur = 36.0;
                 last.glass.shadow_offset = [0.0, 12.0];
+                last.glass.border_width = 0.0;
                 if state.anim.screenshot_deleting {
-                    last.glass.border_width = 2.0;
-                    last.glass.border_color_0 = [1.0, 77.0 / 255.0, 77.0 / 255.0, 1.0];
-                    last.glass.border_color_1 = [1.0, 77.0 / 255.0, 77.0 / 255.0, 1.0];
-                    last.glass.border_color_2 = [1.0, 77.0 / 255.0, 77.0 / 255.0, 1.0];
+                    // `.deleting` (main.css:1133): red ring + red glow.
                     last.glass.outer_ring_width = 2.0;
                     last.glass.outer_ring_color = [1.0, 77.0 / 255.0, 77.0 / 255.0, 1.0];
                     last.glass.shadow_color = [1.0, 77.0 / 255.0, 77.0 / 255.0, 0.4];
                 } else if is_restored_badge {
-                    last.glass.border_width = 2.0;
-                    last.glass.border_color_0 = [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 1.0];
-                    last.glass.border_color_1 = [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 1.0];
-                    last.glass.border_color_2 = [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 1.0];
+                    // `.restoring` (main.css:1139): 2px #34d399 ring + green glow.
                     last.glass.outer_ring_width = 2.0;
                     last.glass.outer_ring_color = [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 1.0];
                     last.glass.shadow_color = [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 0.35];
                 } else {
-                    last.glass.border_width = 1.0;
                     last.glass.outer_ring_width = 1.0;
                     last.glass.outer_ring_color = [1.0, 1.0, 1.0, 0.18];
                     last.glass.shadow_color = [0.0, 0.0, 0.0, 0.75];
@@ -4480,23 +4633,24 @@ fn build_overlays(
             );
             if let Some(last) = b.glass_panels.last_mut() {
                 last.glass.opacity *= carousel_opacity;
-                last.glass.shadow_color[3] *= carousel_opacity;
+                // Match Electron `.screenshot-preview.carousel-mode` (main.css:1221):
+                // `0 8px 28px rgba(0,0,0,0.5), 0 0 0 1px rgba(255,255,255,0.08)`.
+                last.glass.shadow_blur = 28.0;
+                last.glass.shadow_offset = [0.0, 8.0];
+                last.glass.border_width = 0.0;
+                last.glass.outer_ring_width = 1.0;
+                last.glass.outer_ring_color = [1.0, 1.0, 1.0, 0.08];
+                last.glass.shadow_color = [0.0, 0.0, 0.0, 0.5 * carousel_opacity];
                 if state.anim.screenshot_deleting {
-                    last.glass.border_width = 2.0;
-                    last.glass.border_color_0 = [1.0, 77.0 / 255.0, 77.0 / 255.0, 1.0];
-                    last.glass.border_color_1 = [1.0, 77.0 / 255.0, 77.0 / 255.0, 1.0];
-                    last.glass.border_color_2 = [1.0, 77.0 / 255.0, 77.0 / 255.0, 1.0];
                     last.glass.outer_ring_width = 2.0;
                     last.glass.outer_ring_color = [1.0, 77.0 / 255.0, 77.0 / 255.0, 1.0];
-                    last.glass.shadow_color = [1.0, 77.0 / 255.0, 77.0 / 255.0, 0.4];
                 } else if is_restoring_carousel {
-                    last.glass.border_width = 2.0;
-                    last.glass.border_color_0 = [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 1.0];
-                    last.glass.border_color_1 = [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 1.0];
-                    last.glass.border_color_2 = [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 1.0];
+                    // `.carousel-mode.restoring` (main.css:1244): green ring + glow.
                     last.glass.outer_ring_width = 2.0;
                     last.glass.outer_ring_color = [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 1.0];
-                    last.glass.shadow_color = [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 0.35];
+                    last.glass.shadow_blur = 36.0;
+                    last.glass.shadow_offset = [0.0, 12.0];
+                    last.glass.shadow_color = [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 0.40 * carousel_opacity];
                 }
             }
             b.image_slots.push(UiImageSlot {
@@ -4794,6 +4948,7 @@ fn build_overlays(
         let is_update_avail = toast.kind == ToastKind::UpdateAvailable;
         let is_update_ok = toast.kind == ToastKind::UpdateSuccess;
         let is_update = is_update_avail || is_update_ok;
+        let is_error = toast.kind == ToastKind::Error || !toast.actions.is_empty();
         let text_w = measure_text_width(
             &toast.message,
             FontRole::Ui,
@@ -4822,10 +4977,37 @@ fn build_overlays(
         } else {
             0.0
         };
+        // Error toasts may carry up to two action buttons. Measure them before
+        // sizing the pill so the message and the action row cannot overlap.
+        let action_widths: Vec<f32> = if is_error {
+            toast
+                .actions
+                .iter()
+                .map(|act| {
+                    (measure_text_width(
+                        &act.label,
+                        FontRole::Ui,
+                        11.5,
+                        600,
+                        0.0,
+                        state.font_config,
+                    ) + 16.0)
+                        .max(52.0)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let actions_total: f32 = action_widths.iter().map(|width| width + 6.0).sum();
         let tw = if is_update_avail {
             (40.0 + text_w + 10.0 + ver_w + action_w + 36.0).clamp(280.0, (w - 24.0).min(560.0))
         } else if is_update_ok {
             (38.0 + text_w + 36.0).clamp(180.0, (w - 24.0).min(460.0))
+        } else if is_error {
+            // 14px left pad + text + 6px gap + 28px close hit + actions + 14px right pad.
+            (text_w + 48.0 + actions_total)
+                .clamp(140.0, (w - 24.0).min(560.0))
+                .min(w - 24.0)
         } else {
             (text_w + 40.0).clamp(120.0, 320.0).min(w - 24.0)
         };
@@ -4921,7 +5103,7 @@ fn build_overlays(
                 13.0,
                 500,
                 fg,
-                TextAlign::Left,
+                TextAlign::Center,
                 Some(rect),
             );
             if let Some(ver) = &ver_str {
@@ -5066,7 +5248,7 @@ fn build_overlays(
                 13.0,
                 500,
                 fg,
-                TextAlign::Left,
+                TextAlign::Center,
                 Some(rect),
             );
             b.push_svg(
@@ -5084,7 +5266,7 @@ fn build_overlays(
                 close_r,
                 CursorHint::Pointer,
             );
-        } else if toast.kind == ToastKind::Error || !toast.actions.is_empty() {
+        } else if is_error {
             let close_r = RectPx::new(rect.x + rect.width - 28.0, rect.y + 9.0, 22.0, 22.0);
             b.push_svg(
                 format!("toast-close-{}", toast.id),
@@ -5102,16 +5284,13 @@ fn build_overlays(
                 CursorHint::Pointer,
             );
             let mut cur_act_x = close_r.x - 6.0;
-            for (idx, act) in toast.actions.iter().enumerate() {
-                let act_lbl_w = measure_text_width(
-                    &act.label,
-                    FontRole::Ui,
-                    11.5,
-                    600,
-                    0.0,
-                    state.font_config,
-                );
-                let aw = (act_lbl_w + 16.0).max(52.0);
+            for (idx, (act, aw)) in toast
+                .actions
+                .iter()
+                .zip(action_widths.iter())
+                .enumerate()
+            {
+                let aw = *aw;
                 cur_act_x -= aw;
                 let act_r = RectPx::new(cur_act_x, rect.y + 7.0, aw, 26.0);
                 cur_act_x -= 6.0;
@@ -5166,7 +5345,7 @@ fn build_overlays(
             b.push_text_wrapped(
                 format!("toast-msg-{}", toast.id),
                 ZIndex::TOAST_CONTAINER,
-                RectPx::new(rect.x + 12.0, rect.y + 10.0, rect.width - 24.0, 30.0),
+                RectPx::new(rect.x + 12.0, rect.y + 5.0, rect.width - 24.0, 30.0),
                 toast.message.clone(),
                 FontRole::Ui,
                 13.0,
@@ -7223,14 +7402,21 @@ fn build_modal(
                     );
                 };
 
-            let draw_action_btn = |b: &mut FrameBuilder,
-                                   id: &str,
-                                   rect: RectPx,
-                                   label: &str,
-                                   target: HitTarget,
-                                   danger: bool| {
-                let hovered = b.is_hovered(target.clone());
-                let (bg, br, fg) = if danger {
+            let draw_action_btn_opt = |b: &mut FrameBuilder,
+                                       id: &str,
+                                       rect: RectPx,
+                                       label: &str,
+                                       target: HitTarget,
+                                       danger: bool,
+                                       disabled: bool| {
+                let hovered = !disabled && b.is_hovered(target.clone());
+                let (bg, br, fg) = if disabled {
+                    (
+                        pill_idle_bg,
+                        pill_idle_border,
+                        theme.text_tertiary,
+                    )
+                } else if danger {
                     (
                         if hovered {
                             rgba(229, 9, 20, 0.22)
@@ -7282,7 +7468,17 @@ fn build_modal(
                     TextAlign::Center,
                     Some(body_clip),
                 );
-                b.push_hit(target, z, rect, CursorHint::Pointer);
+                if !disabled {
+                    b.push_hit(target, z, rect, CursorHint::Pointer);
+                }
+            };
+            let draw_action_btn = |b: &mut FrameBuilder,
+                                   id: &str,
+                                   rect: RectPx,
+                                   label: &str,
+                                   target: HitTarget,
+                                   danger: bool| {
+                draw_action_btn_opt(b, id, rect, label, target, danger, false);
             };
 
             let mut cursor_y = panel_rect.y + 84.0 - scroll_y;
@@ -8242,6 +8438,60 @@ fn build_modal(
                         TextAlign::Left,
                         Some(body_clip),
                     );
+                    let pot_txt = if state.youtube_pot_active {
+                        "POT: Active"
+                    } else {
+                        "POT: Inactive"
+                    };
+                    let pot_w = (measure_text_width(
+                        pot_txt,
+                        FontRole::Ui,
+                        10.5,
+                        600,
+                        0.0,
+                        state.font_config,
+                    ) + 18.0)
+                        .clamp(82.0, 130.0);
+                    let pot_r = RectPx::new(
+                        content_x + content_w - 16.0 - pot_w,
+                        st_card_y + 11.0,
+                        pot_w,
+                        20.0,
+                    );
+                    b.push_solid(
+                        "ytdlp-pot-badge",
+                        z,
+                        pot_r,
+                        if state.youtube_pot_active {
+                            rgba(34, 197, 94, 0.12)
+                        } else {
+                            pill_idle_bg
+                        },
+                        [10.0; 4],
+                        1.0,
+                        if state.youtube_pot_active {
+                            rgba(34, 197, 94, 0.30)
+                        } else {
+                            pill_idle_border
+                        },
+                        Some(body_clip),
+                    );
+                    b.push_text(
+                        "ytdlp-pot-lbl",
+                        z,
+                        RectPx::new(pot_r.x + 6.0, pot_r.y + 3.0, pot_r.width - 12.0, 14.0),
+                        pot_txt,
+                        FontRole::Ui,
+                        10.5,
+                        600,
+                        if state.youtube_pot_active {
+                            rgba8(0x4a, 0xde, 0x80, 255)
+                        } else {
+                            theme.text_tertiary
+                        },
+                        TextAlign::Center,
+                        Some(body_clip),
+                    );
                     // Row 1: Engine Version
                     let r_ver_y = st_card_y + 42.0;
                     b.push_text(
@@ -8358,8 +8608,16 @@ fn build_modal(
                         TextAlign::Left,
                         Some(body_clip),
                     );
-                    if state.ytdlp_update_available {
-                        let upd_label = if let Some(latest) = &state.ytdlp_latest_version {
+                    let check_lbl = if state.ytdlp_checking {
+                        "Checking..."
+                    } else {
+                        "Check for Updates"
+                    };
+                    let check_disabled = state.ytdlp_checking || state.ytdlp_updating;
+                    if state.ytdlp_update_available || state.ytdlp_updating {
+                        let upd_label = if state.ytdlp_updating {
+                            "Updating...".to_string()
+                        } else if let Some(latest) = &state.ytdlp_latest_version {
                             let clean = latest.strip_prefix('v').unwrap_or(latest.as_str());
                             format!("Update to v{clean}")
                         } else {
@@ -8375,30 +8633,33 @@ fn build_modal(
                         ) + 22.0)
                             .clamp(106.0, 168.0);
                         let upd_x = content_x + content_w - 16.0 - upd_w;
-                        draw_action_btn(
+                        draw_action_btn_opt(
                             b,
                             "ytdlp-check-btn",
                             RectPx::new(upd_x - 134.0, r_act_y, 128.0, 27.0),
-                            "Check for Updates",
+                            check_lbl,
                             HitTarget::YtdlpCheckUpdate,
                             false,
+                            check_disabled,
                         );
-                        draw_action_btn(
+                        draw_action_btn_opt(
                             b,
                             "ytdlp-update-btn",
                             RectPx::new(upd_x, r_act_y, upd_w, 27.0),
                             &upd_label,
                             HitTarget::YtdlpPerformUpdate,
                             false,
+                            state.ytdlp_updating,
                         );
                     } else {
-                        draw_action_btn(
+                        draw_action_btn_opt(
                             b,
                             "ytdlp-check-btn",
                             RectPx::new(content_x + content_w - 144.0, r_act_y, 128.0, 27.0),
-                            "Check for Updates",
+                            check_lbl,
                             HitTarget::YtdlpCheckUpdate,
                             false,
+                            check_disabled,
                         );
                     }
 
@@ -8565,18 +8826,27 @@ fn build_modal(
                         "yt-account-hint",
                         z,
                         RectPx::new(yt_card.x + 15.0, yt_card.y + 54.0, yt_card.width - 30.0, 44.0),
-                        "Click \"Sign in to YouTube\" to authenticate via a clean browser window. Session cookies sync automatically for 4K and restricted streams.",
+                        if state.youtube_signed_in {
+                            "Signed in to YouTube. Authenticated session enables 4K streams, age-restricted videos, and prevents bot-detection throttling."
+                        } else {
+                            "Click \"Sign in to YouTube\" to authenticate via a clean browser window. Session cookies sync automatically for 4K and restricted streams."
+                        },
                         FontRole::Ui, 11.5, 400, theme.text_secondary, TextAlign::Left, Some(body_clip),
                     );
                     if state.youtube_signed_in {
                         let hw = (yt_card.width - 38.0) * 0.5;
-                        draw_action_btn(
+                        draw_action_btn_opt(
                             b,
                             "yt-switch-btn",
                             RectPx::new(yt_card.x + 15.0, yt_card.y + 108.0, hw, 30.0),
-                            "Switch Account",
+                            if state.youtube_auth_in_flight {
+                                "Signing in..."
+                            } else {
+                                "Switch Account"
+                            },
                             HitTarget::YoutubeSwitchAccount,
                             false,
+                            state.youtube_auth_in_flight,
                         );
                         draw_action_btn(
                             b,
@@ -8593,11 +8863,16 @@ fn build_modal(
                             yt_card.width - 30.0,
                             30.0,
                         );
+                        let signin_bg = if state.youtube_auth_in_flight {
+                            with_alpha(theme.accent, 0.45)
+                        } else {
+                            theme.accent
+                        };
                         b.push_solid(
                             "yt-signin-bg",
                             z,
                             signin_r,
-                            theme.accent,
+                            signin_bg,
                             [8.0; 4],
                             0.0,
                             [0.0; 4],
@@ -8607,24 +8882,40 @@ fn build_modal(
                             "yt-signin-lbl",
                             z,
                             RectPx::new(signin_r.x, signin_r.y + 6.0, signin_r.width, 18.0),
-                            "Sign in to YouTube",
+                            if state.youtube_auth_in_flight {
+                                "Signing in..."
+                            } else {
+                                "Sign in to YouTube"
+                            },
                             FontRole::Ui,
                             12.0,
                             700,
-                            [1.0; 4],
+                            if state.youtube_auth_in_flight {
+                                [1.0, 1.0, 1.0, 0.72]
+                            } else {
+                                [1.0; 4]
+                            },
                             TextAlign::Center,
                             Some(body_clip),
                         );
-                        b.push_hit(HitTarget::YoutubeSignIn, z, signin_r, CursorHint::Pointer);
+                        if !state.youtube_auth_in_flight {
+                            b.push_hit(HitTarget::YoutubeSignIn, z, signin_r, CursorHint::Pointer);
+                        }
                     }
                     let optb_w = (yt_card.width - 38.0) * 0.5;
-                    draw_action_btn(
+                    let import_r = RectPx::new(yt_card.x + 15.0, yt_card.y + 146.0, optb_w, 27.0);
+                    draw_action_btn_opt(
                         b,
                         "yt-import-browser-btn",
-                        RectPx::new(yt_card.x + 15.0, yt_card.y + 146.0, optb_w, 27.0),
-                        "Import Browser Cookies",
+                        import_r,
+                        if state.youtube_import_in_flight {
+                            "Importing..."
+                        } else {
+                            "Import Browser Cookies"
+                        },
                         HitTarget::YoutubeImportBrowserCookies,
                         false,
+                        state.youtube_import_in_flight,
                     );
                     draw_action_btn(
                         b,
@@ -9744,7 +10035,14 @@ fn build_modal(
                 };
                 let snap = |v: f32| -> f32 { (v * dpr).round() / dpr };
                 let border_1px = (1.0 * dpr).floor().max(1.0) / dpr;
-                let (pop_x_raw, pop_w_raw, pop_bottom, gallery_h) = if bp.max_w_950 {
+                let stacked_vertical = bp.max_w_640;
+                let (pop_x_raw, pop_w_raw, pop_bottom, gallery_h) = if stacked_vertical {
+                    // `@media (max-width: 640px)` (`settings.css:2276-2280`):
+                    // vertical column layout with min-height: 64px per card.
+                    let pw = (w - 32.0).max(220.0);
+                    let col_h = (5.0_f32 * 64.0 + 4.0 * 8.0 + 8.0).min((h - 190.0).max(220.0));
+                    (16.0, pw, 72.0, col_h)
+                } else if bp.max_w_950 {
                     let avail = (w - right_pad - panel_rect.width - 28.0).max(240.0);
                     (16.0, avail, 72.0, (h - 210.0).clamp(120.0, 200.0))
                 } else {
@@ -9917,21 +10215,35 @@ fn build_modal(
                 let gap = 8.0;
                 let avail_w = (pop_rect.width - 38.0 - gap * 4.0).max(120.0);
                 let content_avail = (avail_w - 2.0 * kinds.len() as f32).max(20.0);
-                let card_h = snap((gallery_h - 8.0).max(80.0));
+                let horiz_card_h = snap((gallery_h - 8.0).max(80.0));
+                let vert_card_w = snap((pop_rect.width - 38.0).max(160.0));
+                let vert_card_h = snap(((gallery_h - 8.0 - gap * 4.0) / 5.0).max(64.0));
                 let card_y = snap(pop_rect.y + 83.2);
                 let mut cur_x = content_left;
+                let mut cur_y = card_y;
                 for (idx, ((kind, check_svg, name, desc), flex_w)) in
                     kinds.into_iter().zip(weights).enumerate()
                 {
-                    let raw_card_w = (content_avail * (flex_w / weight_sum) + 2.0).max(24.0);
-                    let card_start = snap(cur_x);
-                    let card_end = snap(cur_x + raw_card_w);
-                    let card_w = (card_end - card_start).max(24.0);
-                    let card_rect = RectPx::new(card_start, card_y, card_w, card_h);
-                    cur_x += raw_card_w + gap;
+                    let (card_w, card_rect) = if stacked_vertical {
+                        let r = RectPx::new(content_left, snap(cur_y), vert_card_w, vert_card_h);
+                        cur_y += vert_card_h + gap;
+                        (vert_card_w, r)
+                    } else {
+                        let raw_card_w = (content_avail * (flex_w / weight_sum) + 2.0).max(24.0);
+                        let card_start = snap(cur_x);
+                        let card_end = snap(cur_x + raw_card_w);
+                        let cw = (card_end - card_start).max(24.0);
+                        let r = RectPx::new(card_start, card_y, cw, horiz_card_h);
+                        cur_x += raw_card_w + gap;
+                        (cw, r)
+                    };
                     let is_sel = kind == state.welcome_background;
                     let is_hov = b.is_hovered(HitTarget::BgAccordionCard(kind));
-                    let reveal = reveals[idx].clamp(0.0, 1.0);
+                    let reveal = if stacked_vertical {
+                        1.0
+                    } else {
+                        reveals[idx].clamp(0.0, 1.0)
+                    };
                     if is_sel {
                         let mut drop_shadow = GlassRect::new(
                             card_rect.x,
@@ -10300,7 +10612,11 @@ fn build_floating_popovers(
         return;
     }
 
-    let z = ZIndex::BG_ACCORDION_POPOVER + 50;
+    let z = if state.active_dropdown == Some(DropdownKind::YoutubeQuality) {
+        ZIndex::CONTROLS_WRAPPER + ZIndex::QUALITY_DROPDOWN
+    } else {
+        ZIndex::BG_ACCORDION_POPOVER + 50
+    };
     let is_light = state.theme == ThemeMode::Light;
     fn find_trigger(regions: &[HitRegion], tgt: &HitTarget) -> Option<RectPx> {
         regions
@@ -10417,6 +10733,10 @@ fn build_floating_popovers(
                     .map(|q| {
                         if q.eq_ignore_ascii_case("auto") {
                             "Auto".to_string()
+                        } else if q.eq_ignore_ascii_case("loading...")
+                            || q.eq_ignore_ascii_case("loading")
+                        {
+                            "Loading...".to_string()
                         } else if q.eq_ignore_ascii_case("audio")
                             || q.eq_ignore_ascii_case("audio only")
                         {
@@ -10468,41 +10788,56 @@ fn build_floating_popovers(
         if !items.is_empty() {
             let trig = find_trigger(&b.hit_regions, &trigger_target)
                 .unwrap_or_else(|| RectPx::new((w - 160.0) * 0.5, (h - 140.0) * 0.5, 160.0, 32.0));
+            // Match Electron `.quality-dropdown` / `.custom-select-dropdown`:
+            // 160px minimum width, 13px labels, 6px padding, no separate drop
+            // shadow primitive (the CSS shadow is subtle and drawn by the
+            // glass/border itself here).
+            const DROPDOWN_FONT_PX: f32 = 13.0;
             let max_lbl_w = items
                 .iter()
-                .map(|s| measure_text_width(s, FontRole::Ui, 12.0, 500, 0.0, state.font_config))
+                .map(|s| {
+                    measure_text_width(
+                        s,
+                        FontRole::Ui,
+                        DROPDOWN_FONT_PX,
+                        500,
+                        0.0,
+                        state.font_config,
+                    )
+                })
                 .fold(0.0_f32, f32::max);
-            let menu_w = trig.width.max(max_lbl_w + 40.0).min((w - 16.0).max(120.0));
-            let row_h = 28.0_f32;
-            let menu_h = 8.0 + (items.len() as f32) * row_h;
-            let mx = trig.x.clamp(8.0, (w - menu_w - 8.0).max(8.0));
-            let below_y = trig.y + trig.height + 4.0;
-            let above_y = trig.y - menu_h - 4.0;
-            let my = if below_y + menu_h <= h - 8.0 {
-                below_y
-            } else if above_y >= 8.0 {
+            let menu_w = trig
+                .width
+                .max(max_lbl_w + 48.0)
+                .max(160.0)
+                .min((w - 16.0).max(160.0));
+            let row_h = 30.0_f32;
+            let full_h = 12.0 + (items.len() as f32) * row_h;
+            let menu_h = full_h.min(240.0);
+            let max_scroll = (full_h - menu_h).max(0.0);
+            let scroll_y = state.dropdown_scroll_y.clamp(0.0, max_scroll);
+            // Electron anchors the menu to the trigger's right edge and opens
+            // above it (`right:0; bottom:calc(100% + 8px)`).
+            let mx = (trig.x + trig.width - menu_w)
+                .clamp(8.0, (w - menu_w - 8.0).max(8.0));
+            let above_y = trig.y - menu_h - 8.0;
+            let below_y = trig.y + trig.height + 8.0;
+            let my = if above_y >= 8.0 {
                 above_y
+            } else if below_y + menu_h <= h - 8.0 {
+                below_y
             } else {
                 (h - menu_h - 8.0).max(8.0)
             };
             let menu_rect = RectPx::new(mx, my, menu_w, menu_h);
-            dropdown_origin = (menu_rect.x + menu_rect.width * 0.5, menu_rect.y + 10.0);
-
-            b.push_solid(
-                "dropdown-menu-shadow",
-                z,
-                RectPx::new(
-                    menu_rect.x - 1.0,
-                    menu_rect.y + 4.0,
-                    menu_rect.width + 2.0,
-                    menu_rect.height + 6.0,
-                ),
-                rgba(0, 0, 0, 0.36),
-                [11.0; 4],
-                0.0,
-                [0.0; 4],
-                None,
+            let inner_clip = RectPx::new(
+                menu_rect.x + 2.0,
+                menu_rect.y + 6.0,
+                (menu_rect.width - 4.0).max(1.0),
+                (menu_rect.height - 12.0).max(1.0),
             );
+            dropdown_origin = (menu_rect.x + menu_rect.width * 0.5, menu_rect.y + 12.0);
+
             b.push_solid(
                 "dropdown-menu-bg",
                 z,
@@ -10515,62 +10850,101 @@ fn build_floating_popovers(
             );
             b.push_hit(HitTarget::PopoverSurface, z, menu_rect, CursorHint::Default);
 
+            let opt_w = if max_scroll > 0.5 {
+                menu_w - 18.0
+            } else {
+                menu_w - 12.0
+            };
             for (idx, lbl) in items.iter().enumerate() {
                 let r = RectPx::new(
-                    menu_rect.x + 4.0,
-                    menu_rect.y + 4.0 + (idx as f32) * row_h,
-                    menu_w - 8.0,
+                    menu_rect.x + 6.0,
+                    menu_rect.y + 6.0 + (idx as f32) * row_h - scroll_y,
+                    opt_w,
                     row_h,
                 );
-                let is_sel = idx == selected_idx;
-                let is_hov = b.is_hovered(HitTarget::DropdownOption(idx));
-                if is_sel || is_hov {
+                if r.y + r.height <= inner_clip.y || r.y >= inner_clip.y + inner_clip.height {
+                    continue;
+                }
+                let is_dummy_loading = lbl.eq_ignore_ascii_case("loading...")
+                    || lbl.eq_ignore_ascii_case("loading");
+                let is_sel = !is_dummy_loading && idx == selected_idx;
+                let is_hov = !is_dummy_loading && b.is_hovered(HitTarget::DropdownOption(idx));
+                let is_foc = !is_dummy_loading
+                    && state.focus_visible
+                    && state.focused_target == Some(HitTarget::DropdownOption(idx));
+                if is_sel || is_hov || is_foc {
                     b.push_solid(
                         format!("dropdown-opt-bg-{idx}"),
                         z,
                         r,
                         if is_sel {
                             theme.accent_dim
+                        } else if is_foc {
+                            if is_light {
+                                rgba(0, 0, 0, 0.08)
+                            } else {
+                                rgba(255, 255, 255, 0.11)
+                            }
                         } else if is_light {
                             rgba(0, 0, 0, 0.06)
                         } else {
                             rgba(255, 255, 255, 0.08)
                         },
                         [7.0; 4],
-                        0.0,
-                        [0.0; 4],
-                        Some(menu_rect),
+                        if is_foc { 1.0 } else { 0.0 },
+                        if is_foc { theme.accent } else { [0.0; 4] },
+                        Some(inner_clip),
                     );
                 }
                 b.push_text(
                     format!("dropdown-opt-lbl-{idx}"),
                     z,
-                    RectPx::new(r.x + 10.0, r.y + 5.0, r.width - 28.0, 18.0),
+                    RectPx::new(r.x + 10.0, r.y + 7.0, r.width - 20.0, 18.0),
                     lbl.clone(),
                     FontRole::Ui,
-                    12.0,
+                    13.0,
                     if is_sel { 600 } else { 500 },
-                    if is_sel {
+                    if is_dummy_loading {
+                        theme.text_secondary
+                    } else if is_sel {
                         theme.accent
                     } else {
                         theme.text_primary
                     },
                     TextAlign::Left,
+                    Some(inner_clip),
+                );
+                if !is_dummy_loading {
+                    let hit_top = r.y.max(inner_clip.y);
+                    let hit_bot = (r.y + r.height).min(inner_clip.y + inner_clip.height);
+                    if hit_bot - hit_top > 1.0 {
+                        b.push_hit(
+                            HitTarget::DropdownOption(idx),
+                            z,
+                            RectPx::new(r.x, hit_top, r.width, hit_bot - hit_top),
+                            CursorHint::Pointer,
+                        );
+                    }
+                }
+            }
+            if max_scroll > 0.5 {
+                let track_h = inner_clip.height;
+                let thumb_h = (track_h * (menu_h / full_h)).clamp(20.0, track_h);
+                let thumb_y = inner_clip.y + (scroll_y / max_scroll) * (track_h - thumb_h);
+                b.push_solid(
+                    "dropdown-scroll-thumb",
+                    z,
+                    RectPx::new(menu_rect.x + menu_w - 7.0, thumb_y, 3.5, thumb_h),
+                    if is_light {
+                        rgba(0, 0, 0, 0.22)
+                    } else {
+                        rgba(255, 255, 255, 0.20)
+                    },
+                    [2.0; 4],
+                    0.0,
+                    [0.0; 4],
                     Some(menu_rect),
                 );
-                if is_sel {
-                    b.push_solid(
-                        format!("dropdown-opt-dot-{idx}"),
-                        z,
-                        RectPx::new(r.x + r.width - 14.0, r.y + 11.0, 6.0, 6.0),
-                        theme.accent,
-                        [3.0; 4],
-                        0.0,
-                        [0.0; 4],
-                        Some(menu_rect),
-                    );
-                }
-                b.push_hit(HitTarget::DropdownOption(idx), z, r, CursorHint::Pointer);
             }
         }
         if state.anim.dropdown_t < 0.999 {
@@ -11327,6 +11701,7 @@ fn build_focus_ring_and_tooltip(
                     | HitTarget::PlaylistSearch
                     | HitTarget::NetworkStreamInput
                     | HitTarget::ShortcutSearch
+                    | HitTarget::DropdownOption(_)
             ) {
                 if let Some(reg) = b.hit_regions.iter().rev().find(|r| &r.target == target) {
                     let is_1px_style = matches!(

@@ -639,13 +639,16 @@ pub struct UiState {
     pub active_modal: Option<ModalId>,
     pub closing_modal: Option<ModalId>,
     pub active_dropdown: Option<DropdownKind>,
+    pub dropdown_scroll_y: f32,
     pub active_color_picker: Option<ColorPickerTarget>,
     pub color_picker_hue: f32,
 
     // Playback & Control Bar
     pub playing: bool,
+    pub is_audio_only: bool,
     pub is_youtube: bool,
     pub is_live_stream: bool,
+    pub youtube_qualities_loading: bool,
     pub youtube_quality_label: String,
     pub youtube_quality_options: Vec<String>,
     pub current_secs: f64,
@@ -736,9 +739,14 @@ pub struct UiState {
     pub recording_shortcut_preview: Option<String>,
     pub custom_shortcuts: BTreeMap<String, String>,
     pub youtube_signed_in: bool,
+    pub youtube_pot_active: bool,
+    pub youtube_import_in_flight: bool,
+    pub youtube_auth_in_flight: bool,
     pub ytdlp_status_text: String,
     pub ytdlp_version: String,
     pub ytdlp_update_available: bool,
+    pub ytdlp_checking: bool,
+    pub ytdlp_updating: bool,
     pub ytdlp_latest_version: Option<String>,
     pub gridmotion_custom_pictures: Vec<String>,
     /// Scroll offset (px) in Settings modal; 0.0 shows Appearance/Behavior/Screenshots at top.
@@ -805,11 +813,14 @@ impl Default for UiState {
             active_modal: None,
             closing_modal: None,
             active_dropdown: None,
+            dropdown_scroll_y: 0.0,
             active_color_picker: None,
             color_picker_hue: 217.0,
             playing: false,
+            is_audio_only: false,
             is_youtube: false,
             is_live_stream: false,
+            youtube_qualities_loading: false,
             youtube_quality_label: "Auto".to_string(),
             youtube_quality_options: vec![
                 "auto".to_string(),
@@ -913,9 +924,14 @@ impl Default for UiState {
             recording_shortcut_preview: None,
             custom_shortcuts: BTreeMap::new(),
             youtube_signed_in: false,
+            youtube_pot_active: false,
+            youtube_import_in_flight: false,
+            youtube_auth_in_flight: false,
             ytdlp_status_text: "Ready".to_string(),
             ytdlp_version: "Bundled".to_string(),
             ytdlp_update_available: false,
+            ytdlp_checking: false,
+            ytdlp_updating: false,
             ytdlp_latest_version: None,
             gridmotion_custom_pictures: Vec::new(),
             settings_scroll_y: 0.0,
@@ -1444,6 +1460,12 @@ impl UiState {
         if dropdown_open && !self.anim.dropdown_was_open {
             self.anim.dropdown_t = 0.0;
         }
+        // A dropdown can be dismissed before its 180ms fade-in finishes. Without
+        // completing the progress here, `dropdown_t` would stay < 1.0 forever and
+        // `has_active_ui_animations` would keep the frame loop awake permanently.
+        if !dropdown_open && self.anim.dropdown_was_open {
+            self.anim.dropdown_t = 1.0;
+        }
         self.anim.dropdown_was_open = dropdown_open;
         if dropdown_open && self.anim.dropdown_t < 1.0 {
             self.anim.dropdown_t = (self.anim.dropdown_t + dt / 0.18).min(1.0);
@@ -1828,6 +1850,9 @@ impl UiState {
     }
 
     pub fn push_toast(&mut self, mut toast: ToastItem) {
+        if toast.kind == ToastKind::UpdateAvailable {
+            self.toasts.retain(|t| t.kind != ToastKind::UpdateAvailable);
+        }
         toast.actions.truncate(2);
         if toast.remaining_secs <= 0.0 {
             toast.remaining_secs = ToastItem::default_ttl_secs(toast.kind);

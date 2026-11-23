@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
-use crate::types::WelcomeBackgroundKind;
+use crate::types::{OutputColorMode, WelcomeBackgroundKind};
 
 /// Identifier for a texture bound in [`UiQuadPass`] or [`crate::FrameCompositor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
@@ -326,6 +326,8 @@ pub struct UiQuadPass {
     instance_capacity: usize,
     textures: BTreeMap<u32, TextureSlot>,
     next_id: u32,
+    output_mode: OutputColorMode,
+    sdr_white_nits: f32,
 }
 
 impl UiQuadPass {
@@ -487,6 +489,8 @@ impl UiQuadPass {
             instance_capacity: Self::INITIAL_CAPACITY,
             textures: BTreeMap::new(),
             next_id: UiTextureId::FIRST_DYNAMIC_ID,
+            output_mode: OutputColorMode::Sdr,
+            sdr_white_nits: 203.0,
         };
 
         pass.create_or_update_owned(
@@ -771,6 +775,11 @@ impl UiQuadPass {
             .expect("UiTextureId::WHITE bind group must always exist")
     }
 
+    pub fn set_output_color_space(&mut self, mode: OutputColorMode, sdr_white_nits: f32) {
+        self.output_mode = mode;
+        self.sdr_white_nits = sdr_white_nits.max(80.0);
+    }
+
     pub(crate) fn upload_instances(
         &mut self,
         device: &wgpu::Device,
@@ -780,7 +789,12 @@ impl UiQuadPass {
         instances: &[UiQuadInstanceGpu],
     ) {
         let globals = UiQuadGlobals {
-            viewport: [viewport_w.max(1) as f32, viewport_h.max(1) as f32, 0.0, 0.0],
+            viewport: [
+                viewport_w.max(1) as f32,
+                viewport_h.max(1) as f32,
+                self.output_mode as u32 as f32,
+                self.sdr_white_nits,
+            ],
         };
         queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
 

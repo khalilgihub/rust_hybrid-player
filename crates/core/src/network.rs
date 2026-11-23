@@ -55,32 +55,47 @@ pub fn is_private_network_url(value: &str) -> bool {
 
 /// Maps a YouTube format height to the same label as Electron's `_mapQualityLabel`.
 pub fn map_quality_label(height: &str) -> &'static str {
-    if height == "audio" {
+    let trimmed = height.trim();
+    if trimmed.eq_ignore_ascii_case("audio") || trimmed.eq_ignore_ascii_case("audio only") {
         return "Audio only";
     }
+    let token = trimmed.split_whitespace().next().unwrap_or(trimmed);
+    if token.eq_ignore_ascii_case("4k")
+        || token.eq_ignore_ascii_case("2160")
+        || token.eq_ignore_ascii_case("2160p")
+    {
+        return "4K";
+    }
+    if token.eq_ignore_ascii_case("8k")
+        || token.eq_ignore_ascii_case("4320")
+        || token.eq_ignore_ascii_case("4320p")
+    {
+        return "8K";
+    }
 
-    let Ok(height) = height.trim().parse::<f64>() else {
+    let numeric_str = token.strip_suffix(['p', 'P']).unwrap_or(token);
+    let Ok(height_val) = numeric_str.parse::<f64>() else {
         return "Auto";
     };
-    if !height.is_finite() || height <= 0.0 {
+    if !height_val.is_finite() || height_val <= 0.0 {
         return "Auto";
     }
 
-    if height >= 3200.0 {
+    if height_val >= 3200.0 {
         "8K"
-    } else if height >= 1800.0 {
+    } else if height_val >= 1800.0 {
         "4K"
-    } else if height >= 1200.0 {
+    } else if height_val >= 1200.0 {
         "1440p (HD)"
-    } else if height >= 900.0 {
+    } else if height_val >= 900.0 {
         "1080p"
-    } else if height >= 576.0 {
+    } else if height_val >= 576.0 {
         "720p"
-    } else if height >= 400.0 {
+    } else if height_val >= 400.0 {
         "480p"
-    } else if height >= 300.0 {
+    } else if height_val >= 300.0 {
         "360p"
-    } else if height >= 180.0 {
+    } else if height_val >= 180.0 {
         "240p"
     } else {
         "144p"
@@ -231,15 +246,15 @@ mod tests {
     #[test]
     fn maps_audio_and_invalid_values_exactly() {
         assert_eq!(map_quality_label("audio"), "Audio only");
+        assert_eq!(map_quality_label("Audio"), "Audio only");
+        assert_eq!(map_quality_label("AUDIO"), "Audio only");
+        assert_eq!(map_quality_label("audio "), "Audio only");
+        assert_eq!(map_quality_label("audio only"), "Audio only");
         for value in [
             "auto",
-            "Audio",
-            "AUDIO",
-            "audio ",
             "",
             " ",
             "abc",
-            "1080p",
             "NaN",
             "Infinity",
             "-Infinity",
@@ -250,6 +265,24 @@ mod tests {
         ] {
             assert_eq!(map_quality_label(value), "Auto", "input: {value:?}");
         }
+    }
+
+    #[test]
+    fn maps_quality_strings_with_p_or_k_suffix() {
+        assert_eq!(map_quality_label("1080p"), "1080p");
+        assert_eq!(map_quality_label("1080P"), "1080p");
+        assert_eq!(map_quality_label("720p"), "720p");
+        assert_eq!(map_quality_label("1440p"), "1440p (HD)");
+        assert_eq!(map_quality_label("1440p (HD)"), "1440p (HD)");
+        assert_eq!(map_quality_label("1080p (HD)"), "1080p");
+        assert_eq!(map_quality_label("2160p"), "4K");
+        assert_eq!(map_quality_label("4320p"), "8K");
+        assert_eq!(map_quality_label("4k"), "4K");
+        assert_eq!(map_quality_label("4K"), "4K");
+        assert_eq!(map_quality_label("4K (UHD)"), "4K");
+        assert_eq!(map_quality_label("8k"), "8K");
+        assert_eq!(map_quality_label("8K"), "8K");
+        assert_eq!(map_quality_label("8K (UHD)"), "8K");
     }
 
     #[test]

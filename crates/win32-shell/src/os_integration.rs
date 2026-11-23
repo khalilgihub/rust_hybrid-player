@@ -51,7 +51,7 @@ use windows::Win32::UI::Shell::{
     SHCNE_ASSOCCHANGED, SHCNF_FLUSH, SHFILEOPSTRUCTW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    IsIconic, SetForegroundWindow, ShowWindowAsync, SW_RESTORE,
 };
 
 use crate::error::{Result, Win32ShellError};
@@ -239,6 +239,16 @@ impl SingleInstanceServer {
                     continue;
                 }
 
+                // Close the race where shutdown sets `stop` (and pokes) after the
+                // loop condition was checked but before this pipe existed: without
+                // this check the thread could block forever in ConnectNamedPipe.
+                if stop.load(Ordering::Acquire) {
+                    unsafe {
+                        let _ = CloseHandle(pipe);
+                    }
+                    break;
+                }
+
                 let connected = match unsafe { ConnectNamedPipe(pipe, None) } {
                     Ok(()) => true,
                     Err(e) => e.code().0 as u32 == ERROR_PIPE_CONNECTED.0,
@@ -269,13 +279,16 @@ impl SingleInstanceServer {
                         }
                     }
 
-                    if !payload.is_empty() {
+                    if !payload.is_empty() && !stop.load(Ordering::Acquire) {
                         if let Some(args) = decode_pipe_args(&payload) {
                             if raw_hwnd != 0 {
                                 let hwnd = HWND(raw_hwnd as *mut c_void);
                                 unsafe {
+                                    // Use ShowWindowAsync so the background pipe thread never
+                                    // performs a synchronous cross-thread SendMessage that could
+                                    // deadlock with SingleInstanceServer::drop() -> handle.join().
                                     if IsIconic(hwnd).as_bool() {
-                                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                                        let _ = ShowWindowAsync(hwnd, SW_RESTORE);
                                     }
                                     let _ = SetForegroundWindow(hwnd);
                                 }
@@ -301,8 +314,10 @@ impl SingleInstanceServer {
 impl Drop for SingleInstanceServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        // Poke the pipe so blocking ConnectNamedPipe wakes immediately.
-        let _ = send_args_over_pipe(&self.pipe_name, &[]);
+        // Poke the pipe so blocking ConnectNamedPipe wakes immediately. A single
+        // attempt is enough: if the listener has not created the pipe yet it
+        // will exit on its own after observing `stop`.
+        poke_pipe_once(&self.pipe_name);
         if let Ok(mut guard) = self.listener_thread.lock() {
             if let Some(handle) = guard.take() {
                 let _ = handle.join();
@@ -318,10 +333,32 @@ impl Drop for SingleInstanceServer {
 }
 
 /// Connect to an existing instance's named pipe and forward CLI arguments.
+///
+/// The primary instance holds the mutex from the very start of `acquire()` but
+/// only starts its pipe listener after window/GPU initialization (seconds
+/// later). A secondary instance — e.g. a YouTube link opened from the browser
+/// — can hit that window, so wait long enough for the pipe to come up instead
+/// of failing with ERROR_FILE_NOT_FOUND and exiting.
 pub fn send_args_over_pipe(pipe_name: &str, args: &[String]) -> Result<()> {
+    send_args_over_pipe_with_retries(pipe_name, args, 60, 100)
+}
+
+/// Single-attempt variant used to wake a listener during shutdown. If the pipe
+/// does not exist yet the listener will observe `stop` at the top of its loop
+/// and exit on its own, so retrying only adds latency to fast shutdowns.
+fn poke_pipe_once(pipe_name: &str) {
+    let _ = send_args_over_pipe_with_retries(pipe_name, &[], 1, 0);
+}
+
+fn send_args_over_pipe_with_retries(
+    pipe_name: &str,
+    args: &[String],
+    attempts: usize,
+    retry_delay_ms: u64,
+) -> Result<()> {
     let wide_pipe = to_wide_null(pipe_name);
     let mut last_err = None;
-    for attempt in 0..10 {
+    for attempt in 0..attempts {
         let handle = unsafe {
             CreateFileW(
                 PCWSTR(wide_pipe.as_ptr()),
@@ -351,8 +388,8 @@ pub fn send_args_over_pipe(pipe_name: &str, args: &[String]) -> Result<()> {
             }
             Err(e) => {
                 last_err = Some(e);
-                if attempt < 9 {
-                    std::thread::sleep(Duration::from_millis(25));
+                if attempt + 1 < attempts && retry_delay_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(retry_delay_ms));
                 }
             }
         }
@@ -540,6 +577,14 @@ pub fn create_start_menu_shortcut(
             fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
             pid: 5,
         };
+        // Obtain the interface first so a cast failure cannot leak the
+        // CoTaskMemAlloc buffer below.
+        let store: IPropertyStore = shell_link.cast().map_err(|e| Win32ShellError::HResult {
+            api: "IShellLinkW::cast(IPropertyStore)",
+            hr: e.code().0,
+            message: e.message(),
+        })?;
+
         let byte_len = app_id_wide.len() * std::mem::size_of::<u16>();
         let mem = CoTaskMemAlloc(byte_len) as *mut u16;
         if mem.is_null() {
@@ -564,11 +609,6 @@ pub fn create_start_menu_shortcut(
             },
         };
 
-        let store: IPropertyStore = shell_link.cast().map_err(|e| Win32ShellError::HResult {
-            api: "IShellLinkW::cast(IPropertyStore)",
-            hr: e.code().0,
-            message: e.message(),
-        })?;
         let set_res = store.SetValue(&pkey, &propvar);
         let _ = PropVariantClear(&mut propvar);
         set_res.map_err(|e| Win32ShellError::HResult {
@@ -753,16 +793,30 @@ pub fn cleanup_temp_files(temp_dir: &Path, current_pid: u32, is_shutting_down: b
                 .and_then(parse_pid_prefix);
             if let Some(owner_pid) = pid_opt {
                 if should_clean_pid(owner_pid) {
-                    if let Ok(children) = fs::read_dir(&full_path) {
-                        for child in children.flatten() {
-                            let child_path = child.path();
-                            if trash_file(&child_path).is_err() {
-                                let _ = fs::remove_file(&child_path);
+                    if full_path.is_dir() {
+                        if let Ok(children) = fs::read_dir(&full_path) {
+                            for child in children.flatten() {
+                                let child_path = child.path();
+                                if trash_file(&child_path).is_err() {
+                                    let _ = fs::remove_file(&child_path);
+                                }
                             }
                         }
+                        if fs::remove_dir(&full_path).is_err() {
+                            let _ = fs::remove_dir_all(&full_path);
+                        }
+                    } else if trash_file(&full_path).is_err() {
+                        let _ = fs::remove_file(&full_path);
                     }
-                    if fs::remove_dir(&full_path).is_err() {
+                }
+            }
+        } else if let Some(rest) = name.strip_prefix("hybrid-undo-") {
+            if let Some(owner_pid) = parse_pid_prefix(rest) {
+                if should_clean_pid(owner_pid) {
+                    if full_path.is_dir() {
                         let _ = fs::remove_dir_all(&full_path);
+                    } else if trash_file(&full_path).is_err() {
+                        let _ = fs::remove_file(&full_path);
                     }
                 }
             }
@@ -773,33 +827,51 @@ pub fn cleanup_temp_files(temp_dir: &Path, current_pid: u32, is_shutting_down: b
                 .and_then(parse_pid_prefix);
             if let Some(owner_pid) = pid_opt {
                 if should_clean_pid(owner_pid) {
-                    let _ = fs::remove_dir_all(&full_path);
+                    if full_path.is_dir() {
+                        let _ = fs::remove_dir_all(&full_path);
+                    } else {
+                        let _ = fs::remove_file(&full_path);
+                    }
                 }
-            } else if let Ok(children) = fs::read_dir(&full_path) {
-                for child in children.flatten() {
-                    let child_name = child.file_name().to_string_lossy().to_string();
-                    let child_path = child.path();
-                    if let Some(child_pid) =
-                        child_name.strip_prefix("pid-").and_then(parse_pid_prefix)
-                    {
-                        if should_clean_pid(child_pid) {
-                            let _ = fs::remove_file(&child_path);
-                        }
-                    } else if !is_shutting_down {
-                        if let Ok(meta) = fs::metadata(&child_path) {
-                            if let Ok(modified) = meta.modified() {
-                                if SystemTime::now()
-                                    .duration_since(modified)
-                                    .unwrap_or_default()
-                                    > Duration::from_secs(60)
-                                {
-                                    let _ = fs::remove_file(&child_path);
+            } else if full_path.is_dir() {
+                if let Ok(children) = fs::read_dir(&full_path) {
+                    for child in children.flatten() {
+                        let child_name = child.file_name().to_string_lossy().to_string();
+                        let child_path = child.path();
+                        if let Some(child_pid) =
+                            child_name.strip_prefix("pid-").and_then(parse_pid_prefix)
+                        {
+                            if should_clean_pid(child_pid) {
+                                let _ = fs::remove_file(&child_path);
+                            }
+                        } else if !is_shutting_down {
+                            if let Ok(meta) = fs::metadata(&child_path) {
+                                if let Ok(modified) = meta.modified() {
+                                    if SystemTime::now()
+                                        .duration_since(modified)
+                                        .unwrap_or_default()
+                                        > Duration::from_secs(60)
+                                    {
+                                        let _ = fs::remove_file(&child_path);
+                                    }
                                 }
                             }
                         }
                     }
                 }
                 let _ = fs::remove_dir(&full_path);
+            } else if !is_shutting_down {
+                if let Ok(meta) = fs::metadata(&full_path) {
+                    if let Ok(modified) = meta.modified() {
+                        if SystemTime::now()
+                            .duration_since(modified)
+                            .unwrap_or_default()
+                            > Duration::from_secs(60)
+                        {
+                            let _ = fs::remove_file(&full_path);
+                        }
+                    }
+                }
             }
         }
     }

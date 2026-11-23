@@ -1,5 +1,14 @@
 use serde::{Deserialize, Serialize};
 
+/// Swapchain output color encoding target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum OutputColorMode {
+    #[default]
+    Sdr = 0,
+    ScRgbLinear = 1,
+    Hdr10Pq = 2,
+}
+
 /// Quality tier controlling shader complexity and DPR caps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -641,8 +650,25 @@ pub struct VideoFrameTransform {
 impl VideoFrameTransform {
     /// Computes normalized UV rect `[scale_x, scale_y, offset_x, offset_y]` within viewport.
     pub fn uv_rect(self, viewport_w: u32, viewport_h: u32) -> [f32; 4] {
-        let vw = viewport_w.max(1) as f32;
-        let vh = viewport_h.max(1) as f32;
+        self.uv_rect_in_viewport(viewport_w, viewport_h, [0.0, 0.0, 1.0, 1.0])
+    }
+
+    /// Computes normalized UV rect `[scale_x, scale_y, offset_x, offset_y]` within a
+    /// normalized sub-viewport `[vp_x, vp_y, vp_w, vp_h]` of `SceneTex`.
+    pub fn uv_rect_in_viewport(
+        self,
+        scene_w: u32,
+        scene_h: u32,
+        vp_norm: [f32; 4],
+    ) -> [f32; 4] {
+        let sw = scene_w.max(1) as f32;
+        let sh = scene_h.max(1) as f32;
+        let vp_x = vp_norm[0].clamp(0.0, 1.0);
+        let vp_y = vp_norm[1].clamp(0.0, 1.0);
+        let vp_w_norm = vp_norm[2].clamp(0.001, (1.0 - vp_x).max(0.001));
+        let vp_h_norm = vp_norm[3].clamp(0.001, (1.0 - vp_y).max(0.001));
+        let vw = (sw * vp_w_norm).max(1.0);
+        let vh = (sh * vp_h_norm).max(1.0);
         let iw = self.video_width.max(1) as f32;
         let ih = self.video_height.max(1) as f32;
 
@@ -650,23 +676,23 @@ impl VideoFrameTransform {
         let vid_aspect = iw / ih;
 
         match self.fit_mode {
-            VideoFitMode::Stretch => [1.0, 1.0, 0.0, 0.0],
+            VideoFitMode::Stretch => [vp_w_norm, vp_h_norm, vp_x, vp_y],
             VideoFitMode::Contain => {
                 if vid_aspect > vp_aspect {
-                    let sy = vp_aspect / vid_aspect;
-                    [1.0, sy, 0.0, (1.0 - sy) * 0.5]
+                    let sy = (vp_aspect / vid_aspect) * vp_h_norm;
+                    [vp_w_norm, sy, vp_x, vp_y + (vp_h_norm - sy) * 0.5]
                 } else {
-                    let sx = vid_aspect / vp_aspect;
-                    [sx, 1.0, (1.0 - sx) * 0.5, 0.0]
+                    let sx = (vid_aspect / vp_aspect) * vp_w_norm;
+                    [sx, vp_h_norm, vp_x + (vp_w_norm - sx) * 0.5, vp_y]
                 }
             }
             VideoFitMode::Cover => {
                 if vid_aspect > vp_aspect {
-                    let sx = vid_aspect / vp_aspect;
-                    [sx, 1.0, (1.0 - sx) * 0.5, 0.0]
+                    let sx = (vid_aspect / vp_aspect) * vp_w_norm;
+                    [sx, vp_h_norm, vp_x + (vp_w_norm - sx) * 0.5, vp_y]
                 } else {
-                    let sy = vp_aspect / vid_aspect;
-                    [1.0, sy, 0.0, (1.0 - sy) * 0.5]
+                    let sy = (vp_aspect / vid_aspect) * vp_h_norm;
+                    [vp_w_norm, sy, vp_x, vp_y + (vp_h_norm - sy) * 0.5]
                 }
             }
         }

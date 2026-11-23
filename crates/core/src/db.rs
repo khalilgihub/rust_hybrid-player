@@ -84,7 +84,9 @@ pub struct StartupDiagnostic {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HistoryEntry {
     pub path: String,
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub duration: f64,
     #[serde(default)]
     pub timestamp: u64,
@@ -93,12 +95,14 @@ pub struct HistoryEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaylistItemEntry {
     pub path: String,
+    #[serde(default)]
     pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedPlaylist {
     pub id: String,
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub items: Vec<PlaylistItemEntry>,
@@ -406,8 +410,85 @@ pub fn normalize_string(value: &str, max: usize, trim: bool) -> Option<String> {
     Some(text.to_string())
 }
 
+pub fn normalize_youtube_watch_key(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let unwrapped = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("ytdl://") {
+        let rest = trimmed[7..].trim();
+        if rest.len() == 11
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Some(format!("https://www.youtube.com/watch?v={rest}"));
+        }
+        if rest
+            .get(..7)
+            .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+            || rest
+                .get(..8)
+                .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+        {
+            rest.to_string()
+        } else {
+            format!("https://{rest}")
+        }
+    } else {
+        trimmed.to_string()
+    };
+
+    let parsed = url::Url::parse(&unwrapped).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let is_yt = matches!(
+        host.as_str(),
+        "youtube.com"
+            | "www.youtube.com"
+            | "m.youtube.com"
+            | "music.youtube.com"
+            | "youtu.be"
+            | "youtube-nocookie.com"
+            | "www.youtube-nocookie.com"
+    );
+    if !is_yt {
+        return None;
+    }
+    let id = if host == "youtu.be" {
+        parsed.path_segments()?.find(|s| !s.is_empty())?.to_string()
+    } else if let Some(v) = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "v")
+        .map(|(_, v)| v.into_owned())
+    {
+        v
+    } else {
+        let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+        let idx = segments
+            .iter()
+            .position(|s| matches!(*s, "shorts" | "embed" | "live" | "v"))?;
+        segments.get(idx + 1)?.to_string()
+    };
+    if id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Some(format!("https://www.youtube.com/watch?v={id}"))
+    } else {
+        None
+    }
+}
+
 pub fn sanitize_media_key(value: &str) -> Option<String> {
-    normalize_string(value, 4096, true)
+    let trimmed = normalize_string(value, 4096, true)?;
+    if let Some(canonical_yt) = normalize_youtube_watch_key(&trimmed) {
+        return Some(canonical_yt);
+    }
+    Some(trimmed)
 }
 
 fn value_as_bool(value: &Value) -> bool {
@@ -946,44 +1027,88 @@ pub fn load_database(db_path: &Path) -> LoadDatabaseResult {
                 if let Some(Value::Object(prefs_obj)) = root.get("preferences") {
                     db.preferences.apply_patch(prefs_obj);
                 }
-                if let Some(history_val) = root.get("history") {
-                    if let Ok(entries) =
-                        serde_json::from_value::<Vec<HistoryEntry>>(history_val.clone())
-                    {
-                        db.history = entries.into_iter().take(HISTORY_LIMIT).collect();
+                if let Some(Value::Array(arr)) = root.get("history") {
+                    db.history = arr
+                        .iter()
+                        .filter_map(|item| {
+                            let mut entry =
+                                serde_json::from_value::<HistoryEntry>(item.clone()).ok()?;
+                            let clean_path = sanitize_media_key(&entry.path)?;
+                            if entry.name.trim().is_empty() {
+                                entry.name = Path::new(&clean_path)
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("Untitled")
+                                    .to_string();
+                            }
+                            entry.path = clean_path;
+                            entry.duration =
+                                clamp_number(entry.duration, 0.0, MAX_PLAYBACK_SECONDS, 0.0);
+                            Some(entry)
+                        })
+                        .take(HISTORY_LIMIT)
+                        .collect();
+                }
+                if let Some(Value::Array(arr)) = root.get("recentFiles") {
+                    db.recent_files = arr
+                        .iter()
+                        .filter_map(|v| v.as_str().and_then(sanitize_media_key))
+                        .take(RECENT_FILES_LIMIT)
+                        .collect();
+                }
+                if let Some(Value::Array(arr)) = root.get("playlists") {
+                    for pl_val in arr {
+                        if let Some(Value::Object(pl_obj)) = Some(pl_val) {
+                            let Some(id_raw) = pl_obj.get("id").and_then(|v| v.as_str()) else {
+                                continue;
+                            };
+                            let name_raw = pl_obj
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Untitled Playlist");
+                            let created = pl_obj
+                                .get("created")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            let mut items = Vec::new();
+                            if let Some(Value::Array(items_arr)) = pl_obj.get("items") {
+                                for it_val in items_arr {
+                                    if let Ok(it) =
+                                        serde_json::from_value::<PlaylistItemEntry>(it_val.clone())
+                                    {
+                                        items.push(it);
+                                    }
+                                }
+                            }
+                            db.save_playlist(SavedPlaylist {
+                                id: id_raw.to_string(),
+                                name: name_raw.to_string(),
+                                items,
+                                created,
+                            });
+                        }
                     }
                 }
-                if let Some(recent_val) = root.get("recentFiles") {
-                    if let Ok(files) = serde_json::from_value::<Vec<String>>(recent_val.clone()) {
-                        db.recent_files = files.into_iter().take(RECENT_FILES_LIMIT).collect();
+                if let Some(Value::Object(obj)) = root.get("resumePositions") {
+                    for (k, v) in obj {
+                        if let Some(f) = v.as_f64().filter(|n| n.is_finite()) {
+                            db.save_resume_position(k, f);
+                        }
                     }
                 }
-                if let Some(playlists_val) = root.get("playlists") {
-                    if let Ok(pls) =
-                        serde_json::from_value::<Vec<SavedPlaylist>>(playlists_val.clone())
-                    {
-                        db.playlists = pls;
+                if let Some(Value::Object(obj)) = root.get("speedMemory") {
+                    for (k, v) in obj {
+                        if let Some(f) = v.as_f64().filter(|n| n.is_finite()) {
+                            db.save_speed(k, f);
+                        }
                     }
                 }
-                if let Some(resume_val) = root.get("resumePositions") {
-                    if let Ok(map) =
-                        serde_json::from_value::<BoundedMemoryMap<f64>>(resume_val.clone())
-                    {
-                        db.resume_positions = map;
-                    }
-                }
-                if let Some(speed_val) = root.get("speedMemory") {
-                    if let Ok(map) =
-                        serde_json::from_value::<BoundedMemoryMap<f64>>(speed_val.clone())
-                    {
-                        db.speed_memory = map;
-                    }
-                }
-                if let Some(sub_val) = root.get("subtitleDelayMemory") {
-                    if let Ok(map) =
-                        serde_json::from_value::<BoundedMemoryMap<f64>>(sub_val.clone())
-                    {
-                        db.subtitle_delay_memory = map;
+                if let Some(Value::Object(obj)) = root.get("subtitleDelayMemory") {
+                    for (k, v) in obj {
+                        if let Some(f) = v.as_f64().filter(|n| n.is_finite()) {
+                            db.save_subtitle_delay(k, f);
+                        }
                     }
                 }
                 LoadDatabaseResult {
@@ -1059,23 +1184,26 @@ pub fn save_database_atomic(db: &Database, db_path: &Path) -> std::io::Result<()
         return Err(err);
     }
 
-    match fs::rename(&tmp_path, db_path) {
-        Ok(()) => Ok(()),
-        Err(rename_err) => {
-            let is_windows_lock =
-                matches!(
-                    rename_err.kind(),
+    let mut last_err = None;
+    for attempt in 0..5u32 {
+        match fs::rename(&tmp_path, db_path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let is_windows_lock = matches!(
+                    err.kind(),
                     std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ResourceBusy
-                ) || matches!(rename_err.raw_os_error(), Some(5) | Some(32) | Some(33));
-
-            if is_windows_lock {
-                let write_res = fs::write(db_path, serialized.as_bytes());
-                let _ = fs::remove_file(&tmp_path);
-                write_res
-            } else {
-                let _ = fs::remove_file(&tmp_path);
-                Err(rename_err)
+                ) || matches!(err.raw_os_error(), Some(5) | Some(32) | Some(33));
+                if !is_windows_lock || attempt == 4 {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(err);
+                }
+                last_err = Some(err);
+                std::thread::sleep(std::time::Duration::from_millis(
+                    20u64 * (attempt as u64 + 1),
+                ));
             }
         }
     }
+    let _ = fs::remove_file(&tmp_path);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("database rename failed")))
 }

@@ -41,6 +41,11 @@ pub struct HeadlessSnapshotOptions {
     pub carousel_index: usize,
     pub clip_time_secs: f64,
     pub playback_sample: bool,
+    /// Force the loading / network-loading spinner on for visual QA.
+    pub loading: bool,
+    pub network_loading: bool,
+    /// Force the YouTube-quality dropdown open for visual QA.
+    pub quality_dropdown: bool,
     pub snapshot_media: Option<PathBuf>,
     pub time_secs: f32,
     pub preview_time_secs: Option<f32>,
@@ -65,6 +70,9 @@ impl Default for HeadlessSnapshotOptions {
             carousel_index: 1,
             clip_time_secs: 4.2,
             playback_sample: false,
+            loading: false,
+            network_loading: false,
+            quality_dropdown: false,
             snapshot_media: None,
             time_secs: 1.5,
             preview_time_secs: None,
@@ -233,6 +241,21 @@ impl AppCliArgs {
                 "--playback-sample" => {
                     let mut opts = snapshot.take().unwrap_or_default();
                     opts.playback_sample = true;
+                    snapshot = Some(opts);
+                }
+                "--loading" => {
+                    let mut opts = snapshot.take().unwrap_or_default();
+                    opts.loading = true;
+                    snapshot = Some(opts);
+                }
+                "--network-loading" => {
+                    let mut opts = snapshot.take().unwrap_or_default();
+                    opts.network_loading = true;
+                    snapshot = Some(opts);
+                }
+                "--quality-dropdown" => {
+                    let mut opts = snapshot.take().unwrap_or_default();
+                    opts.quality_dropdown = true;
                     snapshot = Some(opts);
                 }
                 "--media" => {
@@ -412,9 +435,10 @@ fn normalize_cli_input(raw: &str) -> String {
     }
     let p = Path::new(trimmed);
     if let Ok(abs) = std::fs::canonicalize(p) {
-        // Strip Windows verbatim `\\?\` prefix for cleaner display & libmpv interop.
-        let s = abs.to_string_lossy();
-        return s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
+        // Keep the verbatim `\\?\` prefix when canonicalize produced one: on
+        // Windows it is required to open paths longer than MAX_PATH. mpv accepts
+        // the prefixed form (verified with the bundled mpv.exe).
+        return abs.to_string_lossy().into_owned();
     }
     trimmed.to_string()
 }
@@ -471,6 +495,64 @@ pub fn startup_shell_bootstrap(create_shortcut: bool) -> StartupRuntimeGuards {
     let _ = setup_windows_shell_integration(ico.as_deref(), png.as_deref(), create_shortcut);
     cleanup_temp_files(&std::env::temp_dir(), std::process::id(), false);
     StartupRuntimeGuards { timer_guard }
+}
+
+/// Maximum size in bytes for diagnostic logs (`hybrid-app-lifecycle.log`, `hybrid-app-panic.log`,
+/// `hybrid-debug.log`) before oldest entries are rotated/trimmed (matches Electron `MAX_DEBUG_LOG_BYTES`).
+pub const MAX_DIAGNOSTIC_LOG_BYTES: u64 = 512 * 1024;
+
+/// Returns the current wall-clock timestamp in milliseconds since Unix epoch.
+fn now_unix_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+/// Appends a timestamped line to a bounded log file, trimming the file to its newest half
+/// whenever it exceeds `MAX_DIAGNOSTIC_LOG_BYTES`.
+pub fn append_bounded_log(path: &Path, entry: &str) {
+    use std::io::Write as _;
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() >= MAX_DIAGNOSTIC_LOG_BYTES {
+            if let Ok(bytes) = std::fs::read(path) {
+                let keep_from = bytes.len() / 2;
+                let cut = bytes[keep_from..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map(|p| keep_from + p + 1)
+                    .unwrap_or(keep_from);
+                let _ = std::fs::write(path, &bytes[cut..]);
+            }
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "[{}ms] {}", now_unix_millis(), entry.trim_end());
+    }
+}
+
+/// Unified debug log file path (mirrors Electron `debug:get-log-file-path`).
+pub fn debug_log_path() -> PathBuf {
+    std::env::temp_dir().join("hybrid-app-debug.log")
+}
+
+/// Appends a bounded, timestamped debug log entry (mirrors Electron `debug:append-log`).
+pub fn append_debug_log(category: &str, message: &str) {
+    append_bounded_log(&debug_log_path(), &format!("[{category}] {message}"));
+}
+
+/// Returns up to `max_lines` trailing lines from the debug log (mirrors Electron `debug:tail-log`).
+pub fn tail_debug_log(max_lines: usize) -> Vec<String> {
+    let Ok(content) = std::fs::read_to_string(debug_log_path()) else {
+        return Vec::new();
+    };
+    let lines: Vec<String> = content.lines().map(str::to_string).collect();
+    let keep = max_lines.min(lines.len());
+    lines[lines.len().saturating_sub(keep)..].to_vec()
 }
 
 /// Cleans up temp files created by this PID on graceful shutdown.

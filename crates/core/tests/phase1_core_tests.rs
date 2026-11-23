@@ -752,3 +752,33 @@ fn binary_resolver_from_env_and_repo_root_app_dir() {
     let resolved = resolve_lib_mpv(None, None, Some(repo_root));
     assert_eq!(resolved.as_deref(), Some(dll.as_path()));
 }
+
+#[test]
+fn youtube_resume_history_and_memory_keys_canonicalized() {
+    let mut db = Database::default();
+    let watch_base = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+    let watch_playlist = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL12345&index=3&t=42s";
+    let short_url = "https://youtu.be/dQw4w9WgXcQ?si=tracking123&t=99";
+    let ytdl_url = "ytdl://dQw4w9WgXcQ";
+
+    assert!(db.save_resume_position(watch_playlist, 123.5));
+    assert_eq!(db.get_resume_position(watch_base), 123.5);
+    assert_eq!(db.get_resume_position(short_url), 123.5);
+    assert_eq!(db.get_resume_position(ytdl_url), 123.5);
+    assert_eq!(db.resume_positions.len(), 1);
+
+    assert!(db.save_speed(short_url, 1.5));
+    assert_eq!(db.get_speed(watch_playlist), Some(1.5));
+
+    assert!(db.save_subtitle_delay(watch_playlist, -250.0));
+    assert_eq!(db.get_subtitle_delay(short_url), -250.0);
+
+    assert!(db.add_history(watch_playlist, Some("First"), 212.0));
+    assert!(db.add_history(short_url, Some("Second"), 212.0));
+    assert_eq!(db.history.len(), 1);
+    assert_eq!(db.history[0].path, watch_base);
+    assert_eq!(db.history[0].name, "Second");
+
+    assert!(db.clear_resume_position(short_url));
+    assert_eq!(db.get_resume_position(watch_base), 0.0);
+}

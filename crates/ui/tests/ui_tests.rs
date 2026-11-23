@@ -14,10 +14,10 @@ use hybrid_ui::motion::{
 };
 use hybrid_ui::primitives::{BreakpointState, HitTarget};
 use hybrid_ui::state::{
-    AbLoopState, CarouselMode, FocusedTextField, ModalId, PlaylistUiState, RecordingIndicatorMode,
-    ToastAction, ToastItem, ToastKind, TrackOption, UiState, BG_CONTROLS_CATALOG,
-    HOVER_TOOLTIP_DELAY_SECS,
-    PLAYLIST_ITEM_HEIGHT, PLAYLIST_OVERSCAN_ROWS, PLAYLIST_VIRTUALIZE_THRESHOLD,
+    AbLoopState, CarouselMode, DropdownKind, FocusedTextField, ModalId, PlaylistUiState,
+    RecordingIndicatorMode, ToastAction, ToastItem, ToastKind, TrackOption, UiState,
+    BG_CONTROLS_CATALOG, HOVER_TOOLTIP_DELAY_SECS, PLAYLIST_ITEM_HEIGHT,
+    PLAYLIST_OVERSCAN_ROWS, PLAYLIST_VIRTUALIZE_THRESHOLD,
 };
 use hybrid_ui::svg_catalog::SvgId;
 use hybrid_ui::tokens::{ChameleonTokens, FontConfig, ThemeTokens, ZIndex};
@@ -265,6 +265,28 @@ fn motion_profiles_all_40_keyframes_and_elastic_volume_spring() {
     assert!(steps > 0 && steps < 200);
     assert_eq!(spring.overflow, 0.0);
     assert_eq!(spring.region, ElasticRegion::Middle);
+}
+
+#[test]
+fn volume_drag_uses_inset_track_bounds_matching_the_drawn_thumb() {
+    // The thumb is drawn on a track inset 4px from the slider rect on each
+    // side (layout.rs). A pointer on the drawn right end must map to 100%, and
+    // one on the drawn left end to 0%, or the slider feels offset by 4px.
+    let mut spring = ElasticVolumeSpring::default();
+    let rect_x = 100.0_f32;
+    let rect_w = 80.0_f32;
+    let track_left = rect_x + 4.0;
+    let track_right = rect_x + rect_w - 4.0;
+
+    assert_eq!(spring.handle_drag(track_left, track_left, track_right, false), 0);
+    assert_eq!(
+        spring.handle_drag(track_right, track_left, track_right, false),
+        100
+    );
+    assert_eq!(
+        spring.handle_drag((track_left + track_right) / 2.0, track_left, track_right, false),
+        50
+    );
 }
 
 #[test]
@@ -773,6 +795,14 @@ fn golden_parity_welcome_controls_modals_playlist_and_overlays() {
     assert!(((toast_r.rect.x + toast_r.rect.width * 0.5) - 640.0).abs() < 1.0);
     assert!((toast_r.rect.y + toast_r.rect.height - (720.0 - 80.0)).abs() < 1.0);
     assert!(!pbf.svg_quads.iter().any(|q| q.id == "toast-close-7"));
+    // Info toast text must be vertically centered inside the 40px pill.
+    let toast_msg = pbf.text_runs.iter().find(|t| t.id == "toast-msg-7").unwrap();
+    assert!(
+        ((toast_msg.rect.y + toast_msg.rect.height * 0.5)
+            - (toast_r.rect.y + toast_r.rect.height * 0.5))
+            .abs()
+            < 0.5
+    );
 
     let eq_bd = eqf
         .solid_rects
@@ -939,6 +969,18 @@ fn visual_parity_tasks_1_to_8() {
         .solid_rects
         .iter()
         .any(|r| r.id == "loading-spinner-dot-0"));
+    // One single circle: a 90° accent arc on the ring radius (CSS border-top).
+    let dots: Vec<_> = ovf
+        .solid_rects
+        .iter()
+        .filter(|r| r.id.starts_with("loading-spinner-dot-"))
+        .collect();
+    assert_eq!(dots.len(), 16, "spinner should be one short continuous arc");
+    assert!(dots.iter().all(|r| r.rect.width <= 3.0));
+    assert!(!ovf
+        .solid_rects
+        .iter()
+        .any(|r| r.id.starts_with("loading-spinner-glow-")));
     assert!(ovf
         .text_runs
         .iter()
@@ -948,7 +990,7 @@ fn visual_parity_tasks_1_to_8() {
             .iter()
             .filter(|t| t.id.starts_with("stats-row-key-"))
             .count(),
-        7
+        8
     );
     assert!(ovf
         .text_runs
@@ -1404,13 +1446,23 @@ fn workstream_b_titlebar_live_time_chapters_thumb_osd_eq_and_tracks() {
     s.equalizer.bands[0] = 2.5;
     s.equalizer.bands[1] = -3.0;
     s.active_dropdown = Some(DropdownKind::EqPreset);
+    s.dropdown_scroll_y = 0.0;
     let eq_frame = ui.build_frame(&s);
     assert!(eq_frame.text_runs.iter().any(|t| t.text == "+2.5 dB"));
     assert!(eq_frame.text_runs.iter().any(|t| t.text == "-3 dB"));
-    assert!(eq_frame
+    let menu_bg = eq_frame
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "dropdown-menu-bg")
+        .expect("dropdown-menu-bg");
+    assert!(menu_bg.rect.height <= 240.0);
+    s.dropdown_scroll_y = 120.0;
+    let eq_scrolled = ui.build_frame(&s);
+    assert!(eq_scrolled
         .hit_regions
         .iter()
         .any(|r| r.target == HitTarget::DropdownOption(EqualizerPreset::BUILTIN_PRESETS.len())));
+    s.dropdown_scroll_y = 0.0;
 
     // B.7: Subtitle/Audio wrap >4 tracks + Off/Subs/Dubs active highlights
     s.active_dropdown = None;
@@ -1717,6 +1769,80 @@ fn workstream_c_welcome_playlist_recording_preview_settings_and_toasts() {
         .text_runs
         .iter()
         .any(|t| t.id == "toast-ver-txt-2" && t.text == "v2025.04.01"));
+}
+
+#[test]
+fn all_toast_variants_vertically_center_their_message_in_the_pill() {
+    let ui = HybridUi::new();
+    let mut s = UiState {
+        welcome_active: false,
+        ..Default::default()
+    };
+    // 1280x720 frame: pill sits at y = 720 - 80 - 40 = 600, so its center is 620.
+    const PILL_CENTER_Y: f32 = 620.0;
+    let cases = [
+        (1u64, ToastKind::Info, "Loaded 1 file(s)"),
+        (2, ToastKind::Error, "Failed to load media"),
+        (3, ToastKind::UpdateSuccess, "yt-dlp updated to v1"),
+        (4, ToastKind::UpdateAvailable, "yt-dlp update available"),
+    ];
+    for (id, kind, msg) in cases {
+        s.toasts.clear();
+        s.toasts.push(ToastItem {
+            id,
+            kind,
+            message: msg.into(),
+            version_tag: if kind == ToastKind::UpdateAvailable {
+                Some("2025.04.01".into())
+            } else {
+                None
+            },
+            ..Default::default()
+        });
+        let f = ui.build_frame(&s);
+        let text = f
+            .text_runs
+            .iter()
+            .find(|t| t.id == format!("toast-msg-{id}"))
+            .unwrap_or_else(|| panic!("missing toast-msg-{id} ({kind:?})"));
+        let text_center_y = text.rect.y + text.rect.height * 0.5;
+        assert!(
+            (text_center_y - PILL_CENTER_Y).abs() < 0.5,
+            "{kind:?} message center {text_center_y} != pill center {PILL_CENTER_Y}"
+        );
+    }
+}
+
+#[test]
+fn error_toast_message_does_not_overlap_its_action_buttons() {
+    let ui = HybridUi::new();
+    let mut s = UiState {
+        welcome_active: false,
+        ..Default::default()
+    };
+    s.push_toast(
+        ToastItem::new(77, ToastKind::Error, "Failed to load media").with_actions([
+            ToastAction::new("retry", "Retry"),
+            ToastAction::new("settings", "Settings"),
+        ]),
+    );
+    let f = ui.build_frame(&s);
+    let msg = f
+        .text_runs
+        .iter()
+        .find(|t| t.id == "toast-msg-77")
+        .expect("toast message run");
+    let first_action = f
+        .text_runs
+        .iter()
+        .find(|t| t.id == "toast-action-label-77-0")
+        .expect("first toast action run");
+    assert!(
+        msg.rect.x + msg.rect.width <= first_action.rect.x + 0.5,
+        "message right {} overlaps action left {}",
+        msg.rect.x + msg.rect.width,
+        first_action.rect.x
+    );
 }
 
 #[test]
@@ -2535,9 +2661,10 @@ fn screenshot_capture_delete_and_restore_animation_parity_with_electron() {
         .iter()
         .find(|g| g.id == "screenshot-preview")
         .expect("screenshot-preview glass");
-    assert_eq!(del_card.glass.border_width, 2.0);
+    assert_eq!(del_card.glass.border_width, 0.0);
+    assert_eq!(del_card.glass.outer_ring_width, 2.0);
     assert_eq!(
-        del_card.glass.border_color_0,
+        del_card.glass.outer_ring_color,
         [1.0, 77.0 / 255.0, 77.0 / 255.0, 1.0]
     );
     assert_eq!(
@@ -2545,7 +2672,7 @@ fn screenshot_capture_delete_and_restore_animation_parity_with_electron() {
         [1.0, 77.0 / 255.0, 77.0 / 255.0, 0.4]
     );
 
-    // 6. Visual Styling: SinglePreview restored card has green border (2px) and green glow
+    // 6. Visual Styling: SinglePreview restored card has 2px green outer ring + green glow
     s.anim.screenshot_deleting = false;
     s.screenshot_badge = Some(("Restored".into(), false));
     s.anim.screenshot_t = 1.0;
@@ -2555,17 +2682,19 @@ fn screenshot_capture_delete_and_restore_animation_parity_with_electron() {
         .iter()
         .find(|g| g.id == "screenshot-preview")
         .expect("screenshot-preview glass");
-    assert_eq!(res_card.glass.border_width, 2.0);
+    assert_eq!(res_card.glass.border_width, 0.0);
+    assert_eq!(res_card.glass.outer_ring_width, 2.0);
     assert_eq!(
-        res_card.glass.border_color_0,
+        res_card.glass.outer_ring_color,
         [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 1.0]
     );
     assert_eq!(
         res_card.glass.shadow_color,
         [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 0.35]
     );
+    assert_eq!(res_card.glass.shadow_blur, 36.0);
 
-    // 7. Visual Styling: Normal preview has rgba(18, 18, 18, 0.96) background and 1px white border
+    // 7. Visual Styling: Normal preview has rgba(18, 18, 18, 0.96) bg, 1px white ring
     s.screenshot_badge = None;
     s.anim.screenshot_t = 1.0;
     let normal_frame = ui.build_frame(&s);
@@ -2574,15 +2703,13 @@ fn screenshot_capture_delete_and_restore_animation_parity_with_electron() {
         .iter()
         .find(|g| g.id == "screenshot-preview")
         .expect("screenshot-preview glass");
-    assert_eq!(normal_card.glass.border_width, 1.0);
+    assert_eq!(normal_card.glass.border_width, 0.0);
     assert_eq!(
         normal_card.glass.fill_color_0,
         [18.0 / 255.0, 18.0 / 255.0, 18.0 / 255.0, 0.96]
     );
-    assert_eq!(
-        normal_card.glass.outer_ring_color,
-        [1.0, 1.0, 1.0, 0.18]
-    );
+    assert_eq!(normal_card.glass.outer_ring_width, 1.0);
+    assert_eq!(normal_card.glass.outer_ring_color, [1.0, 1.0, 1.0, 0.18]);
 
     // 8. Hover state: hovering single preview scales by 1.03; card radius is 12px, img is 8px
     assert_eq!(normal_card.glass.corner_radii, [12.0; 4]);
@@ -2729,15 +2856,14 @@ fn screenshot_capture_delete_and_restore_animation_parity_with_electron() {
         .iter()
         .find(|g| g.id == "screenshot-carousel")
         .expect("carousel card");
-    assert_eq!(car_del_card.glass.border_width, 2.0);
+    assert_eq!(car_del_card.glass.border_width, 0.0);
+    assert_eq!(car_del_card.glass.outer_ring_width, 2.0);
     assert_eq!(
-        car_del_card.glass.border_color_0,
+        car_del_card.glass.outer_ring_color,
         [1.0, 77.0 / 255.0, 77.0 / 255.0, 1.0]
     );
-    assert_eq!(
-        car_del_card.glass.shadow_color,
-        [1.0, 77.0 / 255.0, 77.0 / 255.0, 0.4]
-    );
+    // Carousel `.deleting` only raises opacity in Electron; shadow stays base.
+    assert_eq!(car_del_card.glass.shadow_color, [0.0, 0.0, 0.0, 0.5]);
     // Overlays suppressed during delete animation
     assert!(!car_del_frame.hit_regions.iter().any(|h| matches!(
         h.target,
@@ -2777,19 +2903,11 @@ fn screenshot_capture_delete_and_restore_animation_parity_with_electron() {
         .iter()
         .find(|g| g.id == "screenshot-carousel")
         .expect("carousel card");
-    assert_eq!(car_res_card.glass.border_width, 2.0);
-    assert_eq!(
-        car_res_card.glass.border_color_0,
-        [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 1.0]
-    );
-    // At t=0.0 of PreviewRestorePop, opacity is 0.0, so subtree scales shadow alpha to 0.0
-    assert_eq!(
-        car_res_card.glass.shadow_color,
-        [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 0.0]
-    );
+    assert_eq!(car_res_card.glass.border_width, 0.0);
+    assert_eq!(car_res_card.glass.outer_ring_width, 2.0);
+    assert_eq!(car_res_card.glass.outer_ring_color, [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 1.0]);
     assert_eq!(car_res_card.glass.opacity, 0.0);
-    // When settled at t=1.0, opacity is 1.0 and green glow is full 0.35
-    // (Electron `main.css:1139` — `.screenshot-preview.restoring` box-shadow alpha).
+    // When settled at t=1.0, opacity is 1.0 and the green glow is full 0.40.
     car_res_s.anim.screenshot_t = 1.0;
     let car_res_settled = ui.build_frame(&car_res_s);
     let car_res_card_settled = car_res_settled
@@ -2799,8 +2917,10 @@ fn screenshot_capture_delete_and_restore_animation_parity_with_electron() {
         .expect("carousel card");
     assert_eq!(
         car_res_card_settled.glass.shadow_color,
-        [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 0.35]
+        [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 0.40]
     );
+    assert_eq!(car_res_card_settled.glass.border_width, 0.0);
+    assert_eq!(car_res_card_settled.glass.outer_ring_width, 2.0);
     assert_eq!(car_res_card_settled.glass.opacity, 1.0);
     car_res_s.anim.screenshot_t = 0.0;
     assert!(!car_res_frame.hit_regions.iter().any(|h| matches!(
@@ -3000,4 +3120,344 @@ fn dormant_keyframes_are_now_driven_in_the_renderer() {
         let tok = ThemeTokens::for_mode(m);
         assert!(tok.shadow_sm[3] > 0.0 && tok.shadow_lg[3] > tok.shadow_sm[3]);
     }
+}
+
+#[test]
+fn forensic_audit_visual_and_token_regressions() {
+    let ui = HybridUi::new();
+
+    // Finding #38: custom accent updates shadow_glow to track accent_dim (not hardcoded red).
+    let tok = ThemeTokens::for_mode(ThemeMode::Dark).with_accent_hex("#3b82f6");
+    assert_eq!(tok.shadow_glow, tok.accent_dim);
+    assert!(tok.shadow_glow[2] > tok.shadow_glow[0]);
+
+    // Finding #25: audio-only playback renders dedicated audio-mode stage.
+    let audio_state = UiState {
+        welcome_active: false,
+        is_audio_only: true,
+        loading_visible: false,
+        window_title: "Track 01.flac".to_string(),
+        ..Default::default()
+    };
+    let audio_frame = ui.build_frame(&audio_state);
+    assert!(
+        audio_frame
+            .glass_panels
+            .iter()
+            .any(|g| g.id == "audio-mode-stage"),
+        "audio-only mode must render audio-mode-stage"
+    );
+    assert!(
+        audio_frame
+            .text_runs
+            .iter()
+            .any(|t| t.id == "audio-mode-badge" && t.text == "AUDIO ONLY"),
+        "audio-only mode must render AUDIO ONLY badge"
+    );
+
+    // Finding #28: progress-hover-thumb Z-index sits above mid-layer overlays (50-60) & below titlebar (1400).
+    let hover_state = UiState {
+        welcome_active: false,
+        duration_secs: 200.0,
+        hover_thumb_norm: Some(0.5),
+        hover_thumb_has_frame: true,
+        ..Default::default()
+    };
+    let hover_frame = ui.build_frame(&hover_state);
+    let hover_glass = hover_frame
+        .glass_panels
+        .iter()
+        .find(|g| g.id == "progress-hover-thumb")
+        .expect("progress-hover-thumb glass panel");
+    assert!(
+        hover_glass.z_index > ZIndex::TOP_RIGHT_VOLUME_OSD && hover_glass.z_index < ZIndex::TITLEBAR,
+        "progress-hover-thumb z={} must exceed overlays (60) and stay under titlebar (1400)",
+        hover_glass.z_index
+    );
+
+    // Finding #29: @media (max-width: 640px) stacks .bg-accordion-gallery cards vertically with min-height 64px.
+    let mut narrow = UiState {
+        viewport_w: 600.0,
+        viewport_h: 720.0,
+        active_modal: Some(ModalId::BgSettings),
+        bg_accordion_open: true,
+        ..Default::default()
+    };
+    narrow.anim.modal_t = 1.0;
+    narrow.anim.bg_accordion_t = 1.0;
+    let narrow_frame = ui.build_frame(&narrow);
+    let card_rects: Vec<_> = narrow_frame
+        .solid_rects
+        .iter()
+        .filter(|r| r.id.starts_with("bg-card-frame-"))
+        .map(|r| r.rect)
+        .collect();
+    assert_eq!(card_rects.len(), 5, "all 5 accordion cards must render at <= 640px");
+    for w in card_rects.windows(2) {
+        assert!(
+            (w[0].x - w[1].x).abs() < 1.5,
+            "narrow accordion cards must share x column: {} vs {}",
+            w[0].x,
+            w[1].x
+        );
+        assert!(
+            w[1].y > w[0].y + w[0].height - 1.0,
+            "narrow accordion cards must stack vertically"
+        );
+    }
+    for r in &card_rects {
+        assert!(
+            r.height >= 64.0,
+            "narrow accordion card min-height must be >= 64px, got {}",
+            r.height
+        );
+    }
+}
+
+#[test]
+fn audit_c2_c5_ui_focus_quality_button_scroll_dropdown_and_settings_parity() {
+    let ui = HybridUi::new();
+
+    // C2-03: compute_main_viewport_width shrinks by playlist width
+    let mut st_pl = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        welcome_active: false,
+        ..Default::default()
+    };
+    assert!((hybrid_ui::layout::compute_main_viewport_width(&st_pl) - 1280.0).abs() < 0.1);
+    st_pl.playlist.open = true;
+    st_pl.anim.playlist_t = 1.0;
+    assert!((hybrid_ui::layout::compute_main_viewport_width(&st_pl) - 960.0).abs() < 0.1);
+
+    // C5-02: #btnYoutubeQuality uses 13.0px font and auto width (not capped at 96px for "1440p (HD)")
+    let mut yt_bar = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        welcome_active: false,
+        is_youtube: true,
+        youtube_quality_label: "1440p (HD)".to_string(),
+        ..Default::default()
+    };
+    let yt_frame = ui.build_frame(&yt_bar);
+    let q_lbl = yt_frame
+        .text_runs
+        .iter()
+        .find(|t| t.id == "btnYoutubeQuality-label")
+        .expect("btnYoutubeQuality-label");
+    assert!((q_lbl.font_size_px - 13.0).abs() < 0.01);
+    let q_hit = yt_frame
+        .hit_regions
+        .iter()
+        .find(|r| r.target == HitTarget::YoutubeQualityButton)
+        .expect("YoutubeQualityButton hit region");
+    assert!(
+        q_hit.rect.width >= 85.0 && q_hit.rect.width < 96.0,
+        "1440p (HD) auto width should size to text+padding without fixed 96px clamp, got {}",
+        q_hit.rect.width
+    );
+    let mut yt_auto = yt_bar.clone();
+    yt_auto.youtube_quality_label = "Auto".to_string();
+    let auto_frame = ui.build_frame(&yt_auto);
+    let auto_hit = auto_frame
+        .hit_regions
+        .iter()
+        .find(|r| r.target == HitTarget::YoutubeQualityButton)
+        .expect("Auto YoutubeQualityButton hit region");
+    assert!(
+        auto_hit.rect.width < 70.0 && auto_hit.rect.width < q_hit.rect.width,
+        "Auto label should auto-size narrower than 1440p (HD) and below 96px clamp, got {}",
+        auto_hit.rect.width
+    );
+
+    // C5-02 + C5-01: Quality dropdown uses ZIndex::QUALITY_DROPDOWN layer, 240px max-height, and visible focus highlight
+    yt_bar.youtube_quality_options = (0..12).map(|i| format!("{}p", 144 + i * 100)).collect();
+    yt_bar.active_dropdown = Some(DropdownKind::YoutubeQuality);
+    yt_bar.focused_target = Some(HitTarget::DropdownOption(1));
+    yt_bar.focus_visible = true;
+    let dd_frame = ui.build_frame(&yt_bar);
+    let menu_bg = dd_frame
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "dropdown-menu-bg")
+        .expect("dropdown-menu-bg");
+    assert_eq!(menu_bg.z_index, ZIndex::CONTROLS_WRAPPER + ZIndex::QUALITY_DROPDOWN);
+    assert!(
+        menu_bg.rect.height <= 240.0 + 0.1,
+        "dropdown max height must be 240px, got {}",
+        menu_bg.rect.height
+    );
+    assert!(
+        dd_frame.solid_rects.iter().any(|r| r.id == "dropdown-scroll-thumb"),
+        "overflowing dropdown must render scroll thumb"
+    );
+    let foc_opt = dd_frame
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "dropdown-opt-bg-1")
+        .expect("focused unselected dropdown option must render visible highlight");
+    assert!(foc_opt.border_width >= 1.0, "focused dropdown option must have visible border");
+
+    // C5-02: Settings YouTube hint updates for signed-in state, busy disabled buttons, and POT badge
+    let mut sett = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        settings_scroll_y: 1200.0,
+        youtube_signed_in: true,
+        youtube_pot_active: true,
+        ytdlp_checking: true,
+        ytdlp_update_available: true,
+        ytdlp_updating: true,
+        ..Default::default()
+    };
+    sett.open_modal(ModalId::Settings);
+    sett.anim.modal_t = 1.0;
+    let sett_frame = ui.build_frame(&sett);
+    let hint = sett_frame
+        .text_runs
+        .iter()
+        .find(|t| t.id == "yt-account-hint")
+        .expect("yt-account-hint");
+    assert!(hint.text.contains("Signed in to YouTube"));
+    assert!(sett_frame
+        .text_runs
+        .iter()
+        .any(|t| t.id == "ytdlp-pot-lbl" && t.text == "POT: Active"));
+    assert!(sett_frame
+        .text_runs
+        .iter()
+        .any(|t| t.id == "ytdlp-check-btn-lbl" && t.text == "Checking..."));
+    assert!(sett_frame
+        .text_runs
+        .iter()
+        .any(|t| t.id == "ytdlp-update-btn-lbl" && t.text == "Updating..."));
+    assert!(
+        !sett_frame
+            .hit_regions
+            .iter()
+            .any(|r| r.target == HitTarget::YtdlpCheckUpdate || r.target == HitTarget::YtdlpPerformUpdate),
+        "busy check/update buttons must not emit clickable HitTargets"
+    );
+}
+
+#[test]
+fn audit_fixes_ux_c2_c3_quality_active_stats_hwdec_and_settings_yt_busy_feedback() {
+    let ui = HybridUi::new();
+
+    // UX-C2: btnYoutubeQuality shows active highlight when DropdownKind::YoutubeQuality is open
+    let mut s_closed = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        welcome_active: false,
+        is_youtube: true,
+        youtube_quality_label: "1080p".to_string(),
+        ..Default::default()
+    };
+    let closed_frame = ui.build_frame(&s_closed);
+    assert!(
+        !closed_frame
+            .solid_rects
+            .iter()
+            .any(|r| r.id == "btnYoutubeQuality-active-bg"),
+        "btnYoutubeQuality-active-bg must be absent when dropdown is closed"
+    );
+    let lbl_closed = closed_frame
+        .text_runs
+        .iter()
+        .find(|t| t.id == "btnYoutubeQuality-label")
+        .expect("btnYoutubeQuality-label closed");
+
+    s_closed.active_dropdown = Some(DropdownKind::YoutubeQuality);
+    let open_frame = ui.build_frame(&s_closed);
+    assert!(
+        open_frame
+            .solid_rects
+            .iter()
+            .any(|r| r.id == "btnYoutubeQuality-active-bg"),
+        "btnYoutubeQuality-active-bg must render when DropdownKind::YoutubeQuality is open"
+    );
+    let lbl_open = open_frame
+        .text_runs
+        .iter()
+        .find(|t| t.id == "btnYoutubeQuality-label")
+        .expect("btnYoutubeQuality-label open");
+    assert_ne!(
+        lbl_closed.color, lbl_open.color,
+        "btnYoutubeQuality label color must switch to accent when DropdownKind::YoutubeQuality is open"
+    );
+
+    // UX-C3: stats_overlay includes HWDec & YouTube quality rows with scaled height
+    s_closed.active_dropdown = None;
+    s_closed.stats_overlay.visible = true;
+    s_closed.stats_overlay.hwdec = "d3d11va-zero-copy".to_string();
+    let stats_frame = ui.build_frame(&s_closed);
+    assert!(stats_frame
+        .text_runs
+        .iter()
+        .any(|t| t.text == "HWDec:"));
+    assert!(stats_frame
+        .text_runs
+        .iter()
+        .any(|t| t.text == "d3d11va-zero-copy"));
+    assert!(stats_frame
+        .text_runs
+        .iter()
+        .any(|t| t.text == "YT Quality:"));
+    assert!(stats_frame
+        .text_runs
+        .iter()
+        .any(|t| t.id.starts_with("stats-row-val-") && t.text == "1080p"));
+    let stats_bg = stats_frame
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "stats-overlay-bg")
+        .expect("stats-overlay-bg");
+    assert!(
+        stats_bg.rect.height >= 230.0,
+        "stats overlay height must accommodate 9 rows cleanly, got {}",
+        stats_bg.rect.height
+    );
+
+    // UX-C3: Settings YouTube auth & import in-flight buttons disable hits and update labels
+    let mut sett_busy = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        settings_scroll_y: 1200.0,
+        youtube_signed_in: false,
+        youtube_auth_in_flight: true,
+        youtube_import_in_flight: true,
+        ..Default::default()
+    };
+    sett_busy.open_modal(ModalId::Settings);
+    sett_busy.anim.modal_t = 1.0;
+    let busy_frame = ui.build_frame(&sett_busy);
+    assert!(busy_frame
+        .text_runs
+        .iter()
+        .any(|t| t.id == "yt-signin-lbl" && t.text == "Signing in..."));
+    assert!(busy_frame
+        .text_runs
+        .iter()
+        .any(|t| t.id == "yt-import-browser-btn-lbl" && t.text == "Importing..."));
+    assert!(
+        !busy_frame
+            .hit_regions
+            .iter()
+            .any(|r| matches!(r.target, HitTarget::YoutubeSignIn | HitTarget::YoutubeImportBrowserCookies)),
+        "busy YouTube sign-in / browser-import buttons must not emit clickable HitTargets"
+    );
+
+    sett_busy.youtube_signed_in = true;
+    let switch_busy_frame = ui.build_frame(&sett_busy);
+    assert!(switch_busy_frame
+        .text_runs
+        .iter()
+        .any(|t| t.id == "yt-switch-btn-lbl" && t.text == "Signing in..."));
+    assert!(
+        !switch_busy_frame
+            .hit_regions
+            .iter()
+            .any(|r| r.target == HitTarget::YoutubeSwitchAccount),
+        "busy Switch Account button must not emit clickable HitTarget"
+    );
 }

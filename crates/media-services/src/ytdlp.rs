@@ -11,11 +11,39 @@ use tokio::process::Command;
 use url::Url;
 
 pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36";
-pub const YTDLP_EXTRACTOR_ARGS: &str = "";
+// The YouTube player client must match the auth state and anti-bot requirements:
+//  - Default/Preferred: matches Electron `YTDLP_EXTRACTOR_ARGS = ''`, allowing desktop
+//    web client to return full 4K/2160p and 8K manifests without artificial quality caps.
+//  - Fallbacks: `web_embedded,tv_simply` (authenticated) and `web_embedded,android_vr` (anonymous)
+//    when bot-check / HTTP 403 blocks standard desktop extractor (verified on yt-dlp 2026.10.26).
+pub const YTDLP_EXTRACTOR_ARGS_DEFAULT: &str = "";
+pub const YTDLP_EXTRACTOR_ARGS_ANONYMOUS: &str = "youtube:player_client=android";
+pub const YTDLP_EXTRACTOR_ARGS_AUTHENTICATED: &str = "youtube:player_client=web_safari,tv_samsung";
+pub const YTDLP_EXTRACTOR_ARGS_AUTHENTICATED_FALLBACK: &str = "youtube:player_client=web_embedded,tv_simply";
+pub const YTDLP_EXTRACTOR_ARGS_ANONYMOUS_FALLBACK: &str = "youtube:player_client=web_embedded,android_vr";
+pub const POT_EXTRACTOR_ARGS: &str = "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416";
+
+/// Pick the extractor client that matches whether cookies will be used.
+/// Defaults to empty string matching Electron parity to allow desktop 4K/8K manifests.
+pub fn preferred_extractor_args(_has_cookies: bool) -> &'static str {
+    YTDLP_EXTRACTOR_ARGS_DEFAULT
+}
+
+/// Fallback extractor client when the preferred client encounters a bot-check or 403 error.
+pub fn fallback_extractor_args(has_cookies: bool) -> &'static str {
+    if has_cookies {
+        YTDLP_EXTRACTOR_ARGS_AUTHENTICATED_FALLBACK
+    } else {
+        YTDLP_EXTRACTOR_ARGS_ANONYMOUS_FALLBACK
+    }
+}
 pub const YT_DLP_TIMEOUT_MS: u64 = 20_000;
 pub const YT_DLP_PLAYLIST_TIMEOUT_MS: u64 = 45_000;
 pub const YT_DLP_PLAYLIST_MAX_ENTRIES: usize = 300;
 pub const YT_DLP_INFO_CACHE_TTL_MS: u64 = 30 * 60 * 1000;
+/// Failures are cached only briefly: enough to stop hammering YouTube after a
+/// transient rate-limit / sign-in failure, but short enough to recover quickly.
+pub const YT_DLP_ERROR_CACHE_TTL_MS: u64 = 30 * 1000;
 const MAX_URL_LENGTH: usize = 4096;
 const MAX_STDOUT_BYTES: usize = 64 * 1024 * 1024;
 
@@ -107,7 +135,29 @@ pub fn normalize_youtube_url(raw: &str) -> Option<String> {
     if trimmed.is_empty() || trimmed.len() > MAX_URL_LENGTH {
         return None;
     }
-    let parsed = Url::parse(trimmed).ok()?;
+    let unwrapped = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("ytdl://") {
+        let rest = trimmed[7..].trim();
+        if rest.is_empty() {
+            return None;
+        }
+        if is_valid_youtube_id(rest) {
+            return Some(format!("https://www.youtube.com/watch?v={rest}"));
+        }
+        if rest
+            .get(..7)
+            .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+            || rest
+                .get(..8)
+                .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+        {
+            rest.to_string()
+        } else {
+            format!("https://{rest}")
+        }
+    } else {
+        trimmed.to_string()
+    };
+    let parsed = Url::parse(&unwrapped).ok()?;
     let scheme = parsed.scheme();
     if scheme != "http" && scheme != "https" {
         return None;
@@ -125,7 +175,7 @@ pub fn extract_youtube_id(raw: &str) -> Option<String> {
     let parsed = Url::parse(&normalized).ok()?;
     let host = parsed.host_str()?.to_ascii_lowercase();
     let id = if host == "youtu.be" {
-        parsed.path_segments()?.filter(|s| !s.is_empty()).next()?.to_string()
+        parsed.path_segments()?.find(|s| !s.is_empty())?.to_string()
     } else if let Some(v) = parsed.query_pairs().find(|(k, _)| k == "v").map(|(_, v)| v.into_owned()) {
         v
     } else {
@@ -153,13 +203,15 @@ pub fn extract_youtube_playlist_id(raw: &str) -> Option<String> {
 }
 
 pub fn extractor_arg_pair() -> Vec<String> {
-    if YTDLP_EXTRACTOR_ARGS.is_empty() {
+    extractor_arg_pair_for(false)
+}
+
+pub fn extractor_arg_pair_for(has_cookies: bool) -> Vec<String> {
+    let args = preferred_extractor_args(has_cookies);
+    if args.is_empty() {
         Vec::new()
     } else {
-        vec![
-            "--extractor-args".to_string(),
-            YTDLP_EXTRACTOR_ARGS.to_string(),
-        ]
+        vec!["--extractor-args".to_string(), args.to_string()]
     }
 }
 
@@ -181,20 +233,60 @@ pub fn playlist_items_range_for_url(target_url: &str) -> String {
     format!("1-{YT_DLP_PLAYLIST_MAX_ENTRIES}")
 }
 
+pub fn combine_extractor_args(base_args: &str, pot_active: bool) -> String {
+    let trimmed = base_args.trim();
+    if pot_active {
+        if trimmed.is_empty() {
+            POT_EXTRACTOR_ARGS.to_string()
+        } else {
+            format!("{trimmed};{POT_EXTRACTOR_ARGS}")
+        }
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub fn build_ytdlp_video_info_args(target_url: &str, cookies_path: Option<&Path>) -> Vec<String> {
+    build_ytdlp_video_info_args_with_pot(target_url, cookies_path, false)
+}
+
+pub fn build_ytdlp_video_info_args_with_pot(
+    target_url: &str,
+    cookies_path: Option<&Path>,
+    pot_active: bool,
+) -> Vec<String> {
+    build_ytdlp_video_info_args_with_options(target_url, cookies_path, pot_active, false)
+}
+
+pub fn build_ytdlp_video_info_args_with_options(
+    target_url: &str,
+    cookies_path: Option<&Path>,
+    pot_active: bool,
+    use_fallback_extractor: bool,
+) -> Vec<String> {
+    let valid_cookies = cookies_path.filter(|p| p.is_file());
     let mut args = vec![
         "-J".to_string(),
         "--no-warnings".to_string(),
         "--no-playlist".to_string(),
+        "--skip-download".to_string(),
+        "--no-write-comments".to_string(),
         "--user-agent".to_string(),
         DEFAULT_USER_AGENT.to_string(),
     ];
-    args.extend(extractor_arg_pair());
-    if let Some(cookies) = cookies_path {
-        if cookies.is_file() {
-            args.push("--cookies".to_string());
-            args.push(cookies.to_string_lossy().into_owned());
-        }
+    let base_args = if use_fallback_extractor {
+        fallback_extractor_args(valid_cookies.is_some())
+    } else {
+        preferred_extractor_args(valid_cookies.is_some())
+    };
+    let combined_extractor = combine_extractor_args(base_args, pot_active);
+    if !combined_extractor.is_empty() {
+        args.push("--extractor-args".to_string());
+        args.push(combined_extractor);
+    }
+    if let Some(cookies) = valid_cookies {
+        args.push("--cookies".to_string());
+        args.push(cookies.to_string_lossy().into_owned());
     }
     args.push("--".to_string());
     args.push(target_url.to_string());
@@ -206,6 +298,26 @@ pub fn build_ytdlp_playlist_args(
     items_range: &str,
     cookies_path: Option<&Path>,
 ) -> Vec<String> {
+    build_ytdlp_playlist_args_with_pot(playlist_id, items_range, cookies_path, false)
+}
+
+pub fn build_ytdlp_playlist_args_with_pot(
+    playlist_id: &str,
+    items_range: &str,
+    cookies_path: Option<&Path>,
+    pot_active: bool,
+) -> Vec<String> {
+    build_ytdlp_playlist_args_with_options(playlist_id, items_range, cookies_path, pot_active, false)
+}
+
+pub fn build_ytdlp_playlist_args_with_options(
+    playlist_id: &str,
+    items_range: &str,
+    cookies_path: Option<&Path>,
+    pot_active: bool,
+    use_fallback_extractor: bool,
+) -> Vec<String> {
+    let valid_cookies = cookies_path.filter(|p| p.is_file());
     let mut args = vec![
         "-J".to_string(),
         "--no-warnings".to_string(),
@@ -216,12 +328,19 @@ pub fn build_ytdlp_playlist_args(
         "--user-agent".to_string(),
         DEFAULT_USER_AGENT.to_string(),
     ];
-    args.extend(extractor_arg_pair());
-    if let Some(cookies) = cookies_path {
-        if cookies.is_file() {
-            args.push("--cookies".to_string());
-            args.push(cookies.to_string_lossy().into_owned());
-        }
+    let base_args = if use_fallback_extractor {
+        fallback_extractor_args(valid_cookies.is_some())
+    } else {
+        preferred_extractor_args(valid_cookies.is_some())
+    };
+    let combined_extractor = combine_extractor_args(base_args, pot_active);
+    if !combined_extractor.is_empty() {
+        args.push("--extractor-args".to_string());
+        args.push(combined_extractor);
+    }
+    if let Some(cookies) = valid_cookies {
+        args.push("--cookies".to_string());
+        args.push(cookies.to_string_lossy().into_owned());
     }
     let encoded_list: String =
         url::form_urlencoded::byte_serialize(playlist_id.as_bytes()).collect();
@@ -276,31 +395,68 @@ pub fn map_format_to_standard_height(format: &YtDlpFormatPayload) -> Option<u32>
         .width
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(0.0);
-    let long_side = h.max(w);
-    let short_side = if h > 0.0 && w > 0.0 {
-        h.min(w)
-    } else {
-        h.max(w)
-    };
-    if short_side <= 0.0 {
+    if h <= 0.0 && w <= 0.0 {
         return None;
     }
 
-    if short_side >= 3200.0 || long_side >= 6000.0 {
+    if h > 0.0 && w > 0.0 {
+        let long_side = h.max(w);
+        let short_side = h.min(w);
+
+        if short_side >= 3200.0 || (long_side >= 7000.0 && short_side >= 2800.0) {
+            Some(4320)
+        } else if short_side >= 1800.0 || (long_side >= 3600.0 && short_side >= 1500.0) {
+            Some(2160)
+        } else if short_side >= 1200.0 {
+            Some(1440)
+        } else if short_side >= 900.0 || (long_side >= 1800.0 && short_side >= 800.0) {
+            Some(1080)
+        } else if short_side >= 576.0 || long_side >= 1200.0 {
+            Some(720)
+        } else if short_side >= 400.0 || long_side >= 760.0 {
+            Some(480)
+        } else if short_side >= 300.0 || long_side >= 560.0 {
+            Some(360)
+        } else if short_side >= 180.0 || long_side >= 360.0 {
+            Some(240)
+        } else {
+            Some(144)
+        }
+    } else if h > 0.0 {
+        if h >= 3200.0 {
+            Some(4320)
+        } else if h >= 1800.0 {
+            Some(2160)
+        } else if h >= 1200.0 {
+            Some(1440)
+        } else if h >= 900.0 {
+            Some(1080)
+        } else if h >= 576.0 {
+            Some(720)
+        } else if h >= 400.0 {
+            Some(480)
+        } else if h >= 300.0 {
+            Some(360)
+        } else if h >= 180.0 {
+            Some(240)
+        } else {
+            Some(144)
+        }
+    } else if w >= 7000.0 {
         Some(4320)
-    } else if short_side >= 1800.0 || long_side >= 3200.0 {
+    } else if w >= 3600.0 {
         Some(2160)
-    } else if short_side >= 1200.0 || long_side >= 2200.0 {
+    } else if w >= 2500.0 {
         Some(1440)
-    } else if short_side >= 900.0 || long_side >= 1600.0 {
+    } else if w >= 1800.0 {
         Some(1080)
-    } else if short_side >= 576.0 || long_side >= 1000.0 {
+    } else if w >= 1200.0 {
         Some(720)
-    } else if short_side >= 400.0 || long_side >= 700.0 {
+    } else if w >= 760.0 {
         Some(480)
-    } else if short_side >= 300.0 || long_side >= 500.0 {
+    } else if w >= 560.0 {
         Some(360)
-    } else if short_side >= 180.0 || long_side >= 300.0 {
+    } else if w >= 360.0 {
         Some(240)
     } else {
         Some(144)
@@ -316,6 +472,7 @@ struct CachedInfoEntry {
 #[derive(Debug)]
 pub struct YoutubeInfoCache {
     ttl: Duration,
+    error_ttl: Duration,
     entries: Mutex<HashMap<String, CachedInfoEntry>>,
 }
 
@@ -327,8 +484,13 @@ impl Default for YoutubeInfoCache {
 
 impl YoutubeInfoCache {
     pub fn new(ttl: Duration) -> Self {
+        Self::with_error_ttl(ttl, Duration::from_millis(YT_DLP_ERROR_CACHE_TTL_MS))
+    }
+
+    pub fn with_error_ttl(ttl: Duration, error_ttl: Duration) -> Self {
         Self {
             ttl,
+            error_ttl,
             entries: Mutex::new(HashMap::new()),
         }
     }
@@ -343,7 +505,12 @@ impl YoutubeInfoCache {
         }
         let mut guard = self.entries.lock().ok()?;
         let entry = guard.get(video_id)?;
-        if now.duration_since(entry.fetched_at) > self.ttl {
+        let ttl = if entry.info.error.is_some() {
+            self.error_ttl
+        } else {
+            self.ttl
+        };
+        if now.duration_since(entry.fetched_at) > ttl {
             guard.remove(video_id);
             return None;
         }
@@ -356,7 +523,7 @@ impl YoutubeInfoCache {
 
     pub fn insert_at(&self, video_id: impl Into<String>, info: YoutubeVideoInfo, now: Instant) {
         let key = video_id.into();
-        if key.is_empty() || info.error.is_some() {
+        if key.is_empty() {
             return;
         }
         if let Ok(mut guard) = self.entries.lock() {
@@ -520,7 +687,8 @@ pub async fn run_ytdlp_json(
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     #[cfg(windows)]
     {
@@ -531,6 +699,16 @@ pub async fn run_ytdlp_json(
     let mut child = cmd
         .spawn()
         .map_err(|e| YtDlpError::SpawnFailed(e.to_string()))?;
+
+    // Assign yt-dlp.exe to a Windows Job Object (KILL_ON_JOB_CLOSE) so PyInstaller inner
+    // children & helper processes are guaranteed to terminate on timeout, cancellation, or exit.
+    let job = crate::ffmpeg_clip::ProcessTreeJob::new();
+    #[cfg(windows)]
+    if let (Some(ref j), Some(raw_handle)) = (&job, child.raw_handle()) {
+        unsafe {
+            let _ = j.assign_process(raw_handle as windows_sys::Win32::Foundation::HANDLE);
+        }
+    }
 
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
@@ -576,11 +754,19 @@ pub async fn run_ytdlp_json(
     let wait_res = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()).await;
     match wait_res {
         Err(_) => {
+            if let Some(ref j) = job {
+                j.terminate_tree();
+            }
             let _ = child.kill().await;
             let _ = child.wait().await;
             Err(YtDlpError::Timeout(timeout_ms))
         }
-        Ok(Err(e)) => Err(YtDlpError::CommandFailed(e.to_string())),
+        Ok(Err(e)) => {
+            if let Some(ref j) = job {
+                j.terminate_tree();
+            }
+            Err(YtDlpError::CommandFailed(e.to_string()))
+        }
         Ok(Ok(status)) => {
             let stdout_bytes = stdout_task.await.unwrap_or_default();
             let stderr_msg = stderr_task.await.unwrap_or_default();
@@ -603,43 +789,51 @@ pub async fn get_youtube_video_info(
     url: &str,
     cache: Option<&YoutubeInfoCache>,
 ) -> Result<YoutubeVideoInfo, YtDlpError> {
+    get_youtube_video_info_with_pot(ytdlp_bin, cookies_path, url, cache, false).await
+}
+
+pub async fn get_youtube_video_info_with_pot(
+    ytdlp_bin: &Path,
+    cookies_path: Option<&Path>,
+    url: &str,
+    cache: Option<&YoutubeInfoCache>,
+    pot_active: bool,
+) -> Result<YoutubeVideoInfo, YtDlpError> {
+    get_youtube_video_info_with_options(ytdlp_bin, cookies_path, url, cache, pot_active, false)
+        .await
+}
+
+pub async fn get_youtube_video_info_with_options(
+    ytdlp_bin: &Path,
+    cookies_path: Option<&Path>,
+    url: &str,
+    cache: Option<&YoutubeInfoCache>,
+    pot_active: bool,
+    use_fallback_extractor: bool,
+) -> Result<YoutubeVideoInfo, YtDlpError> {
     let target = normalize_youtube_url(url).ok_or(YtDlpError::InvalidUrl)?;
     let video_id = extract_youtube_id(&target);
 
     if let (Some(c), Some(vid)) = (cache, video_id.as_deref()) {
         if let Some(hit) = c.get(vid) {
-            return Ok(hit);
+            if !(use_fallback_extractor && hit.error.is_some()) {
+                return Ok(hit);
+            }
         }
     }
 
-    let args = build_ytdlp_video_info_args(&target, cookies_path);
-    match run_ytdlp_json(ytdlp_bin, &args, YT_DLP_TIMEOUT_MS).await {
-        Ok(payload) => {
-            let info = parse_ytdlp_video_payload(&payload, &target, video_id.as_deref());
-            if info.error.is_none() {
-                if let (Some(c), Some(vid)) = (cache, info.video_id.as_deref()) {
-                    c.insert(vid, info.clone());
-                }
-            }
-            Ok(info)
-        }
-        Err(_) => {
-            // Failures are never cached.
-            Ok(YoutubeVideoInfo {
-                video_id,
-                heights: Vec::new(),
-                title: None,
-                uploader: None,
-                duration: None,
-                is_live: false,
-                live_status: None,
-                thumbnail: None,
-                webpage_url: target,
-                error: Some("Video unavailable or sign-in required".to_string()),
-                code: Some("YT_EXTRACT_FAILED".to_string()),
-            })
-        }
+    let args = build_ytdlp_video_info_args_with_options(
+        &target,
+        cookies_path,
+        pot_active,
+        use_fallback_extractor,
+    );
+    let payload = run_ytdlp_json(ytdlp_bin, &args, YT_DLP_TIMEOUT_MS).await?;
+    let info = parse_ytdlp_video_payload(&payload, &target, video_id.as_deref());
+    if let (Some(c), Some(vid)) = (cache, info.video_id.as_deref()) {
+        c.insert(vid, info.clone());
     }
+    Ok(info)
 }
 
 pub async fn get_youtube_playlist(
@@ -647,10 +841,35 @@ pub async fn get_youtube_playlist(
     cookies_path: Option<&Path>,
     url: &str,
 ) -> Result<YoutubePlaylistInfo, YtDlpError> {
+    get_youtube_playlist_with_pot(ytdlp_bin, cookies_path, url, false).await
+}
+
+pub async fn get_youtube_playlist_with_pot(
+    ytdlp_bin: &Path,
+    cookies_path: Option<&Path>,
+    url: &str,
+    pot_active: bool,
+) -> Result<YoutubePlaylistInfo, YtDlpError> {
+    get_youtube_playlist_with_options(ytdlp_bin, cookies_path, url, pot_active, false).await
+}
+
+pub async fn get_youtube_playlist_with_options(
+    ytdlp_bin: &Path,
+    cookies_path: Option<&Path>,
+    url: &str,
+    pot_active: bool,
+    use_fallback_extractor: bool,
+) -> Result<YoutubePlaylistInfo, YtDlpError> {
     let target = normalize_youtube_url(url).ok_or(YtDlpError::InvalidUrl)?;
     let playlist_id = extract_youtube_playlist_id(&target).ok_or(YtDlpError::MissingPlaylistId)?;
     let range = playlist_items_range_for_url(&target);
-    let args = build_ytdlp_playlist_args(&playlist_id, &range, cookies_path);
+    let args = build_ytdlp_playlist_args_with_options(
+        &playlist_id,
+        &range,
+        cookies_path,
+        pot_active,
+        use_fallback_extractor,
+    );
     let payload = run_ytdlp_json(ytdlp_bin, &args, YT_DLP_PLAYLIST_TIMEOUT_MS).await?;
     parse_ytdlp_playlist_payload(&payload, &playlist_id)
         .ok_or_else(|| YtDlpError::InvalidJson("no entries in playlist payload".to_string()))

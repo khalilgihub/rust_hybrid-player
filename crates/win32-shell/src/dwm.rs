@@ -5,23 +5,27 @@
 //! animations, hardware composition, and zero white/black resize flashes.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWINDOWATTRIBUTE,
 };
 use windows::Win32::Graphics::Gdi::{GetStockObject, SetWindowRgn, NULL_BRUSH};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GetWindowLongPtrW, IsWindow, SetClassLongPtrW, SetWindowLongPtrW,
-    SetWindowPos, GCLP_HBRBACKGROUND, GWL_STYLE, SET_WINDOW_POS_FLAGS, WS_CAPTION, WS_CLIPCHILDREN,
-    WS_CLIPSIBLINGS, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+    EnumChildWindows, GetWindowLongPtrW, IsWindow, PostMessageW, SetClassLongPtrW,
+    SetWindowLongPtrW, SetWindowPos, GCLP_HBRBACKGROUND, GWL_STYLE, SET_WINDOW_POS_FLAGS, WM_APP,
+    WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
+    WS_THICKFRAME,
 };
+
+/// Custom window message posted to marshal deferred DWM style application onto the UI thread.
+pub const WM_APP_APPLY_DWM_STYLES: u32 = WM_APP + 0x41;
 
 use crate::error::{Result, Win32ShellError};
 
@@ -48,6 +52,22 @@ impl ThemeMode {
         match self {
             Self::Dark | Self::Oled => 1,
             Self::Light => 0,
+        }
+    }
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            Self::Dark => 0,
+            Self::Oled => 1,
+            Self::Light => 2,
+        }
+    }
+
+    pub fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Oled,
+            2 => Self::Light,
+            _ => Self::Dark,
         }
     }
 }
@@ -281,9 +301,21 @@ pub struct DwmScheduleGuard {
     pub is_resizing: AtomicBool,
     pub is_fullscreen: AtomicBool,
     pub destroyed: AtomicBool,
+    /// Monotonically incremented whenever fullscreen state transitions or a new
+    /// schedule supersedes prior pending delayed DWM style refreshes.
+    pub generation: AtomicU64,
+}
+
+impl DwmScheduleGuard {
+    pub fn bump_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
 }
 
 /// Schedule DWM style application at `[0, 80, 200, 350]` ms (matching `scheduleNativeDwmWindowStyles`).
+///
+/// Delayed ticks are marshaled back onto the owning UI thread via `PostMessageW(WM_APP_APPLY_DWM_STYLES)`
+/// with a generation token, eliminating TOCTOU races between background threads and rapid fullscreen entry.
 pub fn schedule_native_dwm_window_styles(
     hwnd: HWND,
     theme: ThemeMode,
@@ -291,6 +323,8 @@ pub fn schedule_native_dwm_window_styles(
     delays_ms: &[u64],
 ) {
     let raw_hwnd = hwnd_to_raw(hwnd);
+    let expected_gen = guard.bump_generation();
+    let theme_code = theme.to_u8() as isize;
     for &delay in delays_ms {
         if delay == 0 {
             if !guard.destroyed.load(Ordering::Acquire) {
@@ -305,15 +339,24 @@ pub fn schedule_native_dwm_window_styles(
             let guard_clone = Arc::clone(&guard);
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(delay));
-                if guard_clone.destroyed.load(Ordering::Acquire) {
+                if guard_clone.destroyed.load(Ordering::Acquire)
+                    || guard_clone.generation.load(Ordering::Acquire) != expected_gen
+                    || guard_clone.is_fullscreen.load(Ordering::Acquire)
+                    || guard_clone.is_resizing.load(Ordering::Acquire)
+                {
                     return;
                 }
-                let _ = apply_native_dwm_window_styles(
-                    hwnd_from_raw(raw_hwnd),
-                    theme,
-                    guard_clone.is_resizing.load(Ordering::Acquire),
-                    guard_clone.is_fullscreen.load(Ordering::Acquire),
-                );
+                let h = hwnd_from_raw(raw_hwnd);
+                unsafe {
+                    if !h.0.is_null() && IsWindow(Some(h)).as_bool() {
+                        let _ = PostMessageW(
+                            Some(h),
+                            WM_APP_APPLY_DWM_STYLES,
+                            WPARAM(expected_gen as usize),
+                            LPARAM(theme_code),
+                        );
+                    }
+                }
             });
         }
     }

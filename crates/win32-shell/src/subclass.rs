@@ -28,6 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::dwm::{
     apply_native_dwm_window_styles, schedule_native_dwm_window_styles, DwmScheduleGuard, ThemeMode,
+    WM_APP_APPLY_DWM_STYLES,
 };
 use crate::error::{Result, Win32ShellError};
 use crate::os_integration::set_high_res_timer;
@@ -144,6 +145,10 @@ pub fn resolve_nc_hit_test(
         return None;
     }
 
+    // Maximize/Restore button takes priority over generic titlebar-controls exclusions
+    // (including in fullscreen when the hover titlebar is visible, so clicking Restore exits
+    // fullscreen cleanly). Callers clear `maximize_button_rect` when modals/overlays cover it
+    // or when the titlebar is auto-hidden.
     if let Some(max_rect) = cfg.maximize_button_rect {
         if max_rect.contains(local_dip_x, local_dip_y) {
             return Some(HTMAXBUTTON as isize);
@@ -441,6 +446,9 @@ pub struct SubclassState {
     pub was_maximized: AtomicBool,
     pub max_button_hovered: AtomicBool,
     pub max_button_pressed: AtomicBool,
+    /// Tracks whether the raw `Arc<SubclassState>` registered via `SetWindowSubclass`
+    /// is still owned by the subclass proc (reclaimed exactly once by `WM_NCDESTROY` or `Drop`).
+    pub subclass_active: AtomicBool,
     pub schedule_guard: Arc<DwmScheduleGuard>,
     pub restore_bounds: Mutex<Option<WindowBounds>>,
     pub drag_session: Mutex<Option<TitlebarDragSession>>,
@@ -463,6 +471,7 @@ impl SubclassState {
             was_maximized: AtomicBool::new(false),
             max_button_hovered: AtomicBool::new(false),
             max_button_pressed: AtomicBool::new(false),
+            subclass_active: AtomicBool::new(false),
             schedule_guard: Arc::new(DwmScheduleGuard::default()),
             restore_bounds: Mutex::new(None),
             drag_session: Mutex::new(None),
@@ -497,10 +506,12 @@ impl WindowSubclass {
         }
 
         let state = Arc::new(SubclassState::new(hwnd, theme));
+        state.subclass_active.store(true, Ordering::Release);
         let raw_ptr = Arc::into_raw(Arc::clone(&state)) as usize;
 
         let ok = unsafe { SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_UID, raw_ptr) };
         if !ok.as_bool() {
+            state.subclass_active.store(false, Ordering::Release);
             // Reclaim leaked Arc on failure
             unsafe {
                 let _ = Arc::from_raw(raw_ptr as *const SubclassState);
@@ -553,7 +564,9 @@ impl WindowSubclass {
 
     pub fn set_hit_test_exclusions(&self, rects: Vec<DipRect>) {
         if let Ok(mut ht) = self.state.hit_test.lock() {
-            ht.exclusions = rects.into_iter().take(24).collect();
+            // Keep up to 128 exclusions (caller sorts high-Z targets first so
+            // RecordingStopClip Z=2501 & modals are never starved).
+            ht.exclusions = rects.into_iter().take(128).collect();
         }
     }
 
@@ -725,6 +738,8 @@ impl WindowSubclass {
                 .schedule_guard
                 .is_fullscreen
                 .store(true, Ordering::Release);
+            // Invalidate any pending delayed DWM style refreshes from a prior fullscreen exit.
+            self.state.schedule_guard.bump_generation();
             if let Ok(mut ht) = self.state.hit_test.lock() {
                 ht.is_fullscreen = true;
                 ht.is_maximized = false;
@@ -880,9 +895,17 @@ impl Drop for WindowSubclass {
             .schedule_guard
             .destroyed
             .store(true, Ordering::Release);
+        self.state.schedule_guard.bump_generation();
         set_high_res_timer(false);
-        unsafe {
-            let _ = RemoveWindowSubclass(self.hwnd, Some(subclass_proc), SUBCLASS_UID);
+        if self.state.subclass_active.swap(false, Ordering::AcqRel) {
+            unsafe {
+                let removed = RemoveWindowSubclass(self.hwnd, Some(subclass_proc), SUBCLASS_UID);
+                if removed.as_bool() {
+                    // Subclass was unhooked before WM_NCDESTROY ran; reclaim the raw Arc ref
+                    // created by Arc::into_raw in install().
+                    drop(Arc::from_raw(Arc::as_ptr(&self.state)));
+                }
+            }
         }
     }
 }
@@ -1458,21 +1481,26 @@ unsafe extern "system" fn subclass_proc(
             DefSubclassProc(hwnd, umsg, wparam, lparam)
         }
         WM_DPICHANGED => {
-            let new_dpi = (wparam.0 & 0xFFFF) as u32;
-            let suggested = &*(lparam.0 as *const RECT);
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                suggested.left,
-                suggested.top,
-                suggested.right - suggested.left,
-                suggested.bottom - suggested.top,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            let new_dpi = ((wparam.0 & 0xFFFF) as u32).max(96);
             state.emit(ShellWindowEvent::DpiChanged {
                 dpi: new_dpi,
                 scale_factor: scale_for_dpi(new_dpi),
             });
+            // Forward to DefSubclassProc so winit's WM_DPICHANGED handler updates
+            // Window::scale_factor(), emits ScaleFactorChanged, and applies the suggested rect.
+            DefSubclassProc(hwnd, umsg, wparam, lparam)
+        }
+        WM_APP_APPLY_DWM_STYLES => {
+            let expected_gen = wparam.0 as u64;
+            if !state.schedule_guard.destroyed.load(Ordering::Acquire)
+                && state.schedule_guard.generation.load(Ordering::Acquire) == expected_gen
+                && !state.is_fullscreen.load(Ordering::Acquire)
+                && !state.is_resizing.load(Ordering::Acquire)
+                && !state.updating_fullscreen.load(Ordering::Acquire)
+            {
+                let theme = ThemeMode::from_u8((lparam.0 & 0xFF) as u8);
+                let _ = apply_native_dwm_window_styles(hwnd, theme, false, false);
+            }
             LRESULT(0)
         }
         WM_GETMINMAXINFO => {
@@ -1568,9 +1596,12 @@ unsafe extern "system" fn subclass_proc(
                 .schedule_guard
                 .destroyed
                 .store(true, Ordering::Release);
+            state.schedule_guard.bump_generation();
             let _ = RemoveWindowSubclass(hwnd, Some(subclass_proc), uidsubclass);
             let res = DefSubclassProc(hwnd, umsg, wparam, lparam);
-            drop(Arc::from_raw(state_ptr));
+            if state.subclass_active.swap(false, Ordering::AcqRel) {
+                drop(Arc::from_raw(state_ptr));
+            }
             res
         }
         _ => DefSubclassProc(hwnd, umsg, wparam, lparam),
