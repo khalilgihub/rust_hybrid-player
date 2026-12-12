@@ -31,19 +31,23 @@ pub use error::{Result, Win32ShellError};
 pub use os_integration::{
     cleanup_temp_files, create_start_menu_shortcut, decode_pipe_args,
     default_start_menu_shortcut_path, encode_pipe_args, is_process_running,
-    query_os_reduced_motion, register_hkcu_app_user_model_id, send_args_over_pipe,
-    set_current_process_app_user_model_id, set_high_res_timer, setup_windows_shell_integration,
-    trash_file, HighResTimerGuard, SingleInstanceOutcome, SingleInstanceServer, APP_ID, APP_NAME,
+    query_os_reduced_motion, register_hkcu_app_user_model_id, scope_single_instance_pipe_name,
+    send_args_over_pipe, set_current_process_app_user_model_id, set_display_sleep_inhibited,
+    set_high_res_timer, setup_windows_shell_integration, trash_file, DisplaySleepInhibitor,
+    HighResTimerGuard, SingleInstanceOutcome, SingleInstanceServer, APP_ID, APP_NAME,
     DEFAULT_SINGLE_INSTANCE_MUTEX, DEFAULT_SINGLE_INSTANCE_PIPE,
 };
-pub use smtc::{SmtcCommand, SmtcController, SmtcMetadata, SmtcPlaybackStatus, SmtcTimeline};
+pub use smtc::{
+    local_path_to_file_uri, SmtcCommand, SmtcController, SmtcMetadata, SmtcPlaybackStatus,
+    SmtcTimeline,
+};
 pub use subclass::{
     clamp_dragged_bounds, compute_drag_from_maximize_start, compute_drag_restore_size,
-    compute_nccalcsize_client_rect, dip_to_physical, dpi_for_window, monitor_info_for_point,
-    monitor_info_for_window, physical_to_dip, resolve_nc_hit_test, scale_for_dpi,
-    unpack_lparam_point, DipRect, HitTestConfig, MonitorMetrics, ShellWindowEvent,
-    TitlebarDragSession, WindowBounds, WindowSubclass, DEFAULT_WINDOWED_HEIGHT,
-    DEFAULT_WINDOWED_WIDTH, MIN_RESTORE_HEIGHT, MIN_RESTORE_WIDTH, MIN_WINDOW_HEIGHT_DIP,
-    MIN_WINDOW_WIDTH_DIP, RESIZE_BORDER_DIP, TITLEBAR_DRAG_MIN_VISIBLE_HEIGHT,
-    TITLEBAR_DRAG_VERTICAL_OFFSET,
+    compute_nccalcsize_client_rect, dip_to_physical, dpi_for_window, is_modal_dialog_active,
+    monitor_info_for_point, monitor_info_for_window, physical_to_dip, resolve_nc_hit_test,
+    scale_for_dpi, unpack_lparam_point, DipRect, HitTestConfig, ModalDialogPaintGuard,
+    MonitorMetrics, ShellWindowEvent, TitlebarDragSession, WindowBounds, WindowSubclass,
+    DEFAULT_WINDOWED_HEIGHT, DEFAULT_WINDOWED_WIDTH, MIN_RESTORE_HEIGHT, MIN_RESTORE_WIDTH,
+    MIN_WINDOW_HEIGHT_DIP, MIN_WINDOW_WIDTH_DIP, RESIZE_BORDER_DIP,
+    TITLEBAR_DRAG_MIN_VISIBLE_HEIGHT, TITLEBAR_DRAG_VERTICAL_OFFSET,
 };

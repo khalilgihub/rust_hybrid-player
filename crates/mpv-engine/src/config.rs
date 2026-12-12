@@ -480,11 +480,12 @@ pub fn resolve_libmpv_path(explicit: Option<&Path>) -> Option<PathBuf> {
         if let Some(dir) = exe.parent() {
             for name in names {
                 candidates.push(dir.join(name));
+                candidates.push(dir.join("resources").join("mpv").join(name));
                 candidates.push(dir.join("mpv").join(name));
             }
-            // Walk up a few ancestors (covers `target/debug/deps` in cargo test)
+            // Walk up ancestors (covers `target/{debug,release}/build/<crate>/<hash>/out` in cargo test)
             let mut cur = dir;
-            for _ in 0..5 {
+            for _ in 0..8 {
                 if let Some(parent) = cur.parent() {
                     for name in names {
                         candidates.push(parent.join("mpv").join(name));
@@ -497,18 +498,24 @@ pub fn resolve_libmpv_path(explicit: Option<&Path>) -> Option<PathBuf> {
     }
 
     if let Ok(cwd) = std::env::current_dir() {
-        for name in names {
-            candidates.push(cwd.join(name));
-            candidates.push(cwd.join("mpv").join(name));
-            candidates.push(cwd.join("hybrid-player").join("mpv").join(name));
+        for dir in cwd.ancestors().take(4) {
+            for name in names {
+                candidates.push(dir.join(name));
+                candidates.push(dir.join("resources").join("mpv").join(name));
+                candidates.push(dir.join("mpv").join(name));
+                candidates.push(dir.join("hybrid-player").join("mpv").join(name));
+            }
         }
     }
 
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if let Some(ws_root) = manifest_dir.parent().and_then(|p| p.parent()) {
-        for name in names {
-            candidates.push(ws_root.join("hybrid-player").join("mpv").join(name));
-            candidates.push(ws_root.join("mpv").join(name));
+    #[cfg(debug_assertions)]
+    {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        if let Some(ws_root) = manifest_dir.parent().and_then(|p| p.parent()) {
+            for name in names {
+                candidates.push(ws_root.join("hybrid-player").join("mpv").join(name));
+                candidates.push(ws_root.join("mpv").join(name));
+            }
         }
     }
 
@@ -518,12 +525,29 @@ pub fn resolve_libmpv_path(explicit: Option<&Path>) -> Option<PathBuf> {
         }
     }
 
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            for name in names {
-                let cand = dir.join(name);
-                if cand.is_file() {
-                    return Some(cand);
+    let is_packaged_layout = std::env::current_exe()
+        .ok()
+        .and_then(|p| {
+            p.parent().map(|d| {
+                d.join("resources").join("mpv").is_dir()
+                    || d.join("resources").join("app.asar").exists()
+            })
+        })
+        .unwrap_or(false)
+        || !cfg!(debug_assertions);
+    let allow_path_lookup = !is_packaged_layout
+        || std::env::var("HYBRID_ALLOW_PATH_LOOKUP")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
+    if allow_path_lookup {
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                for name in names {
+                    let cand = dir.join(name);
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
                 }
             }
         }

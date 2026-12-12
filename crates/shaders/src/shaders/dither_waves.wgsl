@@ -148,7 +148,7 @@ fn fs_dither_waves(@builtin(position) frag_coord: vec4<f32>) -> @location(0) vec
         var mouse_ndc = (u.mouse_params.xy / resolution - 0.5) * vec2<f32>(1.0, -1.0);
         mouse_ndc.x *= aspect;
         let dist = length(uv - mouse_ndc);
-        let effect = 1.0 - smoothstep(0.0, u.mouse_params.z, dist);
+        let effect = 1.0 - smoothstep(0.0, max(u.mouse_params.z, 0.0001), dist);
         f -= u.mouse_params.w * effect;
     }
 

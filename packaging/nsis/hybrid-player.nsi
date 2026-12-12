@@ -26,6 +26,11 @@ RequestExecutionLevel highest
 
 !include "installer.nsh"
 
+!if /FileExists "${HYBRID_STAGE_DIR}\${HYBRID_PRODUCT_NAME}.exe"
+!else
+  !error "Staged application executable is missing: ${HYBRID_STAGE_DIR}\${HYBRID_PRODUCT_NAME}.exe"
+!endif
+
 Name "${HYBRID_PRODUCT_NAME}"
 OutFile "${HYBRID_OUTPUT_FILE}"
 InstallDir "$LOCALAPPDATA\${HYBRID_PRODUCT_NAME}"
@@ -57,12 +62,12 @@ VIAddVersionKey "LegalCopyright" "MIT"
 !insertmacro MUI_LANGUAGE "English"
 
 Function .onInit
+  SetRegView 64
   !insertmacro MULTIUSER_INIT
-  IfFileExists "${HYBRID_STAGE_DIR}\${HYBRID_PRODUCT_NAME}.exe" +2 0
-    Abort "Staged application executable is missing."
 FunctionEnd
 
 Function un.onInit
+  SetRegView 64
   !insertmacro MULTIUSER_UNINIT
 FunctionEnd
 
@@ -81,7 +86,7 @@ Section "Install" SEC01
   WriteRegStr SHCTX "Software\Microsoft\Windows\CurrentVersion\Uninstall\${HYBRID_APP_ID}" "Publisher" "Hybrid Player Team"
   WriteRegStr SHCTX "Software\Microsoft\Windows\CurrentVersion\Uninstall\${HYBRID_APP_ID}" "DisplayIcon" "$INSTDIR\${HYBRID_PRODUCT_NAME}.exe,0"
   WriteRegStr SHCTX "Software\Microsoft\Windows\CurrentVersion\Uninstall\${HYBRID_APP_ID}" "InstallLocation" "$INSTDIR"
-  WriteRegStr SHCTX "Software\Microsoft\Windows\CurrentVersion\Uninstall\${HYBRID_APP_ID}" "UninstallString" '"$INSTDIR\Uninstall Hybrid Player.exe" /S _?=$INSTDIR'
+  WriteRegStr SHCTX "Software\Microsoft\Windows\CurrentVersion\Uninstall\${HYBRID_APP_ID}" "UninstallString" '"$INSTDIR\Uninstall Hybrid Player.exe"'
   WriteRegStr SHCTX "Software\Microsoft\Windows\CurrentVersion\Uninstall\${HYBRID_APP_ID}" "QuietUninstallString" '"$INSTDIR\Uninstall Hybrid Player.exe" /S'
   WriteRegDWORD SHCTX "Software\Microsoft\Windows\CurrentVersion\Uninstall\${HYBRID_APP_ID}" "NoModify" 1
   WriteRegDWORD SHCTX "Software\Microsoft\Windows\CurrentVersion\Uninstall\${HYBRID_APP_ID}" "NoRepair" 1

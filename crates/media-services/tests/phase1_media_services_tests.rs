@@ -1452,3 +1452,25 @@ async fn audit_fixes_yt_f2_f3_f6_and_4k_b5_media_services_regressions() {
     assert!(missing_check.error.is_some());
     assert!(update_cache.get(Instant::now()).is_none());
 }
+
+#[test]
+fn non_ascii_path_straddling_byte_seven_does_not_panic_in_ytdlp() {
+    let path = r"C:\動画\a.mp4";
+    assert!(!path.is_char_boundary(7));
+    assert_eq!(normalize_youtube_url(path), None);
+    assert_eq!(extract_youtube_id(path), None);
+}
+
+#[test]
+fn playlist_items_range_handles_usize_max_without_overflow() {
+    let max_url = format!(
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL12345&index={}",
+        usize::MAX
+    );
+    let range = playlist_items_range_for_url(&max_url);
+    let (start_s, end_s) = range.split_once('-').expect("range must contain hyphen");
+    let start: usize = start_s.parse().expect("valid start");
+    let end: usize = end_s.parse().expect("valid end");
+    assert!(start >= 1);
+    assert!(end >= start);
+}

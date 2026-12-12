@@ -68,14 +68,24 @@ if ([string]::IsNullOrWhiteSpace($MakeNsis) -or -not (Test-Path $MakeNsis -PathT
     throw "makensis.exe was not found. Install NSIS 3.x or pass -MakeNsis <path-to-makensis.exe>."
 }
 
-# Quote complete native arguments for both Windows PowerShell and PowerShell 7.
-$arguments = @(
-    "/V2",
-    "`"/DHYBRID_STAGE_DIR=$StageDir`"",
-    "`"/DHYBRID_OUTPUT_FILE=$OutputFile`"",
-    "`"$NsiScript`""
-)
-& $MakeNsis $arguments
+# Pass native arguments cleanly for both PowerShell 7+ (Standard argument passing)
+# and Windows PowerShell 5.1 (where embedded quotes are needed around spaces).
+if ($PSVersionTable.PSVersion.Major -ge 7) {
+    $arguments = @(
+        "/V2",
+        "/DHYBRID_STAGE_DIR=$StageDir",
+        "/DHYBRID_OUTPUT_FILE=$OutputFile",
+        $NsiScript
+    )
+} else {
+    $arguments = @(
+        "/V2",
+        "`"/DHYBRID_STAGE_DIR=$StageDir`"",
+        "`"/DHYBRID_OUTPUT_FILE=$OutputFile`"",
+        "`"$NsiScript`""
+    )
+}
+& $MakeNsis @arguments
 if ($LASTEXITCODE -ne 0) {
     throw "makensis failed with exit code $LASTEXITCODE"
 }

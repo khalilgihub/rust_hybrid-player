@@ -753,6 +753,8 @@ pub struct UiState {
     pub settings_scroll_y: f32,
     /// Scroll offset (px) in Background Settings modal (`ModalId::BgSettings`).
     pub bg_settings_scroll_y: f32,
+    /// Scroll offset (px) in compact modals (`Equalizer`, `Subtitles`, `Audio`) on short viewports.
+    pub modal_scroll_y: f32,
     /// Independent scroll offset (px) inside Settings keyboard shortcut categories list (`max-height: 290px`).
     pub shortcut_scroll_y: f32,
     /// Currently hovered hit target (updated on `CursorMoved` for `:hover` & tooltips).
@@ -936,6 +938,7 @@ impl Default for UiState {
             gridmotion_custom_pictures: Vec::new(),
             settings_scroll_y: 0.0,
             bg_settings_scroll_y: 0.0,
+            modal_scroll_y: 0.0,
             shortcut_scroll_y: 0.0,
             hovered_target: None,
             hover_tooltip_elapsed_secs: 0.0,
@@ -1544,6 +1547,7 @@ impl UiState {
         self.anim.modal_closing = false;
         self.anim.modal_t = 1.0;
         self.active_modal = Some(modal);
+        self.modal_scroll_y = 0.0;
         self.bg_accordion_open = false;
         self.anim.bg_accordion_closing = false;
         self.active_dropdown = None;
@@ -1565,6 +1569,7 @@ impl UiState {
         }
         self.closing_modal = None;
         self.active_modal = Some(modal);
+        self.modal_scroll_y = 0.0;
         self.bg_accordion_open = false;
         self.anim.bg_accordion_closing = false;
         self.active_dropdown = None;
@@ -1583,6 +1588,7 @@ impl UiState {
 
     pub fn close_modals(&mut self) {
         self.active_modal = None;
+        self.modal_scroll_y = 0.0;
         self.closing_modal = None;
         self.anim.modal_closing = false;
         self.anim.modal_t = 1.0;

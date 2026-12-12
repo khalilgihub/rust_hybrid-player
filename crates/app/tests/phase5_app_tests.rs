@@ -1573,7 +1573,7 @@ fn workstream_d_os_dialog_ytdl_single_instance_a11y_and_end_file_parity() {
             action: Action::SetValue,
             target_tree: accesskit::TreeId::ROOT,
             target_node: bo_node,
-            data: Some(ActionData::NumericValue(0.85)),
+            data: Some(ActionData::NumericValue(85.0)),
         },
     ));
     assert_eq!(bridge.ui.subtitle_bg_opacity_pct, 85);
@@ -2052,6 +2052,198 @@ fn forensic_audit_media_bridge_resilience_and_parity_regressions() {
     assert!(
         (after.len() as u64) < MAX_DIAGNOSTIC_LOG_BYTES,
         "bounded log must trim below MAX_DIAGNOSTIC_LOG_BYTES"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_app_regressions_c04_c05_c06_a08_a10_a11_e01() {
+    use accesskit::{Action, ActionData, ActionRequest, NodeId};
+    use hybrid_app::renderer::dispatch_accesskit_request;
+    use hybrid_shaders::QualityTier;
+    use hybrid_ui::primitives::HitTarget;
+    use hybrid_ui::HybridUi;
+
+    let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    let dir = temp_test_dir("audit-app-regressions");
+    let mut bridge = MediaBridge::new(dir.clone(), rt);
+    let mut input = InputController::new(Default::default(), 3);
+    let ui_engine = HybridUi::new();
+
+    // C-05: NetworkConfirmCancel must clear text focus instead of focusing invisible NetworkStreamUrl
+    bridge.ui.active_modal = Some(ModalId::NetworkConfirmation);
+    bridge.handle_hit_target(&HitTarget::NetworkConfirmCancel);
+    assert!(
+        bridge.focused_input.is_none(),
+        "C-05: NetworkConfirmCancel must clear focused_input"
+    );
+
+    // C-04: restore_latest_screenshot must preserve undo record when staged file is missing
+    bridge
+        .deleted_screenshot_stack
+        .push(hybrid_app::media_bridge::DeletedScreenshotRecord {
+            original_path: dir.join("missing_orig.png"),
+            staged_path: dir.join("nonexistent_staged.png"),
+            file_name: "missing_orig.png".into(),
+        });
+    bridge.restore_latest_screenshot();
+    assert_eq!(
+        bridge.deleted_screenshot_stack.len(),
+        1,
+        "C-04: failed restore must re-push the undo record instead of discarding it"
+    );
+
+    // C-06: clear_playback_ui_state via stop_playback clears loading_pending & network_loading_visible
+    bridge.ui.welcome_active = false;
+    bridge.ui.network_loading_visible = true;
+    bridge.ui.loading_visible = true;
+    bridge.stop_playback();
+    assert!(!bridge.ui.network_loading_visible);
+    assert!(!bridge.ui.loading_visible);
+
+    // C-06: shutdown_for_exit flushes pending eq_debounce_deadline and gridmotion_zoom_save_deadline
+    bridge.set_eq_band_debounced(0, 4.5);
+    bridge.gridmotion_zoom_save_deadline = Some(Instant::now() + Duration::from_secs(30));
+    bridge.shutdown_for_exit();
+    assert!(bridge.eq_debounce_deadline.is_none());
+    assert!(bridge.gridmotion_zoom_save_deadline.is_none());
+    assert!(bridge.quit_requested);
+
+    // A-11: BgQualityRadio(3) maps to QualityTier::Custom
+    bridge.handle_hit_target(&HitTarget::BgQualityRadio(3));
+    assert_eq!(bridge.ui.welcome_quality, QualityTier::Custom);
+
+    // A-08: compact modal vertical scroll clamps cleanly
+    bridge.ui.viewport_w = 640.0;
+    bridge.ui.viewport_h = 360.0;
+    bridge.ui.active_modal = Some(ModalId::Equalizer);
+    bridge.scroll_compact_modal(200.0);
+    assert!(bridge.ui.modal_scroll_y > 0.0);
+
+    // A-10: VolumeSlider respects volume_boost_enabled=false cap (100%) and PlaylistSearch syncs bridge.playlist
+    bridge.ui.active_modal = None;
+    bridge.ui.welcome_active = false;
+    bridge.ui.volume_boost_enabled = false;
+    bridge.ui.playlist.open = true;
+    bridge.ui.viewport_w = 1280.0;
+    bridge.ui.viewport_h = 720.0;
+    let frame = ui_engine.build_frame(&bridge.ui);
+    let find_node = |label: &str| -> NodeId {
+        frame
+            .a11y_tree
+            .nodes
+            .iter()
+            .find_map(|(id, n)| (n.label() == Some(label)).then_some(*id))
+            .unwrap_or_else(|| panic!("missing a11y node `{label}`"))
+    };
+    let vol_node = find_node("Volume");
+    assert!(dispatch_accesskit_request(
+        &mut bridge,
+        &mut input,
+        &frame,
+        &ActionRequest {
+            action: Action::SetValue,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: vol_node,
+            data: Some(ActionData::NumericValue(175.0)),
+        },
+    ));
+    assert_eq!(
+        bridge.ui.volume_pct, 100,
+        "A-10: VolumeSlider must clamp to 100 when volume boost is disabled"
+    );
+
+    let search_node = find_node("Search Playlist");
+    assert!(dispatch_accesskit_request(
+        &mut bridge,
+        &mut input,
+        &frame,
+        &ActionRequest {
+            action: Action::SetValue,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: search_node,
+            data: Some(ActionData::Value("episode 3".into())),
+        },
+    ));
+    assert_eq!(bridge.playlist.search_query, "episode 3");
+
+    // E-01: effective_screenshot_dir respects user preference
+    let custom_dir = dir.join("custom_captures");
+    bridge.db.preferences.screenshot_dir = custom_dir.to_string_lossy().into_owned();
+    assert_eq!(bridge.effective_screenshot_dir(), custom_dir);
+
+    // A-10: AccessKit SetValue/Increment on SubtitleBgOpacitySlider (0..100), BgControlInput, ColorPickerChannel
+    bridge.ui.playlist.open = false;
+    bridge.ui.open_modal(ModalId::Subtitles);
+    let sub_frame = ui_engine.build_frame(&bridge.ui);
+    let sub_op_id = sub_frame
+        .a11y_tree
+        .nodes
+        .iter()
+        .find_map(|(id, n)| (n.label() == Some("Subtitle Background Opacity")).then_some(*id))
+        .expect("Subtitle Background Opacity node");
+    assert!(dispatch_accesskit_request(
+        &mut bridge,
+        &mut input,
+        &sub_frame,
+        &ActionRequest {
+            action: Action::SetValue,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: sub_op_id,
+            data: Some(ActionData::NumericValue(60.0)),
+        },
+    ));
+    assert_eq!(bridge.ui.subtitle_bg_opacity_pct, 60);
+
+    bridge.ui.welcome_active = true;
+    bridge.ui.welcome_background = hybrid_shaders::WelcomeBackgroundKind::Dither;
+    bridge.ui.open_modal(ModalId::BgSettings);
+    let bg_frame = ui_engine.build_frame(&bridge.ui);
+    let wave_speed_id = bg_frame
+        .a11y_tree
+        .nodes
+        .iter()
+        .find_map(|(id, n)| (n.label() == Some("Speed")).then_some(*id))
+        .expect("Speed slider node");
+    assert!(dispatch_accesskit_request(
+        &mut bridge,
+        &mut input,
+        &bg_frame,
+        &ActionRequest {
+            action: Action::SetValue,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: wave_speed_id,
+            data: Some(ActionData::NumericValue(0.15)),
+        },
+    ));
+    assert!((bridge.ui.dither_cfg.wave_speed - 0.15).abs() < 0.01);
+
+    bridge.ui.open_modal(ModalId::Settings);
+    bridge.ui.active_color_picker = Some(hybrid_ui::state::ColorPickerTarget::Accent);
+    bridge.ui.accent_hex = "#102030".into();
+    let cp_frame = ui_engine.build_frame(&bridge.ui);
+    let red_id = cp_frame
+        .a11y_tree
+        .nodes
+        .iter()
+        .find_map(|(id, n)| (n.label() == Some("Red Channel")).then_some(*id))
+        .expect("Red Channel slider node");
+    assert!(dispatch_accesskit_request(
+        &mut bridge,
+        &mut input,
+        &cp_frame,
+        &ActionRequest {
+            action: Action::SetValue,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: red_id,
+            data: Some(ActionData::NumericValue(255.0)),
+        },
+    ));
+    assert!(
+        bridge.ui.accent_hex.eq_ignore_ascii_case("#ff2030"),
+        "expected accent_hex #ff2030 after Red=255, got {}",
+        bridge.ui.accent_hex
     );
 
     let _ = fs::remove_dir_all(&dir);

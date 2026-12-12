@@ -61,6 +61,84 @@ pub const APP_NAME: &str = "Hybrid Player";
 pub const DEFAULT_SINGLE_INSTANCE_MUTEX: &str = "Local\\com.hybridplayer.app.single-instance";
 pub const DEFAULT_SINGLE_INSTANCE_PIPE: &str = "\\\\.\\pipe\\hybrid-player-single-instance";
 
+/// Appends the current Windows session ID and sanitized username to `pipe_name`.
+fn scope_pipe_name_for_session(pipe_name: &str) -> String {
+    let mut session_id: u32 = 0;
+    unsafe {
+        extern "system" {
+            fn ProcessIdToSessionId(dwprocessid: u32, psessionid: *mut u32) -> i32;
+        }
+        let pid = windows_sys::Win32::System::Threading::GetCurrentProcessId();
+        let _ = ProcessIdToSessionId(pid, &mut session_id);
+    }
+    let user_part: String = std::env::var("USERNAME")
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(32)
+        .collect();
+    if user_part.is_empty() {
+        format!("{pipe_name}-s{session_id}")
+    } else {
+        format!("{pipe_name}-s{session_id}-{user_part}")
+    }
+}
+
+/// Resolves a per-session, per-user pipe name when given `DEFAULT_SINGLE_INSTANCE_PIPE`,
+/// matching the `Local\` session-local scope of `DEFAULT_SINGLE_INSTANCE_MUTEX`.
+pub fn scope_single_instance_pipe_name(pipe_name: &str) -> String {
+    if pipe_name != DEFAULT_SINGLE_INSTANCE_PIPE {
+        return pipe_name.to_string();
+    }
+    scope_pipe_name_for_session(pipe_name)
+}
+
+/// Sets or clears Win32 display/system sleep inhibition via `SetThreadExecutionState`.
+pub fn set_display_sleep_inhibited(inhibit: bool) -> bool {
+    use windows_sys::Win32::System::Power::{
+        SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+    };
+    let flags = if inhibit {
+        ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED
+    } else {
+        ES_CONTINUOUS
+    };
+    unsafe { SetThreadExecutionState(flags) != 0 }
+}
+
+/// Stateful RAII helper that inhibits Windows display sleep/screensaver only while active
+/// and restores `ES_CONTINUOUS` automatically on drop.
+#[derive(Debug, Default)]
+pub struct DisplaySleepInhibitor {
+    active: bool,
+}
+
+impl DisplaySleepInhibitor {
+    pub fn new() -> Self {
+        Self { active: false }
+    }
+
+    pub fn set_inhibited(&mut self, inhibit: bool) {
+        if self.active != inhibit {
+            self.active = inhibit;
+            let _ = set_display_sleep_inhibited(inhibit);
+        }
+    }
+
+    pub fn is_inhibited(&self) -> bool {
+        self.active
+    }
+}
+
+impl Drop for DisplaySleepInhibitor {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let _ = set_display_sleep_inhibited(false);
+        }
+    }
+}
+
 // ─── High-Resolution Timer (timeBeginPeriod(1)) ──────────────────────────────
 
 static HIGH_RES_REFCOUNT: AtomicUsize = AtomicUsize::new(0);
@@ -182,6 +260,20 @@ impl SingleInstanceServer {
         pipe_name: &str,
         args_to_forward: &[String],
     ) -> Result<SingleInstanceOutcome> {
+        Self::acquire_with_scoper(
+            mutex_name,
+            pipe_name,
+            args_to_forward,
+            scope_single_instance_pipe_name,
+        )
+    }
+
+    fn acquire_with_scoper(
+        mutex_name: &str,
+        pipe_name: &str,
+        args_to_forward: &[String],
+        scope_pipe: fn(&str) -> String,
+    ) -> Result<SingleInstanceOutcome> {
         let wide_mutex = to_wide_null(mutex_name);
         let handle =
             unsafe { CreateMutexW(None, false, PCWSTR(wide_mutex.as_ptr())) }.map_err(|e| {
@@ -193,17 +285,18 @@ impl SingleInstanceServer {
             })?;
 
         let last_err = unsafe { GetLastError() };
+        let effective_pipe = scope_pipe(pipe_name);
         if last_err == ERROR_ALREADY_EXISTS {
             unsafe {
                 let _ = CloseHandle(handle);
             }
-            send_args_over_pipe(pipe_name, args_to_forward)?;
+            send_args_over_pipe(&effective_pipe, args_to_forward)?;
             return Ok(SingleInstanceOutcome::SecondaryForwarded);
         }
 
         Ok(SingleInstanceOutcome::Primary(Self {
             mutex_handle: handle.0 as isize,
-            pipe_name: pipe_name.to_string(),
+            pipe_name: effective_pipe,
             stop: Arc::new(AtomicBool::new(false)),
             listener_thread: Mutex::new(None),
         }))
@@ -226,7 +319,10 @@ impl SingleInstanceServer {
                     CreateNamedPipeW(
                         PCWSTR(wide_pipe.as_ptr()),
                         PIPE_ACCESS_INBOUND,
-                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                        PIPE_TYPE_BYTE
+                            | PIPE_READMODE_BYTE
+                            | PIPE_WAIT
+                            | windows::Win32::System::Pipes::PIPE_REJECT_REMOTE_CLIENTS,
                         PIPE_UNLIMITED_INSTANCES,
                         4096,
                         4096,
@@ -340,7 +436,8 @@ impl Drop for SingleInstanceServer {
 /// — can hit that window, so wait long enough for the pipe to come up instead
 /// of failing with ERROR_FILE_NOT_FOUND and exiting.
 pub fn send_args_over_pipe(pipe_name: &str, args: &[String]) -> Result<()> {
-    send_args_over_pipe_with_retries(pipe_name, args, 60, 100)
+    let effective = scope_single_instance_pipe_name(pipe_name);
+    send_args_over_pipe_with_retries(&effective, args, 60, 100)
 }
 
 /// Single-attempt variant used to wake a listener during shutdown. If the pipe
@@ -643,7 +740,7 @@ pub fn create_start_menu_shortcut(
     Ok(())
 }
 
-/// Default Start Menu Programs shortcut path (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Hybrid Player.lnk`).
+/// Default Start Menu Programs shortcut path (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Hybrid Player\Hybrid Player.lnk`).
 pub fn default_start_menu_shortcut_path() -> Option<PathBuf> {
     let appdata = std::env::var_os("APPDATA")?;
     Some(
@@ -652,6 +749,7 @@ pub fn default_start_menu_shortcut_path() -> Option<PathBuf> {
             .join("Windows")
             .join("Start Menu")
             .join("Programs")
+            .join(APP_NAME)
             .join(format!("{APP_NAME}.lnk")),
     )
 }
@@ -902,5 +1000,81 @@ pub fn query_os_reduced_motion() -> bool {
     #[cfg(not(windows))]
     {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_instance_acquire_preserves_already_exists_with_default_pipe() {
+        // Verify default pipe delegates to session/user scoping while custom pipes remain untouched.
+        assert_eq!(
+            scope_single_instance_pipe_name(DEFAULT_SINGLE_INSTANCE_PIPE),
+            scope_pipe_name_for_session(DEFAULT_SINGLE_INSTANCE_PIPE)
+        );
+        let custom = r"\\.\pipe\hybrid-player-custom-test";
+        assert_eq!(scope_single_instance_pipe_name(custom), custom);
+
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mutex_name = format!(
+            "Local\\com.hybridplayer.test.default-pipe.{}.{nonce}",
+            std::process::id()
+        );
+        let isolated_base_pipe = format!(
+            r"\\.\pipe\hybrid-player-test-scoped-{}-{nonce}",
+            std::process::id()
+        );
+        // Exercise `scope_pipe_name_for_session` (which calls `ProcessIdToSessionId` + `env::var`)
+        // on an isolated per-test pipe so we verify `GetLastError()` from `CreateMutexW` is
+        // captured BEFORE Win32 scoping calls, without colliding with any live desktop app pipe.
+        let primary = match SingleInstanceServer::acquire_with_scoper(
+            &mutex_name,
+            &isolated_base_pipe,
+            &[],
+            scope_pipe_name_for_session,
+        )
+        .expect("primary acquire")
+        {
+            SingleInstanceOutcome::Primary(server) => server,
+            SingleInstanceOutcome::SecondaryForwarded => {
+                panic!("expected primary acquisition for unique test mutex")
+            }
+        };
+
+        let received = Arc::new(Mutex::new(Vec::<String>::new()));
+        let rx_clone = Arc::clone(&received);
+        primary.start_listener(None, move |args| {
+            if let Ok(mut g) = rx_clone.lock() {
+                *g = args;
+            }
+        });
+
+        let payload = vec!["--focus".to_string(), "clip.mp4".to_string()];
+        let secondary = SingleInstanceServer::acquire_with_scoper(
+            &mutex_name,
+            &isolated_base_pipe,
+            &payload,
+            scope_pipe_name_for_session,
+        )
+        .expect("secondary acquire must detect ERROR_ALREADY_EXISTS and forward");
+        assert!(
+            matches!(secondary, SingleInstanceOutcome::SecondaryForwarded),
+            "second acquire must not treat mutex as primary when pipe scoping runs"
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if received.lock().map(|g| !g.is_empty()).unwrap_or(false) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(*received.lock().unwrap(), payload);
+        drop(primary);
     }
 }

@@ -217,9 +217,9 @@ pub async fn get_ytdlp_version(bin: &Path) -> Option<String> {
     }
     cmd.kill_on_drop(true);
 
-    let output = tokio::time::timeout(
+    let output = crate::ffmpeg_clip::run_command_with_job_timeout(
+        &mut cmd,
         Duration::from_millis(YTDLP_VERSION_TIMEOUT_MS),
-        cmd.output(),
     )
     .await
     .ok()?
@@ -525,7 +525,12 @@ pub async fn run_ytdlp_self_update(
             }
         }
         Err(download_err) => {
-            if !has_current {
+            if !has_current
+                || matches!(
+                    download_err,
+                    UpdaterError::ChecksumMismatch { .. } | UpdaterError::ChecksumUnavailable(_)
+                )
+            {
                 return SelfUpdateResult {
                     success: false,
                     old_version,
@@ -547,9 +552,9 @@ pub async fn run_ytdlp_self_update(
             }
             cmd.kill_on_drop(true);
 
-            let res = tokio::time::timeout(
+            let res = crate::ffmpeg_clip::run_command_with_job_timeout(
+                &mut cmd,
                 Duration::from_millis(YTDLP_SELF_UPDATE_TIMEOUT_MS),
-                cmd.output(),
             )
             .await;
 

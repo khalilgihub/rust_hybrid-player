@@ -25,8 +25,8 @@ use hybrid_ui::svg_catalog::SvgId;
 use hybrid_ui::tokens::ZIndex;
 use hybrid_ui::HybridUi;
 use hybrid_win32_shell::{
-    apply_null_brush, extract_hwnd_from_winit, DipRect, ShellWindowEvent, SingleInstanceServer,
-    ThemeMode as ShellThemeMode, WindowSubclass,
+    apply_null_brush, extract_hwnd_from_winit, DipRect, DisplaySleepInhibitor, ShellWindowEvent,
+    SingleInstanceServer, ThemeMode as ShellThemeMode, WindowSubclass,
 };
 use tokio::runtime::Runtime;
 use winit::application::ApplicationHandler;
@@ -42,7 +42,9 @@ use crate::input::{
     InputController, KeyModifiers,
 };
 use crate::media_bridge::{FocusedTextField, MediaBridge};
-use crate::network_monitor::{has_online_network_adapter, spawn_network_change_listener};
+use crate::network_monitor::{
+    has_online_network_adapter, spawn_network_change_listener_with_wake,
+};
 
 #[inline]
 fn rect_arr(r: RectPx) -> [f32; 4] {
@@ -131,6 +133,7 @@ impl UiGpuBridge {
     }
 
     /// Uploads or replaces an RGBA8 image texture for a [`hybrid_ui::primitives::UiImageSlot`] key.
+    /// Returns any image keys evicted from the GPU cache due to the 64-entry cap.
     pub fn set_image_rgba(
         &mut self,
         device: &wgpu::Device,
@@ -139,9 +142,10 @@ impl UiGpuBridge {
         width: u32,
         height: u32,
         rgba: &[u8],
-    ) {
+    ) -> Vec<String> {
+        let mut evicted = Vec::new();
         if width == 0 || height == 0 || rgba.len() < (width * height * 4) as usize {
-            return;
+            return evicted;
         }
         if let Some((old_id, _, _)) = self.image_textures.remove(key) {
             self.compositor.remove_texture(old_id);
@@ -158,8 +162,10 @@ impl UiGpuBridge {
                 if let Some((old_id, _, _)) = self.image_textures.remove(&evicted_key) {
                     self.compositor.remove_texture(old_id);
                 }
+                evicted.push(evicted_key);
             }
         }
+        evicted
     }
 
     /// Syncs live `UiState` shader configs and optional GridMotion custom pictures into `FrameCompositor`.
@@ -1284,8 +1290,42 @@ fn refresh_surface_hdr_if_needed(
     let adapter_info = st.adapter.get_info();
     let hdr_info = st.surface.display_hdr_info(&st.adapter);
     let next_neg = negotiate_surface_color_config(&caps, &adapter_info, &hdr_info);
-    if next_neg.format != st.surface_config.format {
-        return (false, false);
+    let format_changed = next_neg.format != st.surface_config.format;
+    if format_changed {
+        let dpr = st.window.scale_factor().max(0.5) as f32;
+        let logical_w = ((st.surface_config.width as f32) / dpr).round().max(320.0) as u32;
+        let logical_h = ((st.surface_config.height as f32) / dpr).round().max(240.0) as u32;
+        let Ok(mut rebuilt) = UiGpuBridge::new(
+            &st.device,
+            &st.queue,
+            next_neg.format,
+            st.surface_config.width.max(1),
+            st.surface_config.height.max(1),
+            EffectInstanceConfig {
+                width: logical_w,
+                height: logical_h,
+                dpr,
+                ..EffectInstanceConfig::default()
+            },
+        ) else {
+            return (false, false);
+        };
+        rebuilt
+            .compositor
+            .set_output_color_space(next_neg.output_mode, next_neg.sdr_white_nits);
+        st.gpu_bridge = rebuilt;
+        st.uploaded_image_sources.clear();
+        if !bridge.ui.gridmotion_custom_pictures.is_empty() {
+            bridge.gridmotion_pictures_gen = bridge.gridmotion_pictures_gen.wrapping_add(1);
+        }
+        st.surface_config.format = next_neg.format;
+        st.surface_config.color_space = next_neg.color_space;
+        st.hdr_negotiation = next_neg;
+        bridge.hdr_output = next_neg.output_mode != OutputColorMode::Sdr;
+        if let Some(mpv) = &bridge.mpv {
+            sync_mpv_hdr_options(mpv, next_neg, st.last_dx_10bit);
+        }
+        return (true, true);
     }
     let changed = next_neg.color_space != st.surface_config.color_space
         || next_neg.output_mode != st.hdr_negotiation.output_mode
@@ -1344,6 +1384,7 @@ struct DesktopApp {
     ui_engine: HybridUi,
     proxy: EventLoopProxy<AppUserEvent>,
     single_instance: Option<SingleInstanceServer>,
+    sleep_inhibitor: DisplaySleepInhibitor,
     state: Option<DesktopSurfaceState>,
     network_rx: std::sync::mpsc::Receiver<()>,
     last_network_online: bool,
@@ -1667,24 +1708,43 @@ impl DesktopApp {
             st.gpu_bridge.remove_image("hover-thumb:latest");
         }
 
+        let upload_and_track = |gpu_bridge: &mut UiGpuBridge,
+                                uploaded_sources: &mut HashMap<String, String>,
+                                device: &wgpu::Device,
+                                queue: &wgpu::Queue,
+                                key: &str,
+                                src_id: String,
+                                w: u32,
+                                h: u32,
+                                rgba: &[u8]| {
+            let evicted = gpu_bridge.set_image_rgba(device, queue, key, w, h, rgba);
+            for k in evicted {
+                uploaded_sources.remove(&k);
+            }
+            uploaded_sources.insert(key.to_string(), src_id);
+        };
+
         for slot in &frame.image_slots {
             if let Some(generation_str) = slot.key.strip_prefix("paused-frame:") {
                 let source_id = format!("paused-frame:{generation_str}");
-                let needs_upload = st
-                    .uploaded_image_sources
-                    .get(&slot.key)
-                    .is_none_or(|previous| previous != &source_id);
+                let needs_upload = !st.gpu_bridge.has_image(&slot.key)
+                    || st
+                        .uploaded_image_sources
+                        .get(&slot.key)
+                        .is_none_or(|previous| previous != &source_id);
                 if needs_upload {
                     if let Some((width, height, rgba)) = self.bridge.paused_frame_data.as_ref() {
-                        st.gpu_bridge.set_image_rgba(
+                        upload_and_track(
+                            &mut st.gpu_bridge,
+                            &mut st.uploaded_image_sources,
                             &st.device,
                             &st.queue,
                             &slot.key,
+                            source_id,
                             *width,
                             *height,
                             rgba,
                         );
-                        st.uploaded_image_sources.insert(slot.key.clone(), source_id);
                     }
                 }
             } else if let Some(norm_str) = slot.key.strip_prefix("hover-thumb:") {
@@ -1694,35 +1754,45 @@ impl DesktopApp {
                         self.bridge.current_file.as_deref().unwrap_or(""),
                         norm_str
                     );
-                    let needs_upload = st
-                        .uploaded_image_sources
-                        .get(&slot.key)
-                        .is_none_or(|prev| prev != &src_id);
-                    let needs_latest = st
-                        .uploaded_image_sources
-                        .get("hover-thumb:latest")
-                        .is_none_or(|prev| prev != &src_id);
+                    let needs_upload = !st.gpu_bridge.has_image(&slot.key)
+                        || st
+                            .uploaded_image_sources
+                            .get(&slot.key)
+                            .is_none_or(|prev| prev != &src_id);
+                    let needs_latest = !st.gpu_bridge.has_image("hover-thumb:latest")
+                        || st
+                            .uploaded_image_sources
+                            .get("hover-thumb:latest")
+                            .is_none_or(|prev| prev != &src_id);
                     if needs_upload || needs_latest {
                         let thumb_norm = self.bridge.ui.hover_thumb_norm.unwrap_or(norm);
                         if let Some((w, h, rgba)) = self.bridge.get_seek_thumbnail_rgba(thumb_norm)
                         {
                             if needs_upload {
-                                st.gpu_bridge
-                                    .set_image_rgba(&st.device, &st.queue, &slot.key, *w, *h, rgba);
-                                st.uploaded_image_sources
-                                    .insert(slot.key.clone(), src_id.clone());
-                            }
-                            if needs_latest {
-                                st.gpu_bridge.set_image_rgba(
+                                upload_and_track(
+                                    &mut st.gpu_bridge,
+                                    &mut st.uploaded_image_sources,
                                     &st.device,
                                     &st.queue,
-                                    "hover-thumb:latest",
+                                    &slot.key,
+                                    src_id.clone(),
                                     *w,
                                     *h,
                                     rgba,
                                 );
-                                st.uploaded_image_sources
-                                    .insert("hover-thumb:latest".to_string(), src_id);
+                            }
+                            if needs_latest {
+                                upload_and_track(
+                                    &mut st.gpu_bridge,
+                                    &mut st.uploaded_image_sources,
+                                    &st.device,
+                                    &st.queue,
+                                    "hover-thumb:latest",
+                                    src_id,
+                                    *w,
+                                    *h,
+                                    rgba,
+                                );
                             }
                         }
                     }
@@ -1736,18 +1806,27 @@ impl DesktopApp {
                         .map(|r| r.staged_path.to_string_lossy().into_owned())
                         .unwrap_or_default();
                     let needs_upload = !path_id.is_empty()
-                        && st
-                            .uploaded_image_sources
-                            .get(&slot.key)
-                            .is_none_or(|prev| prev != &path_id);
+                        && (!st.gpu_bridge.has_image(&slot.key)
+                            || st
+                                .uploaded_image_sources
+                                .get(&slot.key)
+                                .is_none_or(|prev| prev != &path_id));
                     if needs_upload {
                         if let Some((w, h, rgba)) = self
                             .bridge
                             .resolve_or_request_screenshot_rgba(&slot.key, idx, true)
                         {
-                            st.gpu_bridge
-                                .set_image_rgba(&st.device, &st.queue, &slot.key, w, h, &rgba);
-                            st.uploaded_image_sources.insert(slot.key.clone(), path_id);
+                            upload_and_track(
+                                &mut st.gpu_bridge,
+                                &mut st.uploaded_image_sources,
+                                &st.device,
+                                &st.queue,
+                                &slot.key,
+                                path_id,
+                                w,
+                                h,
+                                &rgba,
+                            );
                         }
                     }
                 }
@@ -1760,18 +1839,27 @@ impl DesktopApp {
                         .map(|s| s.file_path.to_string_lossy().into_owned())
                         .unwrap_or_default();
                     let needs_upload = !path_id.is_empty()
-                        && st
-                            .uploaded_image_sources
-                            .get(&slot.key)
-                            .is_none_or(|prev| prev != &path_id);
+                        && (!st.gpu_bridge.has_image(&slot.key)
+                            || st
+                                .uploaded_image_sources
+                                .get(&slot.key)
+                                .is_none_or(|prev| prev != &path_id));
                     if needs_upload {
                         if let Some((w, h, rgba)) = self
                             .bridge
                             .resolve_or_request_screenshot_rgba(&slot.key, idx, false)
                         {
-                            st.gpu_bridge
-                                .set_image_rgba(&st.device, &st.queue, &slot.key, w, h, &rgba);
-                            st.uploaded_image_sources.insert(slot.key.clone(), path_id);
+                            upload_and_track(
+                                &mut st.gpu_bridge,
+                                &mut st.uploaded_image_sources,
+                                &st.device,
+                                &st.queue,
+                                &slot.key,
+                                path_id,
+                                w,
+                                h,
+                                &rgba,
+                            );
                         }
                     }
                 }
@@ -1794,18 +1882,27 @@ impl DesktopApp {
                                 .unwrap_or_default()
                         };
                         let needs_upload = !path_id.is_empty()
-                            && st
-                                .uploaded_image_sources
-                                .get(&slot.key)
-                                .is_none_or(|prev| prev != &path_id);
+                            && (!st.gpu_bridge.has_image(&slot.key)
+                                || st
+                                    .uploaded_image_sources
+                                    .get(&slot.key)
+                                    .is_none_or(|prev| prev != &path_id));
                         if needs_upload {
                             if let Some((w, h, rgba)) = self
                                 .bridge
                                 .resolve_or_request_screenshot_rgba(&slot.key, idx, restore_mode)
                             {
-                                st.gpu_bridge
-                                    .set_image_rgba(&st.device, &st.queue, &slot.key, w, h, &rgba);
-                                st.uploaded_image_sources.insert(slot.key.clone(), path_id);
+                                upload_and_track(
+                                    &mut st.gpu_bridge,
+                                    &mut st.uploaded_image_sources,
+                                    &st.device,
+                                    &st.queue,
+                                    &slot.key,
+                                    path_id,
+                                    w,
+                                    h,
+                                    &rgba,
+                                );
                             }
                         }
                     }
@@ -1819,18 +1916,27 @@ impl DesktopApp {
                         .cloned()
                         .unwrap_or_default();
                     let needs_upload = !path_id.is_empty()
-                        && st
-                            .uploaded_image_sources
-                            .get(&slot.key)
-                            .is_none_or(|prev| prev != &path_id);
+                        && (!st.gpu_bridge.has_image(&slot.key)
+                            || st
+                                .uploaded_image_sources
+                                .get(&slot.key)
+                                .is_none_or(|prev| prev != &path_id));
                     if needs_upload {
                         if let Some((w, h, rgba)) = self
                             .bridge
                             .resolve_or_request_gridmotion_thumb_rgba(&slot.key, idx)
                         {
-                            st.gpu_bridge
-                                .set_image_rgba(&st.device, &st.queue, &slot.key, w, h, &rgba);
-                            st.uploaded_image_sources.insert(slot.key.clone(), path_id);
+                            upload_and_track(
+                                &mut st.gpu_bridge,
+                                &mut st.uploaded_image_sources,
+                                &st.device,
+                                &st.queue,
+                                &slot.key,
+                                path_id,
+                                w,
+                                h,
+                                &rgba,
+                            );
                         }
                     }
                 }
@@ -1840,8 +1946,11 @@ impl DesktopApp {
         let surface_tex = match st.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(tex) => tex,
             wgpu::CurrentSurfaceTexture::Suboptimal(tex) => {
+                drop(tex);
                 st.surface.configure(&st.device, &st.surface_config);
-                tex
+                self.ui_dirty = true;
+                st.window.request_redraw();
+                return;
             }
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 let cur_size = st.window.inner_size();
@@ -3112,7 +3221,7 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                                     HitTarget::ShortcutScrollArea
                                         | HitTarget::ShortcutRebind(_)
                                         | HitTarget::ShortcutResetOne(_)
-                                ) && r.rect.contains(self.cursor_dip.0, self.cursor_dip.1)
+                                ) && r.contains(self.cursor_dip.0, self.cursor_dip.1)
                             })
                         });
                     if over_shortcuts {
@@ -3125,7 +3234,7 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                 } else if self.bridge.ui.active_modal == Some(ModalId::BgSettings) {
                     self.bridge.scroll_bg_settings_modal(scroll_dy);
                 } else if self.bridge.ui.active_modal.is_some() {
-                    // Do not trigger background volume scroll while a modal is open.
+                    self.bridge.scroll_compact_modal(scroll_dy);
                 } else if self.bridge.ui.playlist.open
                     && self.cursor_dip.0 >= (self.bridge.ui.viewport_w - 320.0).max(0.0)
                 {
@@ -3299,6 +3408,9 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                                 KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => {
                                     if let Some(HitTarget::DropdownOption(idx)) = self.bridge.ui.focused_target {
                                         self.bridge.apply_dropdown_option(idx);
+                                        self.input.shortcuts.set_screenshot_mouse_button(
+                                            self.bridge.db.preferences.screenshot_mouse_button,
+                                        );
                                     } else {
                                         self.bridge.ui.active_dropdown = None;
                                     }
@@ -3680,6 +3792,7 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                 }
             }
             WindowEvent::Focused(false) => {
+                self.mouse_down = false;
                 self.active_slider_drag = None;
                 self.bridge.is_dragging_progress = false;
                 self.bridge.ui.is_dragging_progress = false;
@@ -3810,6 +3923,12 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
             self.bridge.ui.hover_thumb_loading = false;
         }
 
+        let should_inhibit_sleep = self.bridge.ui.playing
+            && !self.bridge.ui.welcome_active
+            && !self.bridge.ui.is_audio_only
+            && self.bridge.current_file.is_some();
+        self.sleep_inhibitor.set_inhibited(should_inhibit_sleep);
+
         let anim_active = has_active_ui_animations(&self.bridge.ui);
 
         if let Some(st) = &self.state {
@@ -3851,7 +3970,7 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
         }
 
         if let Some(deadline) = next_wake {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline.max(now)));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
@@ -3895,6 +4014,13 @@ fn has_active_ui_animations(ui: &UiState) -> bool {
         || ui.skip_indicator.visible
         || ui.volume_osd.visible
         || ui.loading_visible
+        || ui.network_loading_visible
+        || ui.hover_thumb_loading
+        || ui.recording_shortcut_id.is_some()
+        || ui.youtube_auth_in_flight
+        || ui.youtube_import_in_flight
+        || ui.ytdlp_checking
+        || ui.ytdlp_updating
         || matches!(
             ui.recording_indicator,
             RecordingIndicatorMode::BurstActive { .. }
@@ -3959,10 +4085,12 @@ pub fn find_hit_target_for_accesskit_node(
     let cy = ((b.y0 + b.y1) * 0.5) as f32;
 
     if let Some(exact) = frame.hit_regions.iter().find(|r| {
-        (r.rect.x as f64 - b.x0).abs() < 0.5
-            && (r.rect.y as f64 - b.y0).abs() < 0.5
-            && ((r.rect.x + r.rect.width) as f64 - b.x1).abs() < 0.5
-            && ((r.rect.y + r.rect.height) as f64 - b.y1).abs() < 0.5
+        r.clipped_rect().is_some_and(|vis| {
+            (vis.x as f64 - b.x0).abs() < 0.5
+                && (vis.y as f64 - b.y0).abs() < 0.5
+                && ((vis.x + vis.width) as f64 - b.x1).abs() < 0.5
+                && ((vis.y + vis.height) as f64 - b.y1).abs() < 0.5
+        })
     }) {
         return Some(exact.target.clone());
     }
@@ -3970,7 +4098,7 @@ pub fn find_hit_target_for_accesskit_node(
     frame
         .hit_regions
         .iter()
-        .filter(|r| r.rect.contains(cx, cy))
+        .filter(|r| r.contains(cx, cy))
         .max_by_key(|r| r.z_index)
         .map(|r| r.target.clone())
 }
@@ -4035,7 +4163,12 @@ pub fn dispatch_accesskit_request(
                     true
                 }
                 HitTarget::VolumeSlider => {
-                    bridge.set_volume_pct(v.round().clamp(0.0, 200.0) as u32);
+                    let max_vol = if bridge.ui.volume_boost_enabled {
+                        200.0
+                    } else {
+                        100.0
+                    };
+                    bridge.set_volume_pct(v.round().clamp(0.0, max_vol) as u32);
                     true
                 }
                 HitTarget::EqBandSlider(idx) => {
@@ -4055,7 +4188,17 @@ pub fn dispatch_accesskit_request(
                     true
                 }
                 HitTarget::SubtitleBgOpacitySlider => {
-                    bridge.set_subtitle_bg_opacity(*v);
+                    bridge.set_subtitle_bg_opacity((v / 100.0).clamp(0.0, 1.0));
+                    true
+                }
+                HitTarget::BgControlInput(ref id) => bridge.set_bg_control_value(id, *v as f32),
+                HitTarget::ColorPickerChannel(ch) => {
+                    let rx = if ch == 0 {
+                        ((*v as f32) / 360.0).clamp(0.0, 1.0)
+                    } else {
+                        ((*v as f32) / 255.0).clamp(0.0, 1.0)
+                    };
+                    bridge.apply_color_picker_channel(ch, rx);
                     true
                 }
                 _ => false,
@@ -4065,6 +4208,7 @@ pub fn dispatch_accesskit_request(
                     bridge
                         .ui
                         .text_field_set(FocusedTextField::PlaylistSearch, text);
+                    bridge.playlist.search_query = bridge.ui.playlist.search_query.clone();
                     true
                 }
                 HitTarget::NetworkStreamInput => {
@@ -4122,6 +4266,29 @@ pub fn dispatch_accesskit_request(
                     bridge.set_subtitle_bg_opacity(next);
                     true
                 }
+                HitTarget::BgControlInput(ref id) => {
+                    if let Some(desc) = BG_CONTROLS_CATALOG.iter().find(|c| c.id == id) {
+                        if let BgControlInputType::Range { step, .. } = desc.input_type {
+                            let st = step.parse::<f32>().unwrap_or(0.1).max(1e-4);
+                            if let Some(cur) = bridge.current_bg_control_range_value(id) {
+                                return bridge.set_bg_control_value(id, cur + (dir as f32) * st);
+                            }
+                        }
+                    }
+                    false
+                }
+                HitTarget::ColorPickerChannel(ch) => {
+                    if ch == 0 {
+                        let next_h = (bridge.ui.color_picker_hue + (dir as f32) * 5.0).clamp(0.0, 360.0);
+                        bridge.apply_color_picker_channel(0, next_h / 360.0);
+                    } else {
+                        let rgb = bridge.current_color_picker_rgb();
+                        let idx = (ch - 1).min(2) as usize;
+                        let next_c = ((rgb[idx] * 255.0).round() + (dir as f32) * 5.0).clamp(0.0, 255.0);
+                        bridge.apply_color_picker_channel(ch, next_c / 255.0);
+                    }
+                    true
+                }
                 _ => false,
             }
         }
@@ -4144,11 +4311,14 @@ fn sync_hit_test_regions(subclass: &WindowSubclass, frame: &UiFrameOutput, _view
     let mut has_blocking_overlay = false;
 
     for region in &frame.hit_regions {
+        let Some(vis_rect) = region.clipped_rect() else {
+            continue;
+        };
         let dr = DipRect::new(
-            region.rect.x.round() as i32,
-            region.rect.y.round() as i32,
-            region.rect.width.round() as i32,
-            region.rect.height.round() as i32,
+            vis_rect.x.round() as i32,
+            vis_rect.y.round() as i32,
+            vis_rect.width.round() as i32,
+            vis_rect.height.round() as i32,
         );
         match region.target {
             HitTarget::TitlebarMaximize => max_rect_with_z = Some((region.z_index, dr)),
@@ -4161,12 +4331,12 @@ fn sync_hit_test_regions(subclass: &WindowSubclass, frame: &UiFrameOutput, _view
             | HitTarget::CarouselClose
             | HitTarget::CarouselConfirm => {
                 has_blocking_overlay = true;
-                if region.rect.y < 40.0 {
+                if vis_rect.y < 40.0 {
                     prioritized_exclusions.push((region.z_index, dr));
                 }
             }
             _ => {
-                if region.rect.y < 40.0 {
+                if vis_rect.y < 40.0 {
                     prioritized_exclusions.push((region.z_index, dr));
                 }
             }
@@ -4350,6 +4520,7 @@ pub fn run_desktop_app_with_runtime(
     bridge.set_wake_callback(Arc::new(move || {
         let _ = wake_proxy.send_event(AppUserEvent::Wake);
     }));
+    let net_wake_proxy = proxy.clone();
 
     let initial_theme = bridge.ui.theme;
     let initial_title = bridge.ui.window_title.clone();
@@ -4361,8 +4532,11 @@ pub fn run_desktop_app_with_runtime(
         ui_engine: HybridUi::new(),
         proxy,
         single_instance: Some(single_instance),
+        sleep_inhibitor: DisplaySleepInhibitor::new(),
         state: None,
-        network_rx: spawn_network_change_listener(),
+        network_rx: spawn_network_change_listener_with_wake(Some(Arc::new(move || {
+            let _ = net_wake_proxy.send_event(AppUserEvent::Wake);
+        }))),
         last_network_online: has_online_network_adapter(),
         mods: ModifiersState::default(),
         cursor_dip: (0.0, 0.0),
@@ -4590,5 +4764,39 @@ mod tests {
         assert_eq!(neg_scrgb.color_space, wgpu::SurfaceColorSpace::ExtendedSrgbLinear);
         assert_eq!(neg_scrgb.output_mode, OutputColorMode::ScRgbLinear);
         assert_eq!(neg_scrgb.format, wgpu::TextureFormat::Rgba16Float);
+    }
+
+    #[test]
+    fn spinner_and_recording_flags_keep_frame_loop_awake() {
+        let mut ui = UiState::default();
+        ui.anim.controls_t = 1.0;
+        assert!(!has_active_ui_animations(&ui));
+
+        ui.network_loading_visible = true;
+        assert!(has_active_ui_animations(&ui));
+        ui.network_loading_visible = false;
+
+        ui.hover_thumb_loading = true;
+        assert!(has_active_ui_animations(&ui));
+        ui.hover_thumb_loading = false;
+
+        ui.recording_shortcut_id = Some("toggle-play".into());
+        assert!(has_active_ui_animations(&ui));
+        ui.recording_shortcut_id = None;
+
+        ui.youtube_auth_in_flight = true;
+        assert!(has_active_ui_animations(&ui));
+        ui.youtube_auth_in_flight = false;
+
+        ui.youtube_import_in_flight = true;
+        assert!(has_active_ui_animations(&ui));
+        ui.youtube_import_in_flight = false;
+
+        ui.ytdlp_checking = true;
+        assert!(has_active_ui_animations(&ui));
+        ui.ytdlp_checking = false;
+
+        ui.ytdlp_updating = true;
+        assert!(has_active_ui_animations(&ui));
     }
 }

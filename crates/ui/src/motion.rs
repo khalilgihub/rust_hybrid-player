@@ -242,14 +242,43 @@ impl Default for KeyframeSample {
 /// Evaluates any of the 38+2 keyframes at normalized progress `t in 0.0..=1.0`.
 pub fn evaluate_keyframe(id: KeyframeId, t: f32, profile: MotionProfile) -> KeyframeSample {
     let t = t.clamp(0.0, 1.0);
-    if profile == MotionProfile::Reduced
-        && matches!(
+    if profile == MotionProfile::Reduced {
+        if matches!(
             id,
-            KeyframeId::WelcomeTitlebarIn | KeyframeId::WelcomeControlIn
-        )
-    {
-        return KeyframeSample::default();
+            KeyframeId::WelcomeTitlebarIn
+                | KeyframeId::WelcomeControlIn
+                | KeyframeId::Pulse
+                | KeyframeId::PulseGlow
+                | KeyframeId::Spin
+                | KeyframeId::SkipArrowWaveForward
+                | KeyframeId::SkipArrowWaveBackward
+                | KeyframeId::RecordingRubyBreath
+                | KeyframeId::FaultyPickerSweep
+                | KeyframeId::ColorBendsPickerSpin
+                | KeyframeId::YtPulse
+                | KeyframeId::ShortcutPulse
+                | KeyframeId::AuthSpin
+                | KeyframeId::AuthPulseRing
+        ) {
+            return KeyframeSample::default();
+        }
+        let sample = evaluate_keyframe_raw(id, t);
+        return KeyframeSample {
+            opacity: sample.opacity,
+            translate_x: 0.0,
+            translate_y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            rotate_deg: 0.0,
+            glow: 0.0,
+            brightness: 1.0,
+        };
     }
+
+    evaluate_keyframe_raw(id, t)
+}
+
+fn evaluate_keyframe_raw(id: KeyframeId, t: f32) -> KeyframeSample {
 
     match id {
         KeyframeId::FadeIn => KeyframeSample {

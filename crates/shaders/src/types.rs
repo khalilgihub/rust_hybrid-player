@@ -246,22 +246,33 @@ impl EffectLifecycle {
     }
 
     /// Checks whether a frame should be rendered at `now_secs`, enforcing `fps_limit` if set.
-    pub fn should_render(&mut self, now_secs: f64) -> bool {
+    /// Returns the elapsed seconds since the previous render (clamped to `[0.0, 0.25]`), or
+    /// `fallback_dt` on the first frame, so 30fps-gated previews run at 1.0x speed on >=60Hz displays.
+    pub fn should_render_dt(&mut self, now_secs: f64, fallback_dt: f32) -> Option<f32> {
         if self.is_paused() {
-            return false;
+            return None;
         }
-        if let Some(fps) = self.fps_limit {
-            if fps > 0.0 {
-                let min_dt = 1.0 / (fps as f64);
-                if let Some(prev) = self.last_render_secs {
-                    if now_secs - prev + 1e-6 < min_dt {
-                        return false;
+        let elapsed = if let Some(prev) = self.last_render_secs {
+            let diff = now_secs - prev;
+            if let Some(fps) = self.fps_limit {
+                if fps > 0.0 {
+                    let min_dt = 1.0 / (fps as f64);
+                    if diff + 1e-6 < min_dt {
+                        return None;
                     }
                 }
             }
-        }
+            (diff.clamp(0.0, 0.25)) as f32
+        } else {
+            fallback_dt.max(0.0)
+        };
         self.last_render_secs = Some(now_secs);
-        true
+        Some(elapsed)
+    }
+
+    /// Checks whether a frame should be rendered at `now_secs`, enforcing `fps_limit` if set.
+    pub fn should_render(&mut self, now_secs: f64) -> bool {
+        self.should_render_dt(now_secs, 0.0).is_some()
     }
 }
 
@@ -708,6 +719,9 @@ pub fn parse_hex_rgb(hex: &str) -> Option<[f32; 3]> {
 /// Parses `#RGB`, `#RGBA`, `#RRGGBB`, or `#RRGGBBAA` into normalized RGBA floats.
 pub fn parse_hex_rgba(hex: &str) -> Option<[f32; 4]> {
     let h = hex.trim().trim_start_matches('#');
+    if !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     match h.len() {
         3 => {
             let r = u8::from_str_radix(&h[0..1], 16).ok()? * 17;

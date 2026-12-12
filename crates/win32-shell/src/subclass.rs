@@ -1,13 +1,14 @@
 //! Win32 `HWND` subclassing (`SetWindowSubclass`), non-client hit testing,
 //! resize/move guards, Aero-zoom, drag-from-maximize, and multi-monitor DPI.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ScreenToClient, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
+    BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, RedrawWindow,
+    ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, RDW_INTERNALPAINT,
+    RDW_NOINTERNALPAINT, RDW_VALIDATE,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -23,7 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_RESTORE, SW_SHOWMAXIMIZED, WINDOWPLACEMENT, WM_ACTIVATE, WM_CAPTURECHANGED, WM_DPICHANGED,
     WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_LBUTTONUP,
     WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
-    WM_NCLBUTTONUP, WM_NCMOUSEMOVE, WM_NCPAINT, WM_SIZE, WM_SIZING, WS_THICKFRAME, WVR_REDRAW,
+    WM_NCLBUTTONUP, WM_NCMOUSEMOVE, WM_NCPAINT, WM_PAINT, WM_SIZE, WM_SIZING, WS_THICKFRAME,
+    WVR_REDRAW,
 };
 
 use crate::dwm::{
@@ -52,6 +54,60 @@ const SIZE_MINIMIZED: usize = 1;
 const SIZE_MAXIMIZED: usize = 2;
 
 const SUBCLASS_UID: usize = 0x4859_4252; // "HYBR"
+
+static MODAL_DIALOG_DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns `true` while a guarded native modal dialog is open on the UI thread.
+pub fn is_modal_dialog_active() -> bool {
+    MODAL_DIALOG_DEPTH.load(Ordering::Acquire) > 0
+}
+
+/// RAII guard that consumes `WM_PAINT` on the subclassed owner window while a
+/// synchronous native modal dialog (such as `IFileOpenDialog`) runs its nested
+/// Win32 message loop inside a `winit` event callback.
+///
+/// While inside any `winit` callback, `EventLoopRunner::should_buffer()` is
+/// `true`, which makes `winit`'s `WM_PAINT` handler call
+/// `RedrawWindow(hwnd, NULL, 0, RDW_INTERNALPAINT)` on every paint message.
+/// That creates an infinite 100% CPU `WM_PAINT` spin loop that starves
+/// lower-priority `WM_TIMER` messages inside `IFileOpenDialog` /
+/// `SHELLDLL_DefView`, leaving folders like Downloads stuck on "Working on it...".
+pub struct ModalDialogPaintGuard {
+    owner: Option<HWND>,
+}
+
+impl ModalDialogPaintGuard {
+    pub fn enter(owner: Option<HWND>) -> Self {
+        let prev = MODAL_DIALOG_DEPTH.fetch_add(1, Ordering::AcqRel);
+        let owner = owner.filter(|h| !h.0.is_null());
+        if prev == 0 {
+            if let Some(hwnd) = owner {
+                unsafe {
+                    let _ = RedrawWindow(
+                        Some(hwnd),
+                        None,
+                        None,
+                        RDW_VALIDATE | RDW_NOINTERNALPAINT,
+                    );
+                }
+            }
+        }
+        Self { owner }
+    }
+}
+
+impl Drop for ModalDialogPaintGuard {
+    fn drop(&mut self) {
+        let prev = MODAL_DIALOG_DEPTH.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            if let Some(hwnd) = self.owner {
+                unsafe {
+                    let _ = RedrawWindow(Some(hwnd), None, None, RDW_INTERNALPAINT);
+                }
+            }
+        }
+    }
+}
 
 /// A rectangle in DIP (device-independent pixel) client coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -805,9 +861,9 @@ impl WindowSubclass {
             return None;
         }
 
-        set_high_res_timer(true);
         let mon = monitor_info_for_point(screen_x, screen_y)
             .or_else(|| monitor_info_for_window(self.hwnd))?;
+        set_high_res_timer(true);
         let saved = self.state.restore_bounds.lock().ok().and_then(|g| *g);
         let (bounds, session, _ratio) =
             compute_drag_from_maximize_start(screen_x, screen_y, mon.monitor, mon.work, saved);
@@ -1283,6 +1339,12 @@ unsafe extern "system" fn subclass_proc(
         }
         WM_NCPAINT => LRESULT(0),
         WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT if MODAL_DIALOG_DEPTH.load(Ordering::Acquire) > 0 => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
         WM_NCACTIVATE => LRESULT(1),
         WM_ENTERSIZEMOVE => {
             state.is_resizing.store(true, Ordering::Release);

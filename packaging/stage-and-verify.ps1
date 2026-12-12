@@ -32,11 +32,13 @@ if ([string]::IsNullOrWhiteSpace($StagingDir)) {
 
 $EbPath = Join-Path $RepoRoot "hybrid-player\electron-builder.json"
 $PkgJsonPath = Join-Path $RepoRoot "hybrid-player\package.json"
+$CargoTomlPath = Join-Path $RepoRoot "Cargo.toml"
 $ManifestPath = Join-Path $PSScriptRoot "bundle-manifest.json"
 $PackagerTomlPath = Join-Path $PSScriptRoot "Packager.toml"
 $NsisHookPath = Join-Path $PSScriptRoot "nsis\installer.nsh"
+$NsisMainPath = Join-Path $PSScriptRoot "nsis\hybrid-player.nsi"
 
-foreach ($req in @($EbPath, $PkgJsonPath, $ManifestPath, $PackagerTomlPath, $NsisHookPath)) {
+foreach ($req in @($EbPath, $PkgJsonPath, $CargoTomlPath, $ManifestPath, $PackagerTomlPath, $NsisHookPath, $NsisMainPath)) {
     if (-not (Test-Path $req)) {
         throw "Required packaging/parity file missing: $req"
     }
@@ -44,9 +46,11 @@ foreach ($req in @($EbPath, $PkgJsonPath, $ManifestPath, $PackagerTomlPath, $Nsi
 
 $eb = Get-Content $EbPath -Raw | ConvertFrom-Json
 $pkg = Get-Content $PkgJsonPath -Raw | ConvertFrom-Json
+$cargoToml = Get-Content $CargoTomlPath -Raw
 $manifest = Get-Content $ManifestPath -Raw | ConvertFrom-Json
 $toml = Get-Content $PackagerTomlPath -Raw
 $nsh = Get-Content $NsisHookPath -Raw
+$nsi = Get-Content $NsisMainPath -Raw
 
 $failures = [System.Collections.Generic.List[string]]::new()
 $stagingPathForSafety = [System.IO.Path]::GetFullPath($StagingDir)
@@ -77,6 +81,7 @@ Assert-Check ($nsh -match 'HYBRID_PRODUCT_NAME\s+"' + [regex]::Escape($eb.produc
 Assert-Check ($manifest.productName -eq $eb.productName) "productName matches ($($eb.productName))"
 Assert-Check ($toml -match 'product-name\s*=\s*"Hybrid Player"') "Packager.toml product-name == Hybrid Player"
 Assert-Check ($manifest.version -eq $pkg.version) "bundle-manifest.json version matches package.json ($($pkg.version))"
+Assert-Check ($cargoToml -match ('(?ms)\[workspace\.package\][^\[]*version\s*=\s*"' + [regex]::Escape($pkg.version) + '"')) "Root Cargo.toml [workspace.package] version == $($pkg.version)"
 Assert-Check ($toml -match ('version\s*=\s*"' + [regex]::Escape($pkg.version) + '"')) "Packager.toml version == $($pkg.version)"
 Assert-Check ($nsh -match 'HYBRID_VERSION\s+"' + [regex]::Escape($pkg.version) + '"') "installer.nsh HYBRID_VERSION == $($pkg.version)"
 
@@ -126,6 +131,7 @@ foreach ($assetRel in $manifest.assets) {
 # Also check Packager.toml binary name parity and `{ src, target = "resources/..." }` resource mappings
 Assert-Check ($toml -match 'path\s*=\s*"staging/win-unpacked/Hybrid Player\.exe"') "Packager.toml main binary path aligns with Hybrid Player.exe"
 Assert-Check ($nsh -match '\$INSTDIR\\Hybrid Player\.exe') "installer.nsh launches/registers Hybrid Player.exe"
+Assert-Check (($nsi -match '(?ms)Function \.onInit\s+SetRegView 64') -and ($nsi -match '(?ms)Function un\.onInit\s+SetRegView 64')) "hybrid-player.nsi sets 64-bit registry view (SetRegView 64) in .onInit and un.onInit"
 foreach ($targetRel in @(
     "resources/mpv/libmpv-2.dll",
     "resources/mpv/d3dcompiler_43.dll",
@@ -182,7 +188,11 @@ if ($Stage) {
     New-Item -ItemType Directory -Path $StagingDir -Force | Out-Null
 
     if ($hasAppExe) {
-        Copy-Item $appExePath (Join-Path $StagingDir $manifest.binaryName) -Force
+        $stagedAppExe = Join-Path $StagingDir $manifest.binaryName
+        Copy-Item $appExePath $stagedAppExe -Force
+        $appSrcHash = (Get-FileHash $appExePath -Algorithm SHA256).Hash
+        $appDstHash = (Get-FileHash $stagedAppExe -Algorithm SHA256).Hash
+        Assert-Check ($appSrcHash -eq $appDstHash) "Staged $($manifest.binaryName) SHA-256 verified"
     }
 
     foreach ($bin in $manifest.binaries) {

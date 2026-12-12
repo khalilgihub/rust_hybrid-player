@@ -563,15 +563,22 @@ pub fn shutdown_temp_cleanup() {
 fn locate_asset_icon(file_name: &str) -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
-            let candidate = parent.join("assets").join(file_name);
-            if candidate.exists() {
-                return Some(candidate);
+            for candidate in [
+                parent.join("resources").join("assets").join("icons").join(file_name),
+                parent.join("resources").join("assets").join(file_name),
+                parent.join("assets").join("icons").join(file_name),
+                parent.join("assets").join(file_name),
+            ] {
+                if candidate.exists() {
+                    return Some(candidate);
+                }
             }
         }
     }
-    let workspace_candidate = PathBuf::from("hybrid-player/assets").join(file_name);
-    if workspace_candidate.exists() {
-        return Some(workspace_candidate);
-    }
-    None
+    [
+        PathBuf::from("hybrid-player/assets/icons").join(file_name),
+        PathBuf::from("hybrid-player/assets").join(file_name),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.exists())
 }

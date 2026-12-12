@@ -1,12 +1,22 @@
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use url::Url;
 
 const MAX_NETWORK_URL_LENGTH: usize = 4096;
 
+fn is_private_ipv4(address: Ipv4Addr) -> bool {
+    let [a, b, _, _] = address.octets();
+    a == 0
+        || a == 10
+        || (a == 100 && (64..=127).contains(&b))
+        || a == 127
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 168)
+}
+
 /// Returns whether a supported stream URL points at a local or private address.
 ///
-/// This mirrors the Electron renderer's host checks. Invalid URLs, unsupported
-/// schemes, and URLs without a host are not considered private.
+/// Invalid URLs, unsupported schemes, and URLs without a host are not considered private.
 pub fn is_private_network_url(value: &str) -> bool {
     let value = value.trim();
     if value.is_empty() || value.encode_utf16().count() > MAX_NETWORK_URL_LENGTH {
@@ -30,27 +40,28 @@ pub fn is_private_network_url(value: &str) -> bool {
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(host)
+        .trim_end_matches('.')
         .to_ascii_lowercase();
 
     if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
         return true;
     }
-    if host == "::1" || host.starts_with("fe80:") {
-        return true;
-    }
-    if host.contains(':') && (host.starts_with("fc") || host.starts_with("fd")) {
-        return true;
-    }
 
-    let Ok(address) = host.parse::<Ipv4Addr>() else {
-        return false;
-    };
-    let [a, b, _, _] = address.octets();
-    a == 10
-        || a == 127
-        || (a == 169 && b == 254)
-        || (a == 172 && (16..=31).contains(&b))
-        || (a == 192 && b == 168)
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => is_private_ipv4(v4),
+        Ok(IpAddr::V6(v6)) => {
+            if v6.is_loopback() || v6.is_unspecified() {
+                return true;
+            }
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_private_ipv4(mapped);
+            }
+            let seg0 = v6.segments()[0];
+            // Link-local fe80::/10 or Unique Local Address fc00::/7
+            (seg0 & 0xffc0) == 0xfe80 || (seg0 & 0xfe00) == 0xfc00
+        }
+        Err(_) => false,
+    }
 }
 
 /// Maps a YouTube format height to the same label as Electron's `_mapQualityLabel`.
@@ -112,7 +123,9 @@ mod tests {
             for host in [
                 "localhost",
                 "LOCALHOST",
+                "localhost.",
                 "media.localhost",
+                "media.localhost.",
                 "printer.local",
                 "NAS.LOCAL",
             ] {
@@ -131,7 +144,6 @@ mod tests {
             "https://local/video",
             "https://example.local.example/video",
             "https://my-localhost/video",
-            "https://localhost./video",
         ] {
             assert!(!is_private_network_url(url), "expected public: {url}");
         }
@@ -140,10 +152,14 @@ mod tests {
     #[test]
     fn detects_loopback_and_all_private_ipv4_ranges() {
         for url in [
+            "http://0.0.0.0/",
+            "http://0.1.2.3/",
             "http://127.0.0.1/",
             "http://127.255.255.254:8080/",
             "http://10.0.0.1/",
             "http://10.255.255.255/",
+            "http://100.64.0.1/",
+            "http://100.127.255.254/",
             "http://172.16.0.1/",
             "http://172.31.255.255/",
             "http://192.168.0.1/",
@@ -160,6 +176,8 @@ mod tests {
         for url in [
             "http://9.255.255.255/",
             "http://11.0.0.0/",
+            "http://100.63.255.255/",
+            "http://100.128.0.0/",
             "http://126.255.255.255/",
             "http://128.0.0.0/",
             "http://172.15.255.255/",
@@ -169,34 +187,38 @@ mod tests {
             "http://169.253.255.255/",
             "http://169.255.0.0/",
             "http://8.8.8.8/",
-            "http://0.0.0.0/",
-            "http://100.64.0.1/",
         ] {
             assert!(!is_private_network_url(url), "expected public: {url}");
         }
     }
 
     #[test]
-    fn detects_only_the_electron_ipv6_ranges() {
+    fn detects_private_ipv6_ranges_and_ipv4_mapped_addresses() {
         for url in [
+            "http://[::]/",
             "http://[::1]/",
             "http://[0:0:0:0:0:0:0:1]:8080/",
             "rtsp://[fe80::1]/camera",
             "srt://[FE80::abcd]:9000/",
+            "http://[fe90::1]/",
+            "http://[febf::1]/",
             "http://[fc00::1]/",
             "http://[fd12:3456:789a::1]/",
             "http://[FDFF::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://[::ffff:10.0.0.1]/",
+            "http://[::ffff:100.64.0.1]/",
+            "http://[::ffff:0.0.0.0]/",
         ] {
             assert!(is_private_network_url(url), "expected private: {url}");
         }
 
         for url in [
-            "http://[::]/",
             "http://[2001:db8::1]/",
-            "http://[fe90::1]/",
-            "http://[febf::1]/",
             "http://[fbff::1]/",
-            "http://[::ffff:127.0.0.1]/",
+            "http://[fec0::1]/",
+            "http://[::ffff:8.8.8.8]/",
         ] {
             assert!(!is_private_network_url(url), "expected public: {url}");
         }

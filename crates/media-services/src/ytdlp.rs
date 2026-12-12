@@ -135,7 +135,10 @@ pub fn normalize_youtube_url(raw: &str) -> Option<String> {
     if trimmed.is_empty() || trimmed.len() > MAX_URL_LENGTH {
         return None;
     }
-    let unwrapped = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("ytdl://") {
+    let unwrapped = if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("ytdl://"))
+    {
         let rest = trimmed[7..].trim();
         if rest.is_empty() {
             return None;
@@ -223,7 +226,7 @@ pub fn playlist_items_range_for_url(target_url: &str) -> String {
                     if idx > 0 {
                         let half_window = YT_DLP_PLAYLIST_MAX_ENTRIES / 2;
                         let start = idx.saturating_sub(half_window).max(1);
-                        let end = start + YT_DLP_PLAYLIST_MAX_ENTRIES - 1;
+                        let end = start.saturating_add(YT_DLP_PLAYLIST_MAX_ENTRIES - 1);
                         return format!("{start}-{end}");
                     }
                 }

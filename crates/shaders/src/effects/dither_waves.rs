@@ -112,7 +112,7 @@ impl DitherWavesEffect {
             mouse_params: [
                 config.mouse_pos_px[0],
                 config.mouse_pos_px[1],
-                config.mouse_radius,
+                config.mouse_radius.max(0.0001),
                 config.mouse_intensity,
             ],
             raster_params: [1.0, 1.0, 1.0, 1.0],
@@ -216,7 +216,7 @@ impl DitherWavesEffect {
             mouse_params: [
                 self.config.mouse_pos_px[0] * eff_dpr,
                 self.config.mouse_pos_px[1] * eff_dpr,
-                self.config.mouse_radius,
+                self.config.mouse_radius.max(0.0001),
                 self.config.mouse_intensity,
             ],
             raster_params: [w, h, eff_dpr, inst_dpr],

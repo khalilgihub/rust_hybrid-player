@@ -9,21 +9,28 @@ pub struct ResolveOptions {
 
 impl ResolveOptions {
     /// Matches Electron's `allowPathLookup: !app.isPackaged` (`binary-resolver.js`).
-    /// Enables `PATH` fallback in unpackaged/dev runs while allowing packaged deployments
-    /// (detected via `HYBRID_DISABLE_PATH_LOOKUP=1` or sibling `resources/app.asar`) to restrict lookup.
+    /// Enables `PATH` fallback in unpackaged/dev runs while restricting packaged deployments
+    /// (detected via `HYBRID_DISABLE_PATH_LOOKUP=1`, sibling `resources/mpv`, sibling
+    /// `resources/app.asar`, or release builds) unless `HYBRID_ALLOW_PATH_LOOKUP=1`.
     pub fn for_runtime() -> Self {
         let disabled_env = env::var("HYBRID_DISABLE_PATH_LOOKUP")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let allow_env = env::var("HYBRID_ALLOW_PATH_LOOKUP")
             .ok()
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let is_packaged_layout = env::current_exe()
             .ok()
             .and_then(|p| {
-                p.parent()
-                    .map(|d| d.join("resources").join("app.asar").exists())
+                p.parent().map(|d| {
+                    d.join("resources").join("mpv").is_dir()
+                        || d.join("resources").join("app.asar").exists()
+                })
             })
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || !cfg!(debug_assertions);
         Self {
-            allow_path_lookup: !disabled_env && !is_packaged_layout,
+            allow_path_lookup: !disabled_env && (allow_env || !is_packaged_layout),
         }
     }
 }
@@ -39,26 +46,34 @@ pub struct BinarySearchPaths {
 impl BinarySearchPaths {
     pub fn from_env() -> Self {
         let exec_path = env::current_exe().ok();
-        let manifest_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("hybrid-player")
-            .join("src")
-            .join("main");
-
-        let mut app_dir = if manifest_root.exists() {
-            Some(manifest_root)
-        } else {
-            None
+        #[cfg(debug_assertions)]
+        let mut app_dir = {
+            let manifest_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("hybrid-player")
+                .join("src")
+                .join("main");
+            if manifest_root.exists() {
+                Some(manifest_root)
+            } else {
+                None
+            }
         };
+        #[cfg(not(debug_assertions))]
+        let mut app_dir: Option<PathBuf> = None;
 
         if app_dir.is_none() {
             if let Ok(cwd) = env::current_dir() {
-                let candidate = cwd.join("hybrid-player").join("src").join("main");
-                if candidate.exists() {
-                    app_dir = Some(candidate);
-                } else if cwd.join("hybrid-player").is_dir() {
-                    app_dir = Some(cwd.join("hybrid-player"));
+                for dir in cwd.ancestors().take(4) {
+                    let candidate = dir.join("hybrid-player").join("src").join("main");
+                    if candidate.exists() {
+                        app_dir = Some(candidate);
+                        break;
+                    } else if dir.join("hybrid-player").is_dir() {
+                        app_dir = Some(dir.join("hybrid-player"));
+                        break;
+                    }
                 }
             }
         }
@@ -66,7 +81,7 @@ impl BinarySearchPaths {
         if app_dir.is_none() {
             if let Some(exe) = exec_path.as_deref() {
                 let mut cur = exe.parent();
-                for _ in 0..6 {
+                for _ in 0..8 {
                     if let Some(dir) = cur {
                         let candidate = dir.join("hybrid-player").join("src").join("main");
                         if candidate.exists() {

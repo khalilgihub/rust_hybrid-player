@@ -28,9 +28,9 @@
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
-  ; Register AUMID in HKCU so Windows 11 SMTC & taskbar pinning resolve `com.hybridplayer.app`.
-  WriteRegStr HKCU "Software\Classes\AppUserModelId\${HYBRID_APP_ID}" "DisplayName" "${HYBRID_PRODUCT_NAME}"
-  WriteRegStr HKCU "Software\Classes\AppUserModelId\${HYBRID_APP_ID}" "IconUri" "$INSTDIR\resources\assets\icons\icon.ico"
+  ; Register AUMID in SHCTX (HKCU for per-user, HKLM for all-users) so Windows 11 SMTC & taskbar pinning resolve `com.hybridplayer.app`.
+  WriteRegStr SHCTX "Software\Classes\AppUserModelId\${HYBRID_APP_ID}" "DisplayName" "${HYBRID_PRODUCT_NAME}"
+  WriteRegStr SHCTX "Software\Classes\AppUserModelId\${HYBRID_APP_ID}" "IconUri" "$INSTDIR\resources\assets\icons\icon.ico"
 
   ; Register Capabilities + all 10 file associations matching `electron-builder.json`.
   WriteRegStr SHCTX "${HYBRID_CAP_ROOT}" "ApplicationName" "${HYBRID_PRODUCT_NAME}"
@@ -75,7 +75,7 @@
 
   DeleteRegValue SHCTX "${HYBRID_REG_APPS}" "${HYBRID_PRODUCT_NAME}"
   DeleteRegKey SHCTX "${HYBRID_CAP_ROOT}"
-  DeleteRegKey HKCU "Software\Classes\AppUserModelId\${HYBRID_APP_ID}"
+  DeleteRegKey SHCTX "Software\Classes\AppUserModelId\${HYBRID_APP_ID}"
 
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0x0000, p 0, p 0)'
 !macroend

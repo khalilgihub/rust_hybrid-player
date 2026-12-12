@@ -224,9 +224,9 @@ impl ChromeAutoHide {
         self.hidden = false;
     }
 
-    /// Returns `true` when bottom chrome should be auto-hidden.
-    pub fn evaluate(&mut self, now: Instant, ctx: &InputContext) -> bool {
-        let blocked = !ctx.has_active_media
+    /// Returns `true` when bottom chrome auto-hide is currently suppressed by UI/playback state.
+    pub fn is_blocked(ctx: &InputContext) -> bool {
+        !ctx.has_active_media
             || ctx.hovering_controls
             || ctx.dragging_slider
             || ctx.modal_open
@@ -234,9 +234,12 @@ impl ChromeAutoHide {
             || ctx.dropdown_open
             || ctx.text_input_focused
             || ctx.carousel_open
-            || (!ctx.is_playing && !ctx.is_fullscreen);
+            || (!ctx.is_playing && !ctx.is_fullscreen)
+    }
 
-        if blocked {
+    /// Returns `true` when bottom chrome should be auto-hidden.
+    pub fn evaluate(&mut self, now: Instant, ctx: &InputContext) -> bool {
+        if Self::is_blocked(ctx) {
             self.hidden = false;
             return false;
         }
@@ -640,9 +643,50 @@ impl InputController {
         {
             push_candidate(self.cursor_tracker.last_activity + CURSOR_IDLE_TIMEOUT);
         }
-        if ctx.has_active_media && !self.chrome_hide.is_hidden() {
+        if !ChromeAutoHide::is_blocked(ctx) && !self.chrome_hide.is_hidden() {
             push_candidate(self.chrome_hide.last_activity + CHROME_AUTO_HIDE_TIMEOUT);
         }
         earliest
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn next_wake_deadline_is_none_when_chrome_auto_hide_is_blocked() {
+        let mut ctrl = InputController::new(BTreeMap::new(), 3);
+        let past = Instant::now() - Duration::from_secs(10);
+        ctrl.chrome_hide.last_activity = past;
+        let now = Instant::now();
+
+        // Paused in windowed mode: auto-hide is blocked -> must NOT return a stale past deadline
+        let paused_ctx = InputContext {
+            has_active_media: true,
+            is_playing: false,
+            is_fullscreen: false,
+            ..Default::default()
+        };
+        assert!(ctrl.next_wake_deadline(now, &paused_ctx).is_none());
+
+        // Playing but hovering controls: blocked -> must NOT spin
+        let hovering_ctx = InputContext {
+            has_active_media: true,
+            is_playing: true,
+            hovering_controls: true,
+            ..Default::default()
+        };
+        assert!(ctrl.next_wake_deadline(now, &hovering_ctx).is_none());
+
+        // Playing with modal open: blocked -> must NOT spin
+        let modal_ctx = InputContext {
+            has_active_media: true,
+            is_playing: true,
+            modal_open: true,
+            ..Default::default()
+        };
+        assert!(ctrl.next_wake_deadline(now, &modal_ctx).is_none());
     }
 }

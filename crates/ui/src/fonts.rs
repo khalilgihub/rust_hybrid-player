@@ -5,19 +5,10 @@ use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCach
 
 use crate::tokens::FontConfig;
 
-pub const SORA_REGULAR_TTF: &[u8] =
-    include_bytes!("../../../hybrid-player/assets/fonts/Sora-Regular.ttf");
-pub const SORA_SEMIBOLD_TTF: &[u8] =
-    include_bytes!("../../../hybrid-player/assets/fonts/Sora-SemiBold.ttf");
-pub const SORA_BOLD_TTF: &[u8] =
-    include_bytes!("../../../hybrid-player/assets/fonts/Sora-Bold.ttf");
-
-pub const IBM_PLEX_SANS_REGULAR_TTF: &[u8] =
-    include_bytes!("../../../hybrid-player/assets/fonts/IBMPlexSans-Regular.ttf");
-pub const IBM_PLEX_SANS_MEDIUM_TTF: &[u8] =
-    include_bytes!("../../../hybrid-player/assets/fonts/IBMPlexSans-Medium.ttf");
-pub const IBM_PLEX_SANS_SEMIBOLD_TTF: &[u8] =
-    include_bytes!("../../../hybrid-player/assets/fonts/IBMPlexSans-SemiBold.ttf");
+pub use hybrid_shaders::{
+    IBM_PLEX_SANS_MEDIUM_TTF, IBM_PLEX_SANS_REGULAR_TTF, IBM_PLEX_SANS_SEMIBOLD_TTF, SORA_BOLD_TTF,
+    SORA_REGULAR_TTF, SORA_SEMIBOLD_TTF,
+};
 
 /// All 6 embedded TrueType font buffers (`themes.css:6-51`).
 pub const BUNDLED_FONT_DATA: [(&str, &[u8]); 6] = [

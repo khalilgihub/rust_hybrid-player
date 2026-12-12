@@ -13,16 +13,17 @@ use wgpu::util::DeviceExt;
 use crate::error::ShaderError;
 use crate::types::{parse_hex_rgb, EffectInstanceConfig, EffectLifecycle, GridMotionConfig};
 
-const SORA_REGULAR_TTF: &[u8] =
+pub const SORA_REGULAR_TTF: &[u8] =
     include_bytes!("../../../../hybrid-player/assets/fonts/Sora-Regular.ttf");
-const SORA_SEMIBOLD_TTF: &[u8] =
+pub const SORA_SEMIBOLD_TTF: &[u8] =
     include_bytes!("../../../../hybrid-player/assets/fonts/Sora-SemiBold.ttf");
-const SORA_BOLD_TTF: &[u8] = include_bytes!("../../../../hybrid-player/assets/fonts/Sora-Bold.ttf");
-const IBM_PLEX_SANS_REGULAR_TTF: &[u8] =
+pub const SORA_BOLD_TTF: &[u8] =
+    include_bytes!("../../../../hybrid-player/assets/fonts/Sora-Bold.ttf");
+pub const IBM_PLEX_SANS_REGULAR_TTF: &[u8] =
     include_bytes!("../../../../hybrid-player/assets/fonts/IBMPlexSans-Regular.ttf");
-const IBM_PLEX_SANS_MEDIUM_TTF: &[u8] =
+pub const IBM_PLEX_SANS_MEDIUM_TTF: &[u8] =
     include_bytes!("../../../../hybrid-player/assets/fonts/IBMPlexSans-Medium.ttf");
-const IBM_PLEX_SANS_SEMIBOLD_TTF: &[u8] =
+pub const IBM_PLEX_SANS_SEMIBOLD_TTF: &[u8] =
     include_bytes!("../../../../hybrid-player/assets/fonts/IBMPlexSans-SemiBold.ttf");
 
 /// Maximum longest edge when decoding custom GridMotion images (`settings.js:90`).
@@ -204,6 +205,7 @@ pub struct DecodedAtlasImage {
     pub slot_index: usize,
     pub aspect: f32,
     pub image: RgbaImage,
+    pub load_generation: u64,
 }
 
 const ATLAS_SIZE: u32 = 2048;
@@ -235,6 +237,7 @@ pub struct GridMotionEffect {
     brand_font_loaded: bool,
     upload_tx: mpsc::UnboundedSender<DecodedAtlasImage>,
     upload_rx: mpsc::UnboundedReceiver<DecodedAtlasImage>,
+    load_generation: u64,
     gradients: Vec<([f32; 3], [f32; 3])>,
     pub config: GridMotionConfig,
     pub instance: EffectInstanceConfig,
@@ -486,6 +489,7 @@ impl GridMotionEffect {
             brand_font_loaded,
             upload_tx,
             upload_rx,
+            load_generation: 0,
             gradients: default_gradients_rgb(),
             config,
             instance,
@@ -620,12 +624,15 @@ impl GridMotionEffect {
 
     /// Clears all custom images (reverting cards to the 28 gradients + `CARD_TEXTS`).
     pub fn clear_custom_images(&mut self) {
+        self.load_generation = self.load_generation.wrapping_add(1);
         self.photo_uvs.clear();
         self.photo_aspects.clear();
     }
 
     /// Spawns async Tokio tasks to decode & resize up to 16 image files (`max_dim = 1440px`) into the atlas.
     pub fn load_images_async(&mut self, paths: Vec<PathBuf>) {
+        self.load_generation = self.load_generation.wrapping_add(1);
+        let gen = self.load_generation;
         self.photo_uvs.clear();
         self.photo_aspects.clear();
         let count = paths.len().min(MAX_CUSTOM_PICTURES);
@@ -641,6 +648,7 @@ impl GridMotionEffect {
                         slot_index,
                         aspect,
                         image,
+                        load_generation: gen,
                     });
                 }
             };
@@ -661,6 +669,8 @@ impl GridMotionEffect {
 
     /// Spawns async Tokio tasks to decode & resize up to 16 image sources (file paths or `data:image/...;base64,...` URLs).
     pub fn load_image_sources_async(&mut self, sources: Vec<String>) {
+        self.load_generation = self.load_generation.wrapping_add(1);
+        let gen = self.load_generation;
         self.photo_uvs.clear();
         self.photo_aspects.clear();
         let count = sources.len().min(MAX_CUSTOM_PICTURES);
@@ -692,6 +702,7 @@ impl GridMotionEffect {
                         slot_index,
                         aspect,
                         image,
+                        load_generation: gen,
                     });
                 }
             };
@@ -714,6 +725,9 @@ impl GridMotionEffect {
     pub fn poll_async_uploads(&mut self, queue: &wgpu::Queue) -> usize {
         let mut uploaded = 0;
         while let Ok(item) = self.upload_rx.try_recv() {
+            if item.load_generation != self.load_generation {
+                continue;
+            }
             self.upload_image_with_aspect(queue, item.slot_index, item.aspect, &item.image);
             uploaded += 1;
         }

@@ -111,9 +111,10 @@ fn vs_sdf_glass(in: GlassInstanceInput) -> GlassVertexOut {
     out.border_color_1 = in.border_color_1;
     out.border_color_2 = in.border_color_2;
     let shadow_off = in.shadow_geom.xy;
+    // Transform screen-space shadow offset into unrotated local space via R(-rot).
     out.shadow_geom = vec4<f32>(
-        shadow_off.x * rc - shadow_off.y * rs,
-        shadow_off.x * rs + shadow_off.y * rc,
+        shadow_off.x * rc + shadow_off.y * rs,
+        -shadow_off.x * rs + shadow_off.y * rc,
         in.shadow_geom.z,
         in.shadow_geom.w
     );
@@ -362,11 +363,14 @@ fn fs_sdf_glass(in: GlassVertexOut) -> @location(0) vec4<f32> {
 
     // Combine interior + border inside outer_cov
     let glass_rgb = mix(border_rgb, interior_rgb, inner_cov / max(outer_cov, 0.0001));
-    let glass_alpha = outer_cov * in.extra.w;
+    let opacity = in.extra.w;
+    let glass_alpha = outer_cov * opacity;
 
-    // Combine shadow + ring behind glass (sequential straight-alpha blend)
-    let r_a = ring_cov * in.ring_color.a;
-    let bg_effect_alpha = r_a + shadow_alpha * (1.0 - r_a);
+    // Combine shadow + ring behind glass (sequential straight-alpha blend),
+    // scaling both by overall rect opacity so fade-outs leave no opaque shadow/ring ghost.
+    let r_a = ring_cov * in.ring_color.a * opacity;
+    let s_a = shadow_alpha * opacity;
+    let bg_effect_alpha = r_a + s_a * (1.0 - r_a);
     let encoded_shadow = glass_encode_srgb_output(in.shadow_color.rgb, hdr_mode, sdr_white_nits);
     let encoded_ring = glass_encode_srgb_output(in.ring_color.rgb, hdr_mode, sdr_white_nits);
     let bg_effect_rgb = mix(encoded_shadow, encoded_ring, r_a / max(bg_effect_alpha, 0.0001));

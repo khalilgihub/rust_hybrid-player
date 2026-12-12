@@ -175,14 +175,28 @@ impl PixelDiffConfig {
         }
     }
 
-    /// Font-rasterization / subpixel-AA tolerant preset comparing Electron vs Rust (`parley`/`cosmic-text`).
+    /// Font-rasterization / subpixel-AA tolerant preset comparing Rust UI snapshots.
     pub fn ui_parity() -> Self {
         Self {
-            channel_tolerance: 8,
-            max_mae: 6.0,
-            max_rmse: 18.0,
-            min_ssim: 0.90,
-            max_outlier_ratio: 0.06,
+            channel_tolerance: 5,
+            max_mae: 3.0,
+            max_rmse: 10.0,
+            min_ssim: 0.96,
+            max_outlier_ratio: 0.02,
+            ignore_rects: Vec::new(),
+        }
+    }
+
+    /// Cross-engine preset comparing Rust (`cosmic-text` + `wgpu` Dual-Kawase blur)
+    /// against frozen Phase-0 Electron (`DirectWrite` + Chromium CSS backdrop-filter + WebGL)
+    /// goldens, after masking intentional post-audit UI fix regions via `ignore_rects`.
+    pub fn electron_phase0_parity() -> Self {
+        Self {
+            channel_tolerance: 6,
+            max_mae: 3.0,
+            max_rmse: 16.2,
+            min_ssim: 0.905,
+            max_outlier_ratio: 0.055,
             ignore_rects: Vec::new(),
         }
     }

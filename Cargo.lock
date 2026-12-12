@@ -1627,8 +1627,6 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
- "sha1",
- "sha2",
  "thiserror 2.0.21",
  "url",
 ]
@@ -1647,7 +1645,6 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "url",
- "windows",
  "windows-sys 0.61.2",
 ]
 
@@ -1676,7 +1673,6 @@ version = "12.6.0"
 dependencies = [
  "bytemuck",
  "cosmic-text",
- "hybrid-core",
  "image",
  "rand 0.10.3",
  "serde",
@@ -1690,7 +1686,6 @@ name = "hybrid-ui"
 version = "12.6.0"
 dependencies = [
  "accesskit",
- "accesskit_winit",
  "bytemuck",
  "cosmic-text",
  "hybrid-core",
@@ -1699,14 +1694,12 @@ dependencies = [
  "taffy",
  "thiserror 2.0.21",
  "wgpu",
- "winit",
 ]
 
 [[package]]
 name = "hybrid-win32-shell"
 version = "12.6.0"
 dependencies = [
- "hybrid-core",
  "raw-window-handle",
  "resvg",
  "thiserror 2.0.21",
@@ -3766,6 +3759,8 @@ version = "1.0.154"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
 dependencies = [
+ "foldhash",
+ "indexmap",
  "itoa",
  "memchr",
  "serde",

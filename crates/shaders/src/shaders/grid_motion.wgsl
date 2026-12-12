@@ -156,9 +156,11 @@ fn fs_grid_card(in: CardVertexOut) -> @location(0) vec4<f32> {
         let sample_uv = mix(in.atlas_uv.xy, in.atlas_uv.zw, clamp(cover_uv, vec2<f32>(0.0), vec2<f32>(1.0)));
         fill_rgb = textureSampleLevel(t_atlas, s_atlas, sample_uv, 0.0).rgb * in.style.z;
     } else {
-        // True CSS linear-gradient(135deg, ...) projected onto non-square card geometry
+        // True CSS linear-gradient(135deg, ...) projected onto non-square card geometry,
+        // applying hover zoom and brightness parity with custom image cards.
+        let zoomed_local = in.local_px / zoom;
         let denom = max(2.0 * (in.half_size.x + in.half_size.y), 0.0001);
-        let grad_t = clamp((in.local_px.x + in.local_px.y) / denom + 0.5, 0.0, 1.0);
+        let grad_t = clamp((zoomed_local.x + zoomed_local.y) / denom + 0.5, 0.0, 1.0);
         if (grad_t < 0.3333333) {
             fill_rgb = mix(in.color_0.rgb, in.color_1.rgb, grad_t * 3.0);
         } else if (grad_t < 0.6666667) {
@@ -167,16 +169,17 @@ fn fs_grid_card(in: CardVertexOut) -> @location(0) vec4<f32> {
             fill_rgb = mix(in.color_2.rgb, in.color_3.rgb, (grad_t - 0.6666667) * 3.0);
         }
         if (has_atlas) {
-            // Sample centered 256x64px label atlas at proportional 1:1 CSS scale
+            // Sample centered 256x64px label atlas at proportional 1:1 CSS scale (with hover zoom)
             let label_scale = clamp(in.half_size.x / 210.0, 0.35, 3.0);
             let label_half = vec2<f32>(128.0, 32.0) * label_scale;
-            let label_uv = in.local_px / (label_half * 2.0) + vec2<f32>(0.5);
+            let label_uv = zoomed_local / (label_half * 2.0) + vec2<f32>(0.5);
             if (label_uv.x >= 0.0 && label_uv.x <= 1.0 && label_uv.y >= 0.0 && label_uv.y <= 1.0) {
                 let sample_uv = mix(in.atlas_uv.xy, in.atlas_uv.zw, label_uv);
                 let label = textureSampleLevel(t_atlas, s_atlas, sample_uv, 0.0);
                 fill_rgb = fill_rgb * (1.0 - label.a) + label.rgb;
             }
         }
+        fill_rgb = fill_rgb * in.style.z;
     }
 
     // 1px border: rgba(255, 255, 255, 0.06)

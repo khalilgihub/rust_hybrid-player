@@ -60,7 +60,13 @@ fn main() {
         return;
     }
 
-    let _guards = startup_shell_bootstrap(false);
+    let is_installed_launch = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("resources").join("mpv").is_dir()))
+        .unwrap_or(false)
+        && std::env::var("NODE_ENV").ok().as_deref() != Some("test")
+        && std::env::var("HYBRID_NO_SHORTCUT").ok().as_deref() != Some("1");
+    let _guards = startup_shell_bootstrap(is_installed_launch);
     let single = match acquire_single_instance(&args) {
         Ok(SingleInstanceBootstrap::Primary(server)) => server,
         Ok(SingleInstanceBootstrap::SecondaryForwarded) => {

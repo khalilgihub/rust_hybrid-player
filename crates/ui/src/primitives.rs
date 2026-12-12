@@ -43,6 +43,20 @@ impl RectPx {
             height: self.height + pad * 2.0,
         }
     }
+
+    /// Returns the non-empty intersection of `self` and `other`, or `None` if disjoint.
+    #[inline]
+    pub fn intersect(self, other: RectPx) -> Option<RectPx> {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = (self.x + self.width).min(other.x + other.width);
+        let y1 = (self.y + self.height).min(other.y + other.height);
+        if x1 > x0 && y1 > y0 {
+            Some(RectPx::new(x0, y0, x1 - x0, y1 - y0))
+        } else {
+            None
+        }
+    }
 }
 
 /// Active responsive CSS breakpoints evaluated for the current viewport and playlist state.
@@ -106,8 +120,8 @@ impl BreakpointState {
     /// Control button size for the given screen context.
     ///
     /// The 1151-1280px playlist-open compaction only applies during playback: on the welcome
-    /// screen Electron hides `bgSettingsToggle` when the queue opens, so the remaining controls
-    /// still fit at full size.
+    /// screen only the compact welcome subset (`bgSettingsToggle`, `btnPlaylist`, `btnSettings`,
+    /// `btnFullscreen`) is mounted, so those buttons still fit at full size when the queue opens.
     pub fn ctrl_btn_size_for(self, welcome_active: bool) -> f32 {
         if self.max_w_1150_playlist {
             24.0
@@ -447,6 +461,24 @@ pub struct HitRegion {
     pub z_index: i32,
     pub rect: RectPx,
     pub cursor: CursorHint,
+    pub clip_rect: Option<RectPx>,
+}
+
+impl HitRegion {
+    /// Returns the visible interactive bounds (`rect` intersected with `clip_rect`, if any).
+    #[inline]
+    pub fn clipped_rect(&self) -> Option<RectPx> {
+        match self.clip_rect {
+            Some(clip) => self.rect.intersect(clip),
+            None => Some(self.rect),
+        }
+    }
+
+    /// Returns `true` if `(px, py)` lies within this region's visible interactive bounds.
+    #[inline]
+    pub fn contains(&self, px: f32, py: f32) -> bool {
+        self.clipped_rect().is_some_and(|r| r.contains(px, py))
+    }
 }
 
 /// Virtualization window slice calculated by `PlaylistState::virtual_window`.
@@ -477,12 +509,12 @@ pub struct UiFrameOutput {
 }
 
 impl UiFrameOutput {
-    /// Returns the highest-z-index `HitRegion` containing `(x, y)`.
+    /// Returns the highest-z-index `HitRegion` whose visible (clipped) bounds contain `(x, y)`.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<&HitRegion> {
         self.hit_regions
             .iter()
             .enumerate()
-            .filter(|(_, region)| region.rect.contains(x, y))
+            .filter(|(_, region)| region.contains(x, y))
             .max_by_key(|(idx, region)| (region.z_index, *idx))
             .map(|(_, region)| region)
     }

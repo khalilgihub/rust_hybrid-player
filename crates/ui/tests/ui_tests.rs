@@ -522,8 +522,19 @@ fn taffy_layouts_across_three_viewports_osds_bezel_carousel_and_7_modals() {
             .iter()
             .any(|h| h.target == HitTarget::ModalClose));
 
-        // AccessKit modal inertness check: background controls excluded when modal is open
-        assert_eq!(mf.a11y_tree.focus, A11Y_MODAL_ID);
+        // AccessKit modal inertness check: background controls excluded when modal is open;
+        // focus tracks `focused_target` (e.g. NetworkStreamInput text field) or falls back to modal dialog.
+        if modal == ModalId::NetworkStream {
+            let focused_node = mf
+                .a11y_tree
+                .nodes
+                .iter()
+                .find(|(id, _)| *id == mf.a11y_tree.focus)
+                .expect("focused node must exist in a11y tree");
+            assert_eq!(focused_node.1.role(), accesskit::Role::TextInput);
+        } else {
+            assert_eq!(mf.a11y_tree.focus, A11Y_MODAL_ID);
+        }
         let root_node = mf
             .a11y_tree
             .nodes
@@ -594,7 +605,8 @@ fn golden_parity_welcome_controls_modals_playlist_and_overlays() {
     assert!(!wf.solid_rects.iter().any(|r| r.id == "titlebar-bg"));
     assert!(!wf.svg_quads.iter().any(|q| q.id == "welcome-logo"));
     assert!(!wf.text_runs.iter().any(|t| t.id == "welcome-title"));
-    assert!(wf.glass_panels.iter().any(|g| g.id == "welcome-recent-bg"));
+    // Empty recent_files omits `.welcome-recent` pill; populated recent_files renders it.
+    assert!(!wf.glass_panels.iter().any(|g| g.id == "welcome-recent-bg"));
     assert!(!wf.text_runs.iter().any(|t| t.id == "recent-header"));
     let mut ws_recent = UiState::default();
     ws_recent.recent_files.push(HistoryEntry {
@@ -1545,7 +1557,7 @@ fn workstream_b_titlebar_live_time_chapters_thumb_osd_eq_and_tracks() {
 fn workstream_c_welcome_playlist_recording_preview_settings_and_toasts() {
     let ui = HybridUi::new();
 
-    // C.1: Floating playlist on welcome keeps welcome buttons centered on full viewport width
+    // C.1: Open playlist centers welcome buttons within `main_w` (`w - 320`) so Open Link is never occluded
     let mut s = UiState::default();
     let wf_closed = ui.build_frame(&s);
     let open_closed = wf_closed
@@ -1563,7 +1575,7 @@ fn workstream_c_welcome_playlist_recording_preview_settings_and_toasts() {
         .find(|r| r.id == "btnOpenFile-bg")
         .unwrap()
         .rect;
-    assert!((open_closed.x - open_with_pl.x).abs() < 0.1);
+    assert!(((open_closed.x - open_with_pl.x) - 160.0).abs() < 1.0);
     assert!(wf_open
         .text_runs
         .iter()
@@ -3459,5 +3471,530 @@ fn audit_fixes_ux_c2_c3_quality_active_stats_hwdec_and_settings_yt_busy_feedback
             .iter()
             .any(|r| r.target == HitTarget::YoutubeSwitchAccount),
         "busy Switch Account button must not emit clickable HitTarget"
+    );
+}
+
+#[test]
+fn audit_ui_regressions_a00_through_a14() {
+    let ui = HybridUi::new();
+
+    // A-00: ZWJ emoji in narrow text input must never panic in scroll_x.clamp
+    let mut zwj_state = UiState {
+        viewport_w: 640.0,
+        viewport_h: 360.0,
+        ..Default::default()
+    };
+    zwj_state.open_modal(ModalId::NetworkStream);
+    let zwj = "👨‍👩‍👧‍👦".repeat(20);
+    zwj_state.network_stream_url = zwj.clone();
+    for cursor_pos in [0, zwj.len() / 2, zwj.len()] {
+        zwj_state.text_cursors.network_stream.cursor = cursor_pos;
+        zwj_state.text_cursors.network_stream.scroll_x = 120.0;
+        let _ = ui.build_frame(&zwj_state);
+    }
+
+    // A-01: Light theme welcome/modal titlebar gets light strip backing for high contrast
+    let mut lt = UiState {
+        theme: ThemeMode::Light,
+        welcome_active: true,
+        ..Default::default()
+    };
+    let ltf = ui.build_frame(&lt);
+    assert!(ltf.solid_rects.iter().any(|r| r.id == "titlebar-light-strip"));
+
+    // A-02: Light theme SeekIndicator, BurstActive, Saved pills use dark obsidian glass
+    lt.welcome_active = false;
+    lt.seek_indicator.visible = true;
+    lt.seek_indicator.label = "01:23 / 05:00".into();
+    lt.recording_indicator = RecordingIndicatorMode::BurstActive { count: 4 };
+    let ltp = ui.build_frame(&lt);
+    let seek_g = ltp
+        .glass_panels
+        .iter()
+        .find(|g| g.id == "seek-indicator")
+        .unwrap();
+    assert!(seek_g.glass.fill_color_0[0] < 0.15);
+    let burst_g = ltp
+        .glass_panels
+        .iter()
+        .find(|g| g.id == "recording-burst-pill")
+        .unwrap();
+    assert!(burst_g.glass.fill_color_0[0] < 0.15);
+
+    // A-03: Scrolled Settings / BgSettings / Playlist never hijack ModalClose or header
+    for (modal, scroll) in [(ModalId::Settings, 400.0_f32), (ModalId::BgSettings, 220.0_f32)] {
+        let mut ms = UiState {
+            viewport_w: 1280.0,
+            viewport_h: 500.0,
+            settings_scroll_y: scroll,
+            bg_settings_scroll_y: scroll,
+            ..Default::default()
+        };
+        ms.open_modal(modal);
+        let mf = ui.build_frame(&ms);
+        let close_r = mf
+            .hit_regions
+            .iter()
+            .find(|h| h.target == HitTarget::ModalClose)
+            .expect("ModalClose present")
+            .rect;
+        let cx = close_r.x + close_r.width * 0.5;
+        let cy = close_r.y + close_r.height * 0.5;
+        let hit = ui.hit_test(&mf, cx, cy).map(|h| &h.target);
+        assert_eq!(
+            hit,
+            Some(&HitTarget::ModalClose),
+            "scrolled {modal:?} must not hijack ModalClose"
+        );
+    }
+
+    // A-04: Enter / pulse animations preserve live hit regions and bg_section_cp excludes popover
+    let mut anim_s = UiState {
+        welcome_active: true,
+        ..Default::default()
+    };
+    anim_s.anim.welcome_t = 0.4;
+    let anim_f = ui.build_frame(&anim_s);
+    assert!(anim_f.hit_regions.iter().any(|h| h.target == HitTarget::OpenFile));
+    assert!(anim_f.hit_regions.iter().any(|h| h.target == HitTarget::TitlebarClose));
+
+    // A-05: #bgAccordionPopover does not overlap BgSettings at 1280x720 with playlist open
+    let mut acc_s = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        welcome_active: true,
+        ..Default::default()
+    };
+    acc_s.playlist.open = true;
+    acc_s.anim.playlist_t = 1.0;
+    acc_s.open_modal(ModalId::BgSettings);
+    acc_s.bg_accordion_open = true;
+    let acc_f = ui.build_frame(&acc_s);
+    let pop_g = acc_f
+        .glass_panels
+        .iter()
+        .find(|g| g.id == "bg-accordion-popover")
+        .unwrap();
+    let panel_g = acc_f
+        .glass_panels
+        .iter()
+        .find(|g| g.id == "modal-BgSettings")
+        .unwrap();
+    assert!(
+        pop_g.glass.x + pop_g.glass.width <= panel_g.glass.x + 0.5,
+        "popover right {} must not overlap BgSettings left {}",
+        pop_g.glass.x + pop_g.glass.width,
+        panel_g.glass.x
+    );
+
+    // A-06: #btnSpeed formats non-integer speeds without double "xx"
+    let mut sp_s = UiState {
+        welcome_active: false,
+        speed: 1.5,
+        ..Default::default()
+    };
+    let sp_f = ui.build_frame(&sp_s);
+    let sp_txt = sp_f
+        .text_runs
+        .iter()
+        .find(|t| t.id == "btnSpeed-label")
+        .expect("btnSpeed-label");
+    assert_eq!(sp_txt.text, "1.5x");
+    sp_s.speed = 1.25;
+    let sp_f2 = ui.build_frame(&sp_s);
+    assert_eq!(
+        sp_f2
+            .text_runs
+            .iter()
+            .find(|t| t.id == "btnSpeed-label")
+            .unwrap()
+            .text,
+        "1.25x"
+    );
+
+    // A-09: Unselected accordion cards render preview gradients + compact names
+    assert!(acc_f
+        .solid_rects
+        .iter()
+        .any(|r| r.id == "bg-accordion-preview-Particles" && r.gradient.is_some()));
+    assert!(acc_f
+        .text_runs
+        .iter()
+        .any(|t| t.id == "bg-card-compact-name-Particles"));
+
+    // A-10: ModalClose gets focus-visible-ring when focused
+    let mut foc_s = UiState::default();
+    foc_s.open_modal(ModalId::Speed);
+    foc_s.focused_target = Some(HitTarget::ModalClose);
+    foc_s.focus_visible = true;
+    let foc_f = ui.build_frame(&foc_s);
+    assert!(foc_f
+        .solid_rects
+        .iter()
+        .any(|r| r.id == "focus-visible-ring"));
+
+    // A-12: MotionProfile::Reduced suppresses translation, rotation, and scale across all 40 keyframes
+    for &kf in &KeyframeId::ALL {
+        for t in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
+            let s = evaluate_keyframe(kf, t, MotionProfile::Reduced);
+            assert_eq!(s.translate_x, 0.0, "{kf:?} @ {t} translate_x");
+            assert_eq!(s.translate_y, 0.0, "{kf:?} @ {t} translate_y");
+            assert_eq!(s.rotate_deg, 0.0, "{kf:?} @ {t} rotate_deg");
+            assert_eq!(s.scale_x, 1.0, "{kf:?} @ {t} scale_x");
+            assert_eq!(s.scale_y, 1.0, "{kf:?} @ {t} scale_y");
+        }
+    }
+
+    // A-14: At 640x360, >= 8px spacing between volume slider thumb and time readout
+    let narrow_vid = UiState {
+        viewport_w: 640.0,
+        viewport_h: 360.0,
+        welcome_active: false,
+        volume_pct: 100,
+        ..Default::default()
+    };
+    let nvf = ui.build_frame(&narrow_vid);
+    let thumb = nvf
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "volume-slider-thumb")
+        .unwrap()
+        .rect;
+    let time_lbl = nvf
+        .text_runs
+        .iter()
+        .find(|t| t.id == "time-display")
+        .unwrap()
+        .rect;
+    assert!(
+        time_lbl.x - (thumb.x + thumb.width) >= 8.0,
+        "expected >= 8px gap between thumb right ({}) and time left ({})",
+        thumb.x + thumb.width,
+        time_lbl.x
+    );
+}
+
+#[test]
+fn review_regressions_scroll_child_clips_focus_clip_a11y_channels_and_narrow_accordion() {
+    use hybrid_ui::layout::modal_scroll_max;
+    use hybrid_ui::state::{ColorPickerTarget, TrackOption};
+
+    let ui = HybridUi::new();
+
+    // 1. A-08: Scrolled Audio modal shifts child pill clip_rect along with text rect
+    let mut audio_s = UiState {
+        viewport_w: 640.0,
+        viewport_h: 360.0,
+        welcome_active: false,
+        audio_tracks: (1..=6)
+            .map(|id| TrackOption {
+                id,
+                label: format!("Audio Track {id}"),
+                lang: "en".into(),
+                selected: id == 1,
+                external: false,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    audio_s.open_modal(ModalId::Audio);
+    let max_sc = modal_scroll_max(&audio_s);
+    assert!(max_sc > 30.0, "expected Audio modal at 640x360 to scroll");
+    audio_s.modal_scroll_y = 40.0;
+    let af = ui.build_frame(&audio_s);
+    let trk_lbl = af
+        .text_runs
+        .iter()
+        .find(|t| t.id == "audio-trk-lbl-0")
+        .expect("audio-trk-lbl-0 present");
+    let trk_clip = trk_lbl.clip_rect.expect("audio-trk-lbl-0 has clip_rect");
+    // Scrolled text rect must overlap its own shifted clip rect (non-zero height)
+    assert!(
+        trk_clip.height > 10.0
+            && trk_lbl.rect.y >= trk_clip.y - 1.0
+            && trk_lbl.rect.y < trk_clip.y + trk_clip.height,
+        "scrolled child clip {:?} must follow scrolled text rect {:?}",
+        trk_clip,
+        trk_lbl.rect
+    );
+
+    // 2. A-08: Equalizer at 640x360 matches modal_scroll_max (can scroll all the way to Reset button)
+    let mut eq_s = UiState {
+        viewport_w: 640.0,
+        viewport_h: 360.0,
+        welcome_active: false,
+        ..Default::default()
+    };
+    eq_s.open_modal(ModalId::Equalizer);
+    let eq_max = modal_scroll_max(&eq_s);
+    assert!(eq_max > 10.0);
+    eq_s.modal_scroll_y = eq_max;
+    let eqf = ui.build_frame(&eq_s);
+    assert!(
+        eqf.hit_regions.iter().any(|h| h.target == HitTarget::EqReset),
+        "EqReset must be reachable at modal_scroll_max={eq_max}"
+    );
+
+    // 3. A-10: focus-visible-ring inside scrolled Settings modal is clipped to body_clip (not full viewport)
+    let mut set_s = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 500.0,
+        settings_scroll_y: 80.0,
+        ..Default::default()
+    };
+    set_s.open_modal(ModalId::Settings);
+    set_s.focused_target = Some(HitTarget::SettingsThemeSelect);
+    set_s.focus_visible = true;
+    let set_f = ui.build_frame(&set_s);
+    let ring = set_f
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "focus-visible-ring")
+        .expect("focus-visible-ring emitted");
+    let ring_clip = ring.clip_rect.expect("focus-visible-ring has clip_rect");
+    assert!(
+        ring_clip.height < set_s.viewport_h - 60.0,
+        "focus-visible-ring clip {:?} must be bounded by Settings body_clip, not full viewport",
+        ring_clip
+    );
+
+    // 4. A-10: Subtitles AccessKit SubOpacity uses 0..=100 range
+    let mut sub_s = UiState {
+        subtitle_bg_opacity_pct: 65,
+        ..Default::default()
+    };
+    sub_s.open_modal(ModalId::Subtitles);
+    let sub_f = ui.build_frame(&sub_s);
+    let (_, sub_op_node) = sub_f
+        .a11y_tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("Subtitle Background Opacity"))
+        .expect("Subtitle Background Opacity slider present");
+    assert_eq!(sub_op_node.min_numeric_value(), Some(0.0));
+    assert_eq!(sub_op_node.max_numeric_value(), Some(100.0));
+    assert_eq!(sub_op_node.numeric_value(), Some(65.0));
+
+    // 5. A-10: ColorPicker AccessKit exposes all 4 channels (Hue 0..360, R/G/B 0..255 with actual values)
+    let mut cp_s = UiState {
+        accent_hex: "#3b82f6".into(),
+        color_picker_hue: 217.0,
+        ..Default::default()
+    };
+    cp_s.open_modal(ModalId::Settings);
+    cp_s.active_color_picker = Some(ColorPickerTarget::Accent);
+    let cp_f = ui.build_frame(&cp_s);
+    let find_slider = |label: &str| {
+        cp_f.a11y_tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some(label))
+            .map(|(_, n)| n)
+            .unwrap_or_else(|| panic!("missing color picker slider `{label}`"))
+    };
+    let hue = find_slider("Hue");
+    assert_eq!(hue.max_numeric_value(), Some(360.0));
+    assert_eq!(hue.numeric_value(), Some(217.0));
+    let red = find_slider("Red Channel");
+    assert_eq!(red.max_numeric_value(), Some(255.0));
+    assert_eq!(red.numeric_value(), Some(0x3b as f64));
+    let green = find_slider("Green Channel");
+    assert_eq!(green.numeric_value(), Some(0x82 as f64));
+    let blue = find_slider("Blue Channel");
+    assert_eq!(blue.numeric_value(), Some(0xf6 as f64));
+
+    // 6. A-05: #bgAccordionPopover at 880x600 with playlist open does not overlap BgSettings
+    let mut acc_s = UiState {
+        viewport_w: 880.0,
+        viewport_h: 600.0,
+        welcome_active: true,
+        ..Default::default()
+    };
+    acc_s.playlist.open = true;
+    acc_s.anim.playlist_t = 1.0;
+    acc_s.open_modal(ModalId::BgSettings);
+    acc_s.bg_accordion_open = true;
+    let acc_f = ui.build_frame(&acc_s);
+    let pop_g = acc_f
+        .glass_panels
+        .iter()
+        .find(|g| g.id == "bg-accordion-popover")
+        .unwrap();
+    let panel_g = acc_f
+        .glass_panels
+        .iter()
+        .find(|g| g.id == "modal-BgSettings")
+        .unwrap();
+    assert!(
+        pop_g.glass.x + pop_g.glass.width <= panel_g.glass.x + 0.5,
+        "at 880x600+playlist popover right {} must not overlap BgSettings left {}",
+        pop_g.glass.x + pop_g.glass.width,
+        panel_g.glass.x
+    );
+}
+
+#[test]
+fn partially_scrolled_eq_band_slider_preserves_unclipped_track_rect_and_respects_body_clip() {
+    use hybrid_ui::layout::modal_scroll_max;
+
+    let ui = HybridUi::new();
+    let mut eq_s = UiState {
+        viewport_w: 640.0,
+        viewport_h: 260.0,
+        welcome_active: false,
+        ..Default::default()
+    };
+    eq_s.open_modal(ModalId::Equalizer);
+
+    // Baseline unclipped track height at scroll_y = 0
+    let base_f = ui.build_frame(&eq_s);
+    let base_slider = base_f
+        .hit_regions
+        .iter()
+        .find(|h| h.target == HitTarget::EqBandSlider(9))
+        .expect("EqBandSlider(9) present at scroll 0");
+    let full_track_h = base_slider.rect.height;
+    assert!(
+        (full_track_h - 80.0).abs() < 0.5,
+        "expected compact EQ track_h ~80px, got {full_track_h}"
+    );
+
+    // Scroll so EqBandSlider(9) straddles the top of body_clip and its unclipped top overlaps ModalClose
+    let max_sc = modal_scroll_max(&eq_s);
+    let body_clip = base_slider
+        .clip_rect
+        .expect("scrolled Equalizer slider has body_clip");
+    let desired_scroll = (base_slider.rect.y - body_clip.y + 30.0).clamp(0.0, max_sc);
+    eq_s.modal_scroll_y = desired_scroll;
+    let scrolled_f = ui.build_frame(&eq_s);
+
+    let slider = scrolled_f
+        .hit_regions
+        .iter()
+        .find(|h| h.target == HitTarget::EqBandSlider(9))
+        .expect("partially-scrolled EqBandSlider(9) remains present");
+    let clip = slider
+        .clip_rect
+        .expect("partially-scrolled EqBandSlider(9) retains clip_rect");
+    let vis = slider
+        .clipped_rect()
+        .expect("partially-scrolled EqBandSlider(9) has non-empty visible rect");
+
+    // 1. Unclipped logical track height is preserved intact for accurate drag math
+    assert!(
+        (slider.rect.height - full_track_h).abs() < 0.01,
+        "EqBandSlider(9) HitRegion.rect.height ({}) must retain full unclipped height ({full_track_h})",
+        slider.rect.height
+    );
+    assert!(
+        slider.rect.y < clip.y && slider.rect.y + slider.rect.height > clip.y,
+        "expected EqBandSlider(9) rect {:?} to straddle body_clip top {}",
+        slider.rect,
+        clip.y
+    );
+    assert!(
+        vis.y >= clip.y - 0.01 && vis.height < slider.rect.height - 5.0,
+        "visible clipped_rect {:?} must be strictly shorter than unclipped rect {:?}",
+        vis,
+        slider.rect
+    );
+
+    // 2. Pointer in the clipped-off upper portion (above body_clip.y) must NOT hit EqBandSlider(9)
+    let sx = slider.rect.x + slider.rect.width * 0.5;
+    let clipped_top_y = (slider.rect.y + clip.y) * 0.5;
+    assert!(clipped_top_y >= slider.rect.y && clipped_top_y < clip.y);
+    assert_ne!(
+        ui.hit_test(&scrolled_f, sx, clipped_top_y)
+            .map(|h| &h.target),
+        Some(&HitTarget::EqBandSlider(9)),
+        "HybridUi::hit_test must not hit EqBandSlider(9) above body_clip.y"
+    );
+    assert_ne!(
+        scrolled_f.hit_test(sx, clipped_top_y).map(|h| &h.target),
+        Some(&HitTarget::EqBandSlider(9)),
+        "UiFrameOutput::hit_test must not hit EqBandSlider(9) above body_clip.y"
+    );
+
+    // 3. ModalClose cannot be hijacked by the partially-scrolled slider
+    let close_r = scrolled_f
+        .hit_regions
+        .iter()
+        .find(|h| h.target == HitTarget::ModalClose)
+        .expect("ModalClose present")
+        .rect;
+    let close_cx = close_r.x + close_r.width * 0.5;
+    let close_cy = close_r.y + close_r.height * 0.5;
+    assert_eq!(
+        ui.hit_test(&scrolled_f, close_cx, close_cy)
+            .map(|h| &h.target),
+        Some(&HitTarget::ModalClose),
+        "partially-scrolled EqBandSlider must never hijack ModalClose"
+    );
+
+    // 4. Pointer inside visible body_clip hits EqBandSlider(9) and yields full unclipped rect
+    let vis_y = vis.y + vis.height * 0.5;
+    let hit = ui
+        .hit_test(&scrolled_f, sx, vis_y)
+        .expect("visible slider portion must be hittable");
+    assert_eq!(hit.target, HitTarget::EqBandSlider(9));
+    assert!(
+        (hit.rect.height - full_track_h).abs() < 0.01,
+        "hit_test must return full unclipped track height for drag ratio math"
+    );
+    // Drag ratio at the visible midpoint must reflect true track position (below 0.5 since top is scrolled off)
+    let true_ry = (vis_y - hit.rect.y) / hit.rect.height;
+    assert!(
+        true_ry > 0.55 && true_ry < 0.99,
+        "expected unskewed ry in lower half of full track, got {true_ry}"
+    );
+
+    // 5. AccessKit bounds for the partially-scrolled slider match its visible clipped_rect
+    let (_, ak_node) = scrolled_f
+        .a11y_tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("EQ Band 10"))
+        .expect("AccessKit slider node for EQ Band 10 present");
+    let ak_bounds = ak_node.bounds().expect("AccessKit slider has bounds");
+    assert!(
+        (ak_bounds.y0 - vis.y as f64).abs() < 0.5
+            && (ak_bounds.y1 - (vis.y + vis.height) as f64).abs() < 0.5,
+        "AccessKit bounds {:?} must match visible clipped rect {:?}",
+        ak_bounds,
+        vis
+    );
+}
+
+#[test]
+fn bg_settings_slider_uses_theme_accent_fill_and_white_thumb_border() {
+    let ui = HybridUi::new();
+    let mut s = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        welcome_background: WelcomeBackgroundKind::Dither,
+        ..Default::default()
+    };
+    s.open_modal(ModalId::BgSettings);
+    let f = ui.build_frame(&s);
+    let theme = ThemeTokens::for_mode(s.theme).with_accent_hex(&s.accent_hex);
+
+    let fill = f
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "bg-ctrl-fill-bgDitherSpeed")
+        .expect("bg-ctrl-fill-bgDitherSpeed present");
+    assert_eq!(
+        fill.color, theme.accent,
+        "bg-settings range fill must match --bgp-track-fill (theme.accent), not chameleon.accent"
+    );
+
+    let thumb = f
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "bg-ctrl-thumb-bgDitherSpeed")
+        .expect("bg-ctrl-thumb-bgDitherSpeed present");
+    assert!(
+        (thumb.border_width - 2.0).abs() < 1e-3 && thumb.border_color == [1.0, 1.0, 1.0, 1.0],
+        "bg-settings range thumb must have 2px white border matching settings.css:1220"
     );
 }

@@ -1018,3 +1018,144 @@ fn companion_layout_cancel_button_stable_across_finishing_and_close_idempotent()
     );
     assert_eq!(normal.finish_btn, finishing.finish_btn);
 }
+
+#[test]
+fn modal_dialog_paint_guard_prevents_winit_paint_spin_and_timer_starvation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_INTERNALPAINT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, KillTimer, PeekMessageW,
+        RegisterClassW, SetTimer, ShowWindow, TranslateMessage, MSG, PM_REMOVE, SW_SHOWNOACTIVATE,
+        WINDOW_EX_STYLE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    };
+
+    static UNDERLYING_PAINT_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static TIMER_CALLS: AtomicUsize = AtomicUsize::new(0);
+    UNDERLYING_PAINT_CALLS.store(0, Ordering::SeqCst);
+    TIMER_CALLS.store(0, Ordering::SeqCst);
+
+    unsafe extern "system" fn winit_like_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_PAINT => {
+                // Replicates winit 0.30's WM_PAINT when should_buffer() is true:
+                // DefWindowProcW validates the update region, then winit calls
+                // RedrawWindow(RDW_INTERNALPAINT), causing an infinite WM_PAINT loop.
+                UNDERLYING_PAINT_CALLS.fetch_add(1, Ordering::SeqCst);
+                let res = DefWindowProcW(hwnd, msg, wparam, lparam);
+                let _ = RedrawWindow(Some(hwnd), None, None, RDW_INTERNALPAINT);
+                res
+            }
+            WM_TIMER => {
+                TIMER_CALLS.fetch_add(1, Ordering::SeqCst);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    let class_name: Vec<u16> = "HybridModalPaintGuardTest\0".encode_utf16().collect();
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(winit_like_wndproc),
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+        ..Default::default()
+    };
+    unsafe {
+        RegisterClassW(&wc);
+    }
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(class_name.as_ptr()),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            320,
+            240,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("CreateWindowExW")
+    };
+
+    let _subclass = WindowSubclass::install(hwnd, ThemeMode::Dark).expect("install subclass");
+
+    // Make the window visible so Win32 actually synthesizes WM_PAINT for RDW_INTERNALPAINT,
+    // then arm a short timer (as IFileOpenDialog / SHELLDLL_DefView does).
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = RedrawWindow(Some(hwnd), None, None, RDW_INTERNALPAINT);
+        let _ = SetTimer(Some(hwnd), 1, 15, None);
+    }
+
+    {
+        let _guard = hybrid_win32_shell::ModalDialogPaintGuard::enter(Some(hwnd));
+        assert!(hybrid_win32_shell::is_modal_dialog_active());
+
+        // Trigger another paint while modal guard is active.
+        unsafe {
+            let _ = RedrawWindow(Some(hwnd), None, None, RDW_INTERNALPAINT);
+        }
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        let mut msg = MSG::default();
+        let mut pumped = 0usize;
+        while std::time::Instant::now() < deadline && TIMER_CALLS.load(Ordering::SeqCst) == 0 {
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                    pumped += 1;
+                    assert!(
+                        pumped < 500,
+                        "message loop spun on WM_PAINT while ModalDialogPaintGuard was active"
+                    );
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        assert_eq!(
+            UNDERLYING_PAINT_CALLS.load(Ordering::SeqCst),
+            0,
+            "subclass must not forward WM_PAINT to winit while modal dialog is open"
+        );
+        assert!(
+            TIMER_CALLS.load(Ordering::SeqCst) >= 1,
+            "WM_TIMER must not be starved while modal dialog is open"
+        );
+    }
+
+    assert!(!hybrid_win32_shell::is_modal_dialog_active());
+
+    // After dropping the guard, RDW_INTERNALPAINT should deliver WM_PAINT normally.
+    unsafe {
+        let _ = KillTimer(Some(hwnd), 1);
+        let mut msg = MSG::default();
+        for _ in 0..16 {
+            if !PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {
+                break;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            if UNDERLYING_PAINT_CALLS.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+        }
+        let _ = DestroyWindow(hwnd);
+    }
+
+    assert!(
+        UNDERLYING_PAINT_CALLS.load(Ordering::SeqCst) >= 1,
+        "dropping ModalDialogPaintGuard must trigger a fresh WM_PAINT"
+    );
+}

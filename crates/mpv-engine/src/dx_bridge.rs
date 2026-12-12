@@ -231,6 +231,7 @@ pub struct ImportedVideoFrame {
     pub generation: u64,
     pub buffer_index: usize,
     pub fence_value: u64,
+    pub fence_epoch: u64,
 }
 
 #[derive(Default)]
@@ -256,6 +257,13 @@ struct RetiredSlot {
     generation: u64,
     index: usize,
     wgpu_done_fence: u64,
+    consume_fence: Option<ID3D12Fence>,
+}
+
+impl Drop for RetiredSlot {
+    fn drop(&mut self) {
+        cleanup_retired_slot_raw(self);
+    }
 }
 
 struct BridgeWakeEvent(isize);
@@ -318,6 +326,7 @@ struct SharedState {
     d3d12_consume_fence: Option<ID3D12Fence>,
     produce_fence_value: u64,
     consume_fence_value: u64,
+    fence_epoch: u64,
 }
 
 impl Default for SharedState {
@@ -340,6 +349,7 @@ impl Default for SharedState {
             d3d12_consume_fence: None,
             produce_fence_value: 0,
             consume_fence_value: 0,
+            fence_epoch: 0,
         }
     }
 }
@@ -594,7 +604,7 @@ impl DxBridge {
         };
 
         if let Some(d3d12_fence) = st.d3d12_produce_fence.clone() {
-            if is_new && frame.fence_value > 0 {
+            if is_new && frame.fence_value > 0 && frame.fence_epoch == st.fence_epoch {
                 unsafe {
                     if let Some(hal_queue) = self.wgpu_queue.as_hal::<wgpu_hal::api::Dx12>() {
                         hal_queue.add_wait_fence(d3d12_fence, frame.fence_value);
@@ -621,6 +631,7 @@ impl DxBridge {
                 for r in &mut st.retired {
                     if r.generation == frame.generation && r.index == frame.buffer_index {
                         r.wgpu_done_fence = done_val;
+                        r.consume_fence = Some(d3d12_fence.clone());
                     }
                 }
             }
@@ -986,6 +997,7 @@ impl RenderThreadContext {
                     st.d3d12_consume_fence = Some(consume_d3d12);
                     st.produce_fence_value = 0;
                     st.consume_fence_value = 0;
+                    st.fence_epoch = st.fence_epoch.saturating_add(1);
                 }
 
                 this.d3d11_device = Some(dev5);
@@ -1061,6 +1073,7 @@ impl RenderThreadContext {
             let (lock, _) = &*self.shared;
             let mut st = lock_unpoisoned(lock);
             let old_gen = st.generation;
+            let consume_fence = st.d3d12_consume_fence.clone();
             for i in 0..NUM_BUFFERS {
                 let mut slot = std::mem::take(&mut st.slots[i]);
                 Self::cleanup_slot(
@@ -1068,6 +1081,7 @@ impl RenderThreadContext {
                     i,
                     old_gen,
                     true,
+                    consume_fence.as_ref(),
                     &mut st.retired,
                     self.procs.as_ref(),
                     gl_hdev,
@@ -1075,6 +1089,7 @@ impl RenderThreadContext {
                     self.hglrc,
                 );
             }
+            drain_completed_retired(&mut st);
             st.buffers_allocated = false;
             st.latest_frame = None;
             st.generation = st.generation.wrapping_add(1);
@@ -1180,6 +1195,7 @@ impl RenderThreadContext {
                     i,
                     0,
                     false,
+                    None,
                     &mut dummy_retired,
                     procs,
                     gl_hdev,
@@ -1426,6 +1442,7 @@ impl RenderThreadContext {
         index: usize,
         generation: u64,
         defer_if_in_use: bool,
+        consume_fence: Option<&ID3D12Fence>,
         retired: &mut VecDeque<RetiredSlot>,
         procs: Option<&GlProcs>,
         gl_hdev: HANDLE,
@@ -1476,12 +1493,8 @@ impl RenderThreadContext {
                 generation,
                 index,
                 wgpu_done_fence: slot.wgpu_done_fence,
+                consume_fence: consume_fence.cloned(),
             });
-            while retired.len() > 16 {
-                if let Some(mut old) = retired.pop_front() {
-                    Self::cleanup_retired_slot(&mut old);
-                }
-            }
         } else {
             slot.wgpu_view = None;
             slot.wgpu_texture = None;
@@ -1506,6 +1519,7 @@ impl RenderThreadContext {
             let (lock, _) = &*self.shared;
             let mut st = lock_unpoisoned(lock);
             let gen = st.generation;
+            let consume_fence = st.d3d12_consume_fence.clone();
             for i in 0..NUM_BUFFERS {
                 let mut slot = std::mem::take(&mut st.slots[i]);
                 Self::cleanup_slot(
@@ -1513,6 +1527,7 @@ impl RenderThreadContext {
                     i,
                     gen,
                     !force_all_retired,
+                    consume_fence.as_ref(),
                     &mut st.retired,
                     self.procs.as_ref(),
                     gl_hdev,
@@ -1524,6 +1539,8 @@ impl RenderThreadContext {
                 while let Some(mut rb) = st.retired.pop_front() {
                     Self::cleanup_retired_slot(&mut rb);
                 }
+            } else {
+                drain_completed_retired(&mut st);
             }
             st.buffers_allocated = false;
             st.d3d12_produce_fence = None;
@@ -1935,6 +1952,7 @@ impl RenderThreadContext {
             }
 
             let mut signaled_val = 0u64;
+            let mut signal_failed = false;
             if let (Some(ctx4), Some(produce_fence), Some(dst), Some(src)) = (
                 &self.d3d11_context,
                 &self.d3d11_produce_fence,
@@ -1945,15 +1963,30 @@ impl RenderThreadContext {
                     // Slot selection above already verified consume_fence.GetCompletedValue() >= wgpu_done,
                     // so DX12 has finished reading this slot and D3D11 never stalls behind an unsubmitted DX12 fence.
                     ctx4.CopyResource(dst, src);
-                    {
+                    let next_val = {
                         let (lock, _) = &*self.shared;
-                        let mut st = lock_unpoisoned(lock);
-                        st.produce_fence_value = st.produce_fence_value.saturating_add(1);
-                        signaled_val = st.produce_fence_value;
+                        lock_unpoisoned(lock).produce_fence_value.saturating_add(1)
+                    };
+                    match ctx4.Signal(produce_fence, next_val) {
+                        Ok(()) => {
+                            let (lock, _) = &*self.shared;
+                            let mut st = lock_unpoisoned(lock);
+                            st.produce_fence_value = next_val;
+                            signaled_val = next_val;
+                            ctx4.Flush();
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[mpv-dx-bridge] ID3D11DeviceContext4::Signal failed ({e}); aborting frame and recovering device"
+                            );
+                            signal_failed = true;
+                        }
                     }
-                    let _ = ctx4.Signal(produce_fence, signaled_val);
-                    ctx4.Flush();
                 }
+            }
+            if signal_failed {
+                let _ = self.recover_device();
+                continue;
             }
 
             let published = {
@@ -1972,6 +2005,7 @@ impl RenderThreadContext {
                         generation,
                         buffer_index: idx,
                         fence_value: signaled_val,
+                        fence_epoch: st.fence_epoch,
                     };
                     // Release an older unconsumed `latest_frame` slot if different from retained
                     if let Some(prev_unconsumed) = st.latest_frame.replace(frame.clone()) {
@@ -2043,6 +2077,12 @@ impl RenderThreadContext {
     }
 }
 
+impl Drop for RenderThreadContext {
+    fn drop(&mut self) {
+        self.teardown();
+    }
+}
+
 fn cleanup_retired_slot_raw(rb: &mut RetiredSlot) {
     rb.wgpu_view = None;
     rb.wgpu_texture = None;
@@ -2053,13 +2093,14 @@ fn cleanup_retired_slot_raw(rb: &mut RetiredSlot) {
         rb.nt_handle = 0;
     }
     rb.d3d_shared_texture = None;
+    rb.consume_fence = None;
 }
 
 fn drain_completed_retired(st: &mut SharedState) {
     if st.retired.is_empty() {
         return;
     }
-    let completed = st
+    let fallback_completed = st
         .d3d12_consume_fence
         .as_ref()
         .map(|f| unsafe { f.GetCompletedValue() })
@@ -2077,6 +2118,11 @@ fn drain_completed_retired(st: &mut SharedState) {
     while let Some(mut slot) = st.retired.pop_front() {
         let slot_id = (slot.generation, slot.index);
         let pinned = retained_ref == Some(slot_id) || latest_ref == Some(slot_id);
+        let completed = slot
+            .consume_fence
+            .as_ref()
+            .map(|f| unsafe { f.GetCompletedValue() })
+            .unwrap_or(fallback_completed);
         if !pinned && completed >= slot.wgpu_done_fence {
             cleanup_retired_slot_raw(&mut slot);
         } else {

@@ -80,6 +80,9 @@ pub fn resolve_existing_local_file(file_path: &str) -> Option<PathBuf> {
     }
     let path = PathBuf::from(&source);
     let resolved = fs::canonicalize(&path).unwrap_or(path);
+    if is_unc_or_network_path(&resolved.to_string_lossy()) {
+        return None;
+    }
     let meta = fs::metadata(&resolved).ok()?;
     if !meta.is_file() || !is_media_extension(&resolved) {
         return None;
@@ -259,6 +262,30 @@ mod win32_job {
 }
 
 pub use win32_job::ProcessTreeJob;
+
+pub(crate) async fn run_command_with_job_timeout(
+    cmd: &mut Command,
+    timeout_dur: Duration,
+) -> Result<std::io::Result<std::process::Output>, tokio::time::error::Elapsed> {
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return Ok(Err(e)),
+    };
+    let job = ProcessTreeJob::new();
+    #[cfg(windows)]
+    if let (Some(ref j), Some(raw)) = (&job, child.raw_handle()) {
+        unsafe {
+            let _ = j.assign_process(raw as windows_sys::Win32::Foundation::HANDLE);
+        }
+    }
+    let res = tokio::time::timeout(timeout_dur, child.wait_with_output()).await;
+    if res.is_err() {
+        if let Some(ref j) = job {
+            j.terminate_tree();
+        }
+    }
+    res
+}
 
 pub async fn clip_media_segment(request: ClipRequest) -> Result<ClipResult, ClipError> {
     let target_path =

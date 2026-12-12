@@ -11,8 +11,11 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+static THUMB_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 use sha1::{Digest, Sha1};
 use tokio::sync::{oneshot, Mutex};
@@ -85,6 +88,7 @@ struct QueueState {
 struct WorkerInner {
     api: Arc<MpvApi>,
     preview_dir: PathBuf,
+    shutdown: AtomicBool,
     client: Mutex<Option<Arc<MpvClient>>>,
     loaded_path: Mutex<Option<String>>,
     cache: Mutex<ThumbnailCache>,
@@ -98,14 +102,18 @@ pub struct SeekThumbnailer {
 
 impl SeekThumbnailer {
     pub fn new(api: Arc<MpvApi>) -> Result<Self> {
-        let preview_dir =
-            std::env::temp_dir().join(format!("hybrid-player-thumbs-{}", std::process::id()));
+        let seq = THUMB_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let preview_dir = std::env::temp_dir().join(format!(
+            "hybrid-player-thumbs-{}-{seq}",
+            std::process::id()
+        ));
         fs::create_dir_all(&preview_dir)?;
 
         Ok(Self {
             inner: Arc::new(WorkerInner {
                 api,
                 preview_dir,
+                shutdown: AtomicBool::new(false),
                 client: Mutex::new(None),
                 loaded_path: Mutex::new(None),
                 cache: Mutex::new(ThumbnailCache::new()),
@@ -238,6 +246,15 @@ impl SeekThumbnailer {
     async fn process_loop(inner: Arc<WorkerInner>, first: PendingRequest) {
         let mut current = Some(first);
         while let Some(req) = current {
+            if inner.shutdown.load(Ordering::Acquire) {
+                let _ = req.tx.send(None);
+                let mut q = inner.queue.lock().await;
+                if let Some(pending) = q.next_pending.take() {
+                    let _ = pending.tx.send(None);
+                }
+                q.in_flight = false;
+                break;
+            }
             let res = tokio::time::timeout(
                 THUMB_CAPTURE_TIMEOUT,
                 Self::execute_capture(&inner, &req.media_path, req.rounded_time, &req.cache_key),
@@ -246,6 +263,23 @@ impl SeekThumbnailer {
             .unwrap_or(None);
 
             let _ = req.tx.send(res);
+
+            if inner.shutdown.load(Ordering::Acquire) {
+                if let Some(c) = inner.client.lock().await.take() {
+                    let _ = tokio::task::spawn_blocking(move || c.shutdown()).await;
+                }
+                let mut q = inner.queue.lock().await;
+                if let Some(pending) = q.next_pending.take() {
+                    let _ = pending.tx.send(None);
+                }
+                q.in_flight = false;
+                let dir = inner.preview_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = fs::remove_dir_all(&dir);
+                })
+                .await;
+                break;
+            }
 
             let mut q = inner.queue.lock().await;
             if let Some(next) = q.next_pending.take() {
@@ -258,11 +292,28 @@ impl SeekThumbnailer {
     }
 
     async fn ensure_client(inner: &WorkerInner) -> Option<Arc<MpvClient>> {
+        if inner.shutdown.load(Ordering::Acquire) {
+            return None;
+        }
         let mut guard = inner.client.lock().await;
+        if inner.shutdown.load(Ordering::Acquire) {
+            return None;
+        }
         if let Some(existing) = guard.as_ref() {
             return Some(existing.clone());
         }
-        let client = MpvClient::new_headless(inner.api.clone(), &inner.preview_dir).ok()?;
+        let api = inner.api.clone();
+        let preview_dir = inner.preview_dir.clone();
+        let client = tokio::task::spawn_blocking(move || {
+            MpvClient::new_headless(api, &preview_dir).ok()
+        })
+        .await
+        .ok()
+        .flatten()?;
+        if inner.shutdown.load(Ordering::Acquire) {
+            let _ = tokio::task::spawn_blocking(move || client.shutdown()).await;
+            return None;
+        }
         *guard = Some(client.clone());
         Some(client)
     }
@@ -273,6 +324,9 @@ impl SeekThumbnailer {
         rounded: f64,
         cache_key: &str,
     ) -> Option<ThumbnailPayload> {
+        if inner.shutdown.load(Ordering::Acquire) {
+            return None;
+        }
         if let Some(hit) = inner.cache.lock().await.get(cache_key) {
             return Some(hit);
         }
@@ -294,8 +348,13 @@ impl SeekThumbnailer {
                 matches!(ev, MpvEvent::FileLoaded)
             })
             .await;
-            let _ = client.pause();
+            let pause_client = client.clone();
+            let _ = tokio::task::spawn_blocking(move || pause_client.pause()).await;
             *inner.loaded_path.lock().await = Some(media_path.to_owned());
+        }
+
+        if inner.shutdown.load(Ordering::Acquire) {
+            return None;
         }
 
         // Seek with `absolute` and wait up to 400ms for playback-restart (fallback 80ms)
@@ -313,40 +372,64 @@ impl SeekThumbnailer {
             }
         }
 
+        if inner.shutdown.load(Ordering::Acquire) {
+            return None;
+        }
+
         let (_, sha1_hex) = Self::cache_key_and_sha1(media_path, rounded);
         let thumb_path = inner.preview_dir.join(format!("{sha1_hex}.jpg"));
 
-        if thumb_path.exists()
-            && fs::metadata(&thumb_path)
-                .map(|m| m.len() == 0)
-                .unwrap_or(true)
-        {
-            let _ = fs::remove_file(&thumb_path);
-        }
+        let needs_capture = {
+            let p = thumb_path.clone();
+            tokio::task::spawn_blocking(move || {
+                if p.exists()
+                    && fs::metadata(&p).map(|m| m.len() == 0).unwrap_or(true)
+                {
+                    let _ = fs::remove_file(&p);
+                }
+                !p.exists()
+            })
+            .await
+            .unwrap_or(true)
+        };
 
-        if !thumb_path.exists() {
+        if needs_capture {
             let path_str = thumb_path.to_string_lossy().into_owned();
             let _ = client
                 .command_async(&["screenshot-to-file", &path_str, "video"])
                 .await;
             for _ in 0..15 {
-                if fs::metadata(&thumb_path)
-                    .map(|m| m.len() > 0)
-                    .unwrap_or(false)
-                {
+                let p = thumb_path.clone();
+                let ready = tokio::task::spawn_blocking(move || {
+                    fs::metadata(&p).map(|m| m.len() > 0).unwrap_or(false)
+                })
+                .await
+                .unwrap_or(false);
+                if ready {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
 
-        let len = fs::metadata(&thumb_path).map(|m| m.len()).unwrap_or(0);
-        if len == 0 {
-            return None;
-        }
+        let p = thumb_path.clone();
+        let jpeg_bytes = tokio::task::spawn_blocking(move || {
+            let len = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            if len == 0 {
+                return None;
+            }
+            let bytes = fs::read(&p).ok()?;
+            if bytes.is_empty() {
+                None
+            } else {
+                Some(bytes)
+            }
+        })
+        .await
+        .ok()
+        .flatten()?;
 
-        let jpeg_bytes = fs::read(&thumb_path).ok()?;
-        if jpeg_bytes.is_empty() {
+        if inner.shutdown.load(Ordering::Acquire) {
             return None;
         }
 
@@ -367,6 +450,7 @@ impl SeekThumbnailer {
 
 impl Drop for SeekThumbnailer {
     fn drop(&mut self) {
+        self.inner.shutdown.store(true, Ordering::SeqCst);
         if let Ok(mut guard) = self.inner.client.try_lock() {
             if let Some(c) = guard.take() {
                 c.shutdown();

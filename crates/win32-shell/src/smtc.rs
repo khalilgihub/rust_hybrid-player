@@ -216,12 +216,7 @@ impl SmtcController {
         if let Some(thumb) = &meta.thumbnail_path {
             let p = Path::new(thumb);
             if p.exists() {
-                let normalized = p.to_string_lossy().replace('\\', "/");
-                let uri_str = if normalized.starts_with("file:///") {
-                    normalized
-                } else {
-                    format!("file:///{normalized}")
-                };
+                let uri_str = local_path_to_file_uri(p);
                 if let Ok(uri) = Uri::CreateUri(&HSTRING::from(uri_str)) {
                     if let Ok(stream_ref) = RandomAccessStreamReference::CreateFromUri(&uri) {
                         let _ = updater.SetThumbnail(&stream_ref);
@@ -274,5 +269,47 @@ impl Drop for SmtcController {
     fn drop(&mut self) {
         let _ = self.controls.RemoveButtonPressed(self.button_token);
         let _ = self.controls.SetIsEnabled(false);
+    }
+}
+
+/// Converts a local filesystem path into a properly percent-encoded `file:///` URI
+/// safe for `Windows.Foundation.Uri::CreateUri` (handling `#`, `%`, `?`, spaces, and UTF-8).
+pub fn local_path_to_file_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    if raw.starts_with("file:///") {
+        return raw;
+    }
+    let stripped = raw.strip_prefix("//?/").unwrap_or(&raw);
+    let mut out = String::with_capacity(stripped.len() + 16);
+    out.push_str("file:///");
+    let bytes = stripped.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Preserve Windows drive colon (e.g. `C:`) and unreserved/path characters
+        let is_drive_colon = i == 1 && b == b':' && bytes[0].is_ascii_alphabetic();
+        if b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/')
+            || is_drive_colon
+        {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+        i += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::local_path_to_file_uri;
+    use std::path::Path;
+
+    #[test]
+    fn percent_encodes_special_chars_in_file_uri() {
+        let uri = local_path_to_file_uri(Path::new(r"C:\My Videos\100% #1?clip.jpg"));
+        assert_eq!(uri, "file:///C:/My%20Videos/100%25%20%231%3Fclip.jpg");
     }
 }

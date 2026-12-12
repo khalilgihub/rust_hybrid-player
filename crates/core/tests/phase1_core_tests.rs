@@ -10,9 +10,10 @@ use hybrid_core::equalizer::{
     build_mpv_af_value, generate_filter_string, EqualizerPreset, EqualizerState, EQ_BAND_COUNT,
 };
 use hybrid_core::media_scanner::{
-    is_media_extension, natural_cmp, resolve_screenshot_subfolder, sanitize_windows_name,
-    scan_folder_for_media, strip_bracket_tags, MediaScanError, FOLDER_SCAN_MAX_FILES,
-    MEDIA_EXTENSIONS,
+    is_cloud_placeholder_reparse_tag, is_disallowed_windows_reparse_tag, is_media_extension,
+    natural_cmp, resolve_screenshot_subfolder, sanitize_windows_name, scan_folder_for_media,
+    strip_bracket_tags, MediaScanError, FOLDER_SCAN_MAX_FILES, IO_REPARSE_TAG_MOUNT_POINT,
+    IO_REPARSE_TAG_SYMLINK, MEDIA_EXTENSIONS,
 };
 use hybrid_core::playlist::{NavigationAction, PlaylistItem, PlaylistState, RepeatMode};
 use hybrid_core::shortcuts::{
@@ -781,4 +782,115 @@ fn youtube_resume_history_and_memory_keys_canonicalized() {
 
     assert!(db.clear_resume_position(short_url));
     assert_eq!(db.get_resume_position(watch_base), 0.0);
+}
+
+#[test]
+fn non_ascii_paths_straddling_byte_seven_do_not_panic_in_db() {
+    use hybrid_core::db::normalize_youtube_watch_key;
+
+    // `C:\動画\a.mp4`: byte 7 lands inside the 3-byte UTF-8 sequence for '画'
+    let path = r"C:\動画\a.mp4";
+    assert!(!path.is_char_boundary(7));
+    assert_eq!(normalize_youtube_watch_key(path), None);
+
+    let mut db = Database::default();
+    assert!(db.save_resume_position(path, 42.0));
+    assert_eq!(db.get_resume_position(path), 42.0);
+    assert!(db.add_history(path, None, 100.0));
+    assert_eq!(db.history[0].path, path);
+}
+
+#[test]
+fn bounded_memory_map_preserves_lru_order_across_save_and_reload() {
+    let dir = TempDirGuard::new("hybrid-db-lru-order");
+    let db_path = dir.path().join("hybrid-player-db.json");
+
+    let mut db = Database::default();
+    // Insert in non-alphabetical order so lexicographical sorting would reorder them
+    let keys = ["z_oldest.mp4", "a_middle.mp4", "m_newest.mp4"];
+    for (idx, k) in keys.iter().enumerate() {
+        db.save_resume_position(k, (idx as f64 + 1.0) * 10.0);
+    }
+    save_database_atomic(&db, &db_path).unwrap();
+
+    let reloaded = load_database(&db_path).db;
+    let reloaded_keys: Vec<&str> = reloaded.resume_positions.iter().map(|(k, _)| k).collect();
+    assert_eq!(reloaded_keys, keys);
+}
+
+#[cfg(windows)]
+#[test]
+fn media_scanner_rejects_windows_ntfs_directory_junction() {
+    let dir = TempDirGuard::new("hybrid-junction-test");
+    let target = dir.path().join("target_media");
+    let scan_root = dir.path().join("scan_root");
+    fs::create_dir_all(&target).unwrap();
+    fs::create_dir_all(&scan_root).unwrap();
+    fs::write(target.join("hidden.mp4"), b"dummy").unwrap();
+    fs::write(scan_root.join("visible.mp4"), b"dummy").unwrap();
+
+    let junction = scan_root.join("linked_dir");
+    let status = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            &junction.to_string_lossy(),
+            &target.to_string_lossy(),
+        ])
+        .status()
+        .expect("spawn mklink /J");
+    assert!(status.success(), "mklink /J must succeed in temp dir");
+
+    // Direct scan on junction root must be rejected (not followed)
+    assert!(
+        matches!(
+            scan_folder_for_media(&junction),
+            Err(MediaScanError::InvalidRoot(_))
+        ),
+        "NTFS junction root must be rejected"
+    );
+
+    // Parent scan must skip the NTFS junction child and only yield `visible.mp4`
+    let stats = scan_folder_for_media(&scan_root).unwrap();
+    assert_eq!(stats.files.len(), 1);
+    assert!(stats.files[0].ends_with("visible.mp4"));
+
+    // Clean up junction cleanly before TempDirGuard drops
+    let _ = fs::remove_dir(&junction);
+}
+
+#[test]
+fn media_scanner_classifies_windows_reparse_tags_for_onedrive_and_junctions() {
+    // NTFS junctions, symlinks, other name surrogates, DFS/NFS network links, and zero/unknown must be rejected
+    assert!(is_disallowed_windows_reparse_tag(IO_REPARSE_TAG_MOUNT_POINT));
+    assert!(is_disallowed_windows_reparse_tag(IO_REPARSE_TAG_SYMLINK));
+    assert!(is_disallowed_windows_reparse_tag(0xA000_001D)); // IO_REPARSE_TAG_LX_SYMLINK
+    assert!(is_disallowed_windows_reparse_tag(0x2000_1234)); // custom name surrogate
+    assert!(is_disallowed_windows_reparse_tag(0x8000_000A)); // IO_REPARSE_TAG_DFS
+    assert!(is_disallowed_windows_reparse_tag(0x8000_0012)); // IO_REPARSE_TAG_DFSR
+    assert!(is_disallowed_windows_reparse_tag(0x8000_0014)); // IO_REPARSE_TAG_NFS
+    assert!(is_disallowed_windows_reparse_tag(0));
+
+    // Name-surrogate bit combined with cloud low bits must NOT be misclassified as a safe cloud placeholder
+    assert!(!is_cloud_placeholder_reparse_tag(0xB000_001A));
+    assert!(is_disallowed_windows_reparse_tag(0xB000_001A));
+
+    // All 16 OneDrive Files On-Demand cloud placeholder tags (IO_REPARSE_TAG_CLOUD..CLOUD_F) must be allowed
+    for variant in 0u32..=0xF {
+        let tag = 0x9000_001A | (variant << 12);
+        assert!(
+            is_cloud_placeholder_reparse_tag(tag),
+            "expected cloud placeholder tag for 0x{tag:08X}"
+        );
+        assert!(
+            !is_disallowed_windows_reparse_tag(tag),
+            "OneDrive cloud placeholder tag 0x{tag:08X} must not be rejected"
+        );
+    }
+
+    // Benign non-surrogate storage filters (WOF CompactOS / NTFS Dedup) must also remain allowed
+    assert!(!is_cloud_placeholder_reparse_tag(0x8000_0017));
+    assert!(!is_disallowed_windows_reparse_tag(0x8000_0017)); // IO_REPARSE_TAG_WOF
+    assert!(!is_disallowed_windows_reparse_tag(0x8000_0013)); // IO_REPARSE_TAG_DEDUP
 }

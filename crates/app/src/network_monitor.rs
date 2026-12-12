@@ -61,19 +61,28 @@ pub fn has_online_network_adapter() -> bool {
                         break;
                     }
                     let family = (*socket.lpSockaddr).sa_family;
-                    let loopback = if family == AF_INET {
+                    let is_routable = if family == AF_INET {
                         let addr = &*(socket.lpSockaddr
                             as *const windows::Win32::Networking::WinSock::SOCKADDR_IN);
                         let octets = addr.sin_addr.S_un.S_addr.to_ne_bytes();
-                        octets[0] == 127
+                        // Exclude loopback (127.0.0.0/8), unspecified (0.0.0.0/8), and APIPA link-local (169.254.0.0/16)
+                        octets[0] != 127
+                            && octets[0] != 0
+                            && !(octets[0] == 169 && octets[1] == 254)
                     } else if family == AF_INET6 {
                         let addr = &*(socket.lpSockaddr
                             as *const windows::Win32::Networking::WinSock::SOCKADDR_IN6);
-                        addr.sin6_addr.u.Byte == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+                        let bytes = addr.sin6_addr.u.Byte;
+                        let is_loopback =
+                            bytes == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+                        let is_unspecified = bytes == [0; 16];
+                        // Exclude fe80::/10 link-local addresses
+                        let is_link_local = bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80;
+                        !is_loopback && !is_unspecified && !is_link_local
                     } else {
                         false
                     };
-                    if !loopback {
+                    if is_routable {
                         return true;
                     }
                     address = unicast.Next;
@@ -90,10 +99,13 @@ pub fn has_online_network_adapter() -> bool {
     true
 }
 
-/// Starts a blocking address-list listener. Each notification is only a hint: the application
-/// checks whether at least one non-loopback address is present before changing playback state.
+/// Starts a blocking address-list listener with an optional wake callback (e.g. `EventLoopProxy`).
+/// Each notification is only a hint: the application checks whether at least one routable address
+/// is present before changing playback state.
 #[cfg(windows)]
-pub fn spawn_network_change_listener() -> mpsc::Receiver<()> {
+pub fn spawn_network_change_listener_with_wake(
+    on_wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+) -> mpsc::Receiver<()> {
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("hybrid-network-monitor".to_string())
@@ -105,9 +117,24 @@ pub fn spawn_network_change_listener() -> mpsc::Receiver<()> {
             if tx.send(()).is_err() {
                 break;
             }
+            if let Some(ref wake) = on_wake {
+                wake();
+            }
         })
         .ok();
     rx
+}
+
+#[cfg(windows)]
+pub fn spawn_network_change_listener() -> mpsc::Receiver<()> {
+    spawn_network_change_listener_with_wake(None)
+}
+
+#[cfg(not(windows))]
+pub fn spawn_network_change_listener_with_wake(
+    _on_wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+) -> std::sync::mpsc::Receiver<()> {
+    std::sync::mpsc::channel().1
 }
 
 #[cfg(not(windows))]

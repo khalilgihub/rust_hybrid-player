@@ -890,7 +890,7 @@ async fn extract_cookies_from_profile_internal(
     .await;
 
     if let Some(pid) = guard.0.take() {
-        kill_process_tree(pid);
+        let _ = tokio::task::spawn_blocking(move || kill_process_tree(pid)).await;
     }
     let _ = child.wait().await;
     let _ = fs::remove_file(&port_file);
@@ -967,6 +967,34 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+struct TempPathGuard {
+    path: PathBuf,
+    is_dir: bool,
+}
+
+impl TempPathGuard {
+    fn dir(path: PathBuf) -> Self {
+        Self { path, is_dir: true }
+    }
+
+    fn file(path: PathBuf) -> Self {
+        Self {
+            path,
+            is_dir: false,
+        }
+    }
+}
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if self.is_dir {
+            let _ = fs::remove_dir_all(&self.path);
+        } else {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 pub async fn import_chromium_cookies_via_cdp(
     install: &ChromiumInstall,
 ) -> Result<Vec<NetscapeCookie>, (String, bool)> {
@@ -980,6 +1008,7 @@ pub async fn import_chromium_cookies_via_cdp(
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&tmp_root);
+    let _tmp_guard = TempPathGuard::dir(tmp_root.clone());
     let tmp_user_data = tmp_root.join("User Data");
     fs::create_dir_all(&tmp_user_data).map_err(|e| (e.to_string(), false))?;
 
@@ -998,7 +1027,6 @@ pub async fn import_chromium_cookies_via_cdp(
     .await
     {
         let locked = is_lock_error(&err);
-        let _ = fs::remove_dir_all(&tmp_root);
         return Err((
             if locked {
                 format!(
@@ -1017,7 +1045,6 @@ pub async fn import_chromium_cookies_via_cdp(
         copy_with_retry(|| copy_dir_recursive(&network_src, &network_dst), 5, 600).await
     {
         let locked = is_lock_error(&err);
-        let _ = fs::remove_dir_all(&tmp_root);
         return Err((
             if locked {
                 format!(
@@ -1038,7 +1065,6 @@ pub async fn import_chromium_cookies_via_cdp(
         Some(&profile_name),
     )
     .await;
-    let _ = fs::remove_dir_all(&tmp_root);
     extracted.map_err(|e| (e.to_string(), false))
 }
 
@@ -1121,6 +1147,7 @@ pub async fn import_cookies_from_ytdlp_candidates(
     let dest = get_cookie_file_path(user_data_dir);
     let mut attempts = Vec::new();
     let staging = staging_cookie_path(user_data_dir, "ytdlp");
+    let _staging_guard = TempPathGuard::file(staging.clone());
 
     for &browser in browsers {
         let _ = fs::remove_file(&staging);
@@ -1146,12 +1173,12 @@ pub async fn import_cookies_from_ytdlp_candidates(
             use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        // Dropping `output()`'s future on timeout must not orphan the child.
+        // Dropping `wait_with_output()`'s future on timeout must not orphan the child tree.
         cmd.kill_on_drop(true);
 
-        let out = tokio::time::timeout(
+        let out = crate::ffmpeg_clip::run_command_with_job_timeout(
+            &mut cmd,
             Duration::from_millis(BROWSER_IMPORT_TIMEOUT_MS),
-            cmd.output(),
         )
         .await;
 
@@ -1223,6 +1250,7 @@ pub async fn import_cookies_from_browser(
                 let text = build_netscape_cookie_file(&cookies);
                 if validate_authenticated_youtube_cookies(&text) {
                     let staging = staging_cookie_path(user_data_dir, browser.as_str());
+                    let _staging_guard = TempPathGuard::file(staging.clone());
                     if fs::write(&staging, &text).is_ok()
                         && atomic_replace_file(&staging, &dest).is_ok()
                     {
@@ -1233,7 +1261,6 @@ pub async fn import_cookies_from_browser(
                             error: None,
                         };
                     }
-                    let _ = fs::remove_file(&staging);
                 }
                 attempts.push(BrowserImportAttempt {
                     browser: browser.as_str().to_string(),
@@ -1421,7 +1448,7 @@ pub async fn run_option_a_sign_in_with_install(
                 j.terminate_tree();
             }
             if let Some(pid) = child.id() {
-                kill_process_tree(pid);
+                let _ = tokio::task::spawn_blocking(move || kill_process_tree(pid)).await;
             }
             let _ = child.wait().await;
             controller.set_state(CompanionAuthState::Cancelled);
@@ -1435,7 +1462,8 @@ pub async fn run_option_a_sign_in_with_install(
 
         if controller.is_finish_requested() {
             if let Some(pid) = child.id() {
-                close_process_gracefully(pid, 2_500);
+                let _ =
+                    tokio::task::spawn_blocking(move || close_process_gracefully(pid, 2_500)).await;
             }
             let _ = child.wait().await;
             break;

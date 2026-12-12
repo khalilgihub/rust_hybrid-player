@@ -433,15 +433,48 @@ pub struct MpvClient {
     user_agent: String,
 }
 
+struct RawMpvHandleGuard {
+    api: Arc<MpvApi>,
+    handle: *mut mpv_handle,
+}
+
+impl RawMpvHandleGuard {
+    fn new(api: Arc<MpvApi>, handle: *mut mpv_handle) -> Self {
+        Self { api, handle }
+    }
+
+    fn as_ptr(&self) -> *mut mpv_handle {
+        self.handle
+    }
+
+    fn into_raw(mut self) -> *mut mpv_handle {
+        let raw = self.handle;
+        self.handle = std::ptr::null_mut();
+        raw
+    }
+}
+
+impl Drop for RawMpvHandleGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                (self.api.destroy)(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
 impl MpvClient {
     /// Creates and initializes a `libmpv` instance with the exact startup options
     /// from `mpv-process.js:216-298` (or a headless configuration).
     pub fn new(api: Arc<MpvApi>, config: &MpvStartupConfig) -> Result<Arc<Self>> {
         let input_conf = TempInputConf::create()?;
-        let handle = unsafe { (api.create)() };
-        if handle.is_null() {
+        let raw_handle = unsafe { (api.create)() };
+        if raw_handle.is_null() {
             return Err(MpvError::CreateFailed);
         }
+        let handle_guard = RawMpvHandleGuard::new(api.clone(), raw_handle);
 
         if let Err(err) = fs::create_dir_all(&config.screenshot_dir) {
             // Non-fatal: mpv can still run, screenshots will attempt creation later
@@ -454,10 +487,11 @@ impl MpvClient {
         for (name, val) in config.build_option_pairs_with_input_conf(Some(input_conf.path())) {
             let c_name = to_cstring(&name)?;
             let c_val = to_cstring(&val)?;
-            let code = unsafe { (api.set_option_string)(handle, c_name.as_ptr(), c_val.as_ptr()) };
+            let code = unsafe {
+                (api.set_option_string)(handle_guard.as_ptr(), c_name.as_ptr(), c_val.as_ptr())
+            };
             if code < 0 {
                 let msg = api.error_message(code);
-                unsafe { (api.destroy)(handle) };
                 return Err(MpvError::Api {
                     code,
                     message: format!("set_option_string({name}={val}): {msg}"),
@@ -465,25 +499,25 @@ impl MpvClient {
             }
         }
 
-        let init_code = unsafe { (api.initialize)(handle) };
+        let init_code = unsafe { (api.initialize)(handle_guard.as_ptr()) };
         if init_code < 0 {
             let msg = api.error_message(init_code);
-            unsafe { (api.destroy)(handle) };
             return Err(MpvError::Api {
                 code: init_code,
                 message: format!("mpv_initialize failed: {msg}"),
             });
         }
 
-        Self::from_initialized_handle(api, handle, config, true, Some(input_conf))
+        Self::from_initialized_handle(api, handle_guard, config, true, Some(input_conf))
     }
 
     /// Creates a headless secondary `libmpv` instance (used by `SeekThumbnailer`).
     pub fn new_headless(api: Arc<MpvApi>, screenshot_dir: &Path) -> Result<Arc<Self>> {
-        let handle = unsafe { (api.create)() };
-        if handle.is_null() {
+        let raw_handle = unsafe { (api.create)() };
+        if raw_handle.is_null() {
             return Err(MpvError::CreateFailed);
         }
+        let handle_guard = RawMpvHandleGuard::new(api.clone(), raw_handle);
 
         let _ = fs::create_dir_all(screenshot_dir);
 
@@ -511,10 +545,11 @@ impl MpvClient {
         for (name, val) in opts {
             let c_name = to_cstring(name)?;
             let c_val = to_cstring(val)?;
-            let code = unsafe { (api.set_option_string)(handle, c_name.as_ptr(), c_val.as_ptr()) };
+            let code = unsafe {
+                (api.set_option_string)(handle_guard.as_ptr(), c_name.as_ptr(), c_val.as_ptr())
+            };
             if code < 0 {
                 let msg = api.error_message(code);
-                unsafe { (api.destroy)(handle) };
                 return Err(MpvError::Api {
                     code,
                     message: format!("headless set_option_string({name}={val}): {msg}"),
@@ -522,10 +557,9 @@ impl MpvClient {
             }
         }
 
-        let init_code = unsafe { (api.initialize)(handle) };
+        let init_code = unsafe { (api.initialize)(handle_guard.as_ptr()) };
         if init_code < 0 {
             let msg = api.error_message(init_code);
-            unsafe { (api.destroy)(handle) };
             return Err(MpvError::Api {
                 code: init_code,
                 message: format!("headless mpv_initialize failed: {msg}"),
@@ -537,17 +571,18 @@ impl MpvClient {
             screenshot_format: ScreenshotFormat::Jpg,
             ..Default::default()
         };
-        Self::from_initialized_handle(api, handle, &cfg, false, None)
+        Self::from_initialized_handle(api, handle_guard, &cfg, false, None)
     }
 
     fn from_initialized_handle(
         api: Arc<MpvApi>,
-        handle: *mut mpv_handle,
+        handle_guard: RawMpvHandleGuard,
         config: &MpvStartupConfig,
         observe_defaults: bool,
         input_conf: Option<TempInputConf>,
     ) -> Result<Arc<Self>> {
         let signal = WakeupSignal::new()?;
+        let handle = handle_guard.into_raw();
         let signal_raw = Arc::into_raw(signal.clone());
         let (events_tx, _) = broadcast::channel(512);
 

@@ -505,13 +505,109 @@ impl FrameBuilder {
         });
     }
 
+    fn intersect_rect(a: RectPx, b: RectPx) -> Option<RectPx> {
+        a.intersect(b)
+    }
+
     fn push_hit(&mut self, target: HitTarget, z_index: i32, rect: RectPx, cursor: CursorHint) {
         self.hit_regions.push(HitRegion {
             target,
             z_index,
             rect,
             cursor,
+            clip_rect: None,
         });
+    }
+
+    fn push_hit_clipped(
+        &mut self,
+        target: HitTarget,
+        z_index: i32,
+        rect: RectPx,
+        clip: RectPx,
+        cursor: CursorHint,
+    ) {
+        if Self::intersect_rect(rect, clip).is_some() {
+            self.hit_regions.push(HitRegion {
+                target,
+                z_index,
+                rect,
+                cursor,
+                clip_rect: Some(clip),
+            });
+        }
+    }
+
+    fn clip_hits_since(&mut self, hit_start: usize, clip: RectPx) {
+        let mut idx = hit_start;
+        while idx < self.hit_regions.len() {
+            let effective_clip = match self.hit_regions[idx].clip_rect {
+                Some(prev) => Self::intersect_rect(prev, clip),
+                None => Some(clip),
+            };
+            if let Some(eff_clip) = effective_clip {
+                if Self::intersect_rect(self.hit_regions[idx].rect, eff_clip).is_some() {
+                    self.hit_regions[idx].clip_rect = Some(eff_clip);
+                    idx += 1;
+                    continue;
+                }
+            }
+            self.hit_regions.remove(idx);
+        }
+    }
+
+    fn scroll_and_clip_subtree(
+        &mut self,
+        cp: FrameCheckpoint,
+        scroll_y: f32,
+        clip: RectPx,
+        panel_rect: RectPx,
+    ) {
+        // Stationary panel clips become `clip`; per-element child clips (e.g. track pill bounds)
+        // must shift by `-scroll_y` before intersecting with `clip` so scrolled text stays visible.
+        let clip_opt = |existing: Option<RectPx>| -> Option<RectPx> {
+            match existing {
+                Some(r) if r == panel_rect => Some(clip),
+                Some(mut r) => {
+                    r.y -= scroll_y;
+                    Self::intersect_rect(r, clip).or(Some(RectPx::new(clip.x, clip.y, 0.0, 0.0)))
+                }
+                None => Some(clip),
+            }
+        };
+        for slot in &mut self.shader_slots[cp.shader..] {
+            slot.rect.y -= scroll_y;
+            slot.clip_rect = clip_opt(slot.clip_rect);
+        }
+        for g in &mut self.glass_panels[cp.glass..] {
+            g.glass.y -= scroll_y;
+            g.clip_rect = clip_opt(g.clip_rect);
+        }
+        for s in &mut self.solid_rects[cp.solid..] {
+            s.rect.y -= scroll_y;
+            s.clip_rect = clip_opt(s.clip_rect);
+        }
+        for im in &mut self.image_slots[cp.img..] {
+            im.rect.y -= scroll_y;
+            im.clip_rect = clip_opt(im.clip_rect);
+        }
+        for q in &mut self.svg_quads[cp.svg..] {
+            q.rect.y -= scroll_y;
+            q.clip_rect = clip_opt(q.clip_rect);
+        }
+        for t in &mut self.text_runs[cp.text..] {
+            t.rect.y -= scroll_y;
+            t.clip_rect = clip_opt(t.clip_rect);
+        }
+        for h in &mut self.hit_regions[cp.hit..] {
+            h.rect.y -= scroll_y;
+            if let Some(ref mut hr_clip) = h.clip_rect {
+                if *hr_clip != panel_rect {
+                    hr_clip.y -= scroll_y;
+                }
+            }
+        }
+        self.clip_hits_since(cp.hit, clip);
     }
 }
 
@@ -689,16 +785,15 @@ pub fn build_ui_frame(state: &UiState) -> UiFrameOutput {
                     state.motion_profile,
                 );
                 b.apply_subtree_anim(tb_cp, main_w * 0.5, TITLEBAR_HEIGHT * 0.5, kf, false);
-                b.hit_regions.truncate(tb_cp.hit);
             }
         }
     }
 
     // 3. Welcome Screen (`z: 15`, hidden `.welcome-content` when BG Settings drawer open per `main.css:2983-2986`)
-    // Float playlist sidebar over welcome screen without shrinking `welcome-content` (`main.css:2405-2435`).
+    // Center welcome content in `main_w` (`w - playlist_w`) so `[Open Link]` is never occluded by the playlist drawer.
     if state.welcome_active && state.active_modal != Some(ModalId::BgSettings) {
         let welcome_cp = b.checkpoint();
-        build_welcome_screen(&mut b, state, &bp, &theme, w, h);
+        build_welcome_screen(&mut b, state, &bp, &theme, main_w, h);
         if state.anim.welcome_t < 0.999 {
             // Electron `.btn-primary/.btn-open-link/.welcome-recent` -> welcomeControlIn.
             let kf = evaluate_keyframe(
@@ -706,14 +801,15 @@ pub fn build_ui_frame(state: &UiState) -> UiFrameOutput {
                 state.anim.welcome_t,
                 state.motion_profile,
             );
-            b.apply_subtree_anim(welcome_cp, w * 0.5, h * 0.72, kf, false);
-            b.hit_regions.truncate(welcome_cp.hit);
+            b.apply_subtree_anim(welcome_cp, main_w * 0.5, h * 0.72, kf, false);
         }
     }
 
     // 3b. Audio-Only Mode stage (`player.js:422-432`, `app.js:2335-2353`)
     if !state.welcome_active && state.is_audio_only && !state.loading_visible {
-        let card_w = (main_w - 64.0).clamp(240.0, 420.0);
+        let card_w = (main_w - 64.0)
+            .clamp(120.0, 420.0)
+            .min((main_w - 16.0).max(80.0));
         let card_h = 188.0;
         let card_rect = RectPx::new(
             (main_w - card_w) * 0.5,
@@ -953,13 +1049,7 @@ pub fn build_ui_frame(state: &UiState) -> UiFrameOutput {
 
 /// Returns the highest-z-index `HitRegion` containing `(x, y)` (top-most modal/overlay wins).
 pub fn hit_test_frame(frame: &UiFrameOutput, x: f32, y: f32) -> Option<&HitRegion> {
-    frame
-        .hit_regions
-        .iter()
-        .enumerate()
-        .filter(|(_, region)| region.rect.contains(x, y))
-        .max_by_key(|(idx, region)| (region.z_index, *idx))
-        .map(|(_, region)| region)
+    frame.hit_test(x, y)
 }
 
 fn build_titlebar(
@@ -1108,8 +1198,44 @@ fn build_titlebar(
 
     let tb_colors = theme.titlebar_colors(state.welcome_active, state.active_modal.is_some());
     let over_video_chrome = !state.welcome_active && state.active_modal.is_none();
-    // Electron keeps the titlebar fully transparent over video (`main.css:155-163`); only the text
-    // and icon shadows below provide legibility. Do not paint a full-width dark scrim here.
+    if over_video_chrome {
+        // Subtle dark top gradient scrim for titlebar contrast over bright video scenes.
+        b.push_gradient(
+            "titlebar-top-scrim",
+            ZIndex::TITLEBAR,
+            RectPx::new(0.0, 0.0, main_w, TITLEBAR_HEIGHT + 16.0),
+            rgba(0, 0, 0, 0.36),
+            rgba(0, 0, 0, 0.0),
+            180.0,
+            [0.0; 4],
+            0.0,
+            [0.0; 4],
+            None,
+        );
+    } else if theme.mode == ThemeMode::Light {
+        // Light theme flips titlebar ink to `#1a1a2e` over dark welcome/modal backdrops;
+        // provide a light frosted strip so titlebar text & window controls stay >13:1 legible.
+        b.push_solid(
+            "titlebar-light-strip",
+            ZIndex::TITLEBAR,
+            RectPx::new(0.0, 0.0, main_w, TITLEBAR_HEIGHT),
+            rgba(245, 247, 252, 0.94),
+            [0.0; 4],
+            0.0,
+            [0.0; 4],
+            None,
+        );
+        b.push_solid(
+            "titlebar-light-strip-border",
+            ZIndex::TITLEBAR,
+            RectPx::new(0.0, TITLEBAR_HEIGHT - 1.0, main_w, 1.0),
+            rgba(0, 0, 0, 0.08),
+            [0.0; 4],
+            0.0,
+            [0.0; 4],
+            None,
+        );
+    }
 
     // Drag region stops before window buttons (`.titlebar` has `background: transparent` per main.css:160)
     let drag_w = (main_w - btn_w * 3.0).max(0.0);
@@ -1370,9 +1496,7 @@ fn build_welcome_screen(
         )
         .unwrap();
 
-    // Recent files pill (`index.html:326`, `main.css:2377-2390`): the container stays in flow
-    // with `padding: 12px` (`10px` at max-height: 620px) + 1px border even when empty,
-    // offsetting `.welcome-actions` upward via `.welcome-content`'s gap.
+    // Recent files pill: omit when there are no recent files so no blank pill appears.
     let recent_count = state.recent_files.len().min(5);
     let recent_w = (main_w - 12.0).clamp(220.0, 440.0);
     let rec_pad = if bp.max_h_620 { 10.0 } else { 12.0 };
@@ -1381,27 +1505,27 @@ fn build_welcome_screen(
     } else {
         (h * 0.32).min((h - 260.0).max(60.0)).max(60.0)
     };
-    let recent_h = if recent_count > 0 {
+    let recent_node = if recent_count > 0 {
         let content_h_rec = rec_pad * 2.0
             + 24.0
             + (recent_count as f32) * 34.0
             + ((recent_count.saturating_sub(1)) as f32) * 6.0;
-        content_h_rec.min(max_recent_h)
+        let recent_h = content_h_rec.min(max_recent_h);
+        Some(
+            taffy
+                .new_leaf(Style {
+                    size: Size {
+                        width: length(recent_w),
+                        height: length(recent_h),
+                    },
+                    flex_shrink: 0.0,
+                    ..Default::default()
+                })
+                .unwrap(),
+        )
     } else {
-        rec_pad * 2.0 + 2.0
+        None
     };
-    let recent_node = Some(
-        taffy
-            .new_leaf(Style {
-                size: Size {
-                    width: length(recent_w),
-                    height: length(recent_h),
-                },
-                flex_shrink: 0.0,
-                ..Default::default()
-            })
-            .unwrap(),
-    );
 
     // Root: flex-col, align-center, justify FLEX_END (bottom), gap & padding-bottom match CSS
     let children_vec: Vec<_> = if let Some(rn) = recent_node {
@@ -2099,15 +2223,12 @@ fn build_controls_bar(
 
     let mut right_items: Vec<BtnItem> = Vec::new();
     // Matches `controls.js:1988-2002` + `controls.css:714`:
-    // On welcome screen: `bgSettingsToggle` (hidden <=860px), `btnPlaylist`, `btnSettings`, `btnFullscreen`.
-    // Unlike the Electron CSS (`body.playlist-open #bgSettingsToggle { display: none }`), keep the
-    // welcome-effects button mounted while the playlist drawer is open so background settings
-    // remain reachable with the queue on screen.
+    // On welcome screen: `bgSettingsToggle` (hidden <=860px; kept mounted when playlist is open),
+    // `btnPlaylist`, `btnSettings`, `btnFullscreen`.
     // During playback: playback controls (`btnSpeed`, `btnEqualizer`, `btnAudioTrack`, `btnSubtitles`,
-    // `btnRepeat`, `btnShuffle`, `btnABLoop`, `btnLock`, optional `btnYoutubeQuality`) + `btnPlaylist`, `btnSettings`, `btnFullscreen`.
-    // Like `bgSettingsToggle`, the secondary playback toggles are intentionally NOT suppressed by
-    // `body.playlist-open` (`controls.css:248-256`): repeat/shuffle/A-B loop/lock must stay reachable
-    // with the queue open. They still hide at `<=860px` where the bar cannot fit them.
+    // optional `btnYoutubeQuality`) + secondary toggles (`btnRepeat`, `btnShuffle`, `btnABLoop`, `btnLock`,
+    // gated by `bp.show_secondary_toggles()` which hides them at <=860px or when playlist is open)
+    // + `btnPlaylist`, `btnSettings`, `btnFullscreen`.
     if state.welcome_active && !bp.max_w_860 {
         right_items.push(BtnItem {
             id: "bgSettingsToggle",
@@ -2277,7 +2398,10 @@ fn build_controls_bar(
     };
     let vol_val_w = if bp.max_w_1000 { 34.0 } else { 40.0 };
     let vol_val_margin_left = if bp.max_w_1000 { 6.0 } else { 12.0 };
-    let time_margin_left = if bp.max_w_1000 || bp.max_w_1150_playlist {
+    let time_margin_left = if !bp.show_volume_value() {
+        // Keep >= 8px clear gap after the 12px volume slider thumb when `%` text is hidden (e.g. 640x360).
+        10.0
+    } else if bp.max_w_1000 || bp.max_w_1150_playlist {
         4.0
     } else {
         8.0
@@ -2720,11 +2844,12 @@ fn build_controls_bar(
 
     if let Some(tn) = time_node {
         let l = taffy.layout(tn).unwrap();
+        let line_h = (time_font * 1.25).round();
         let rect = RectPx::new(
             content_x + left_l.location.x + l.location.x + spring_tx.time_display_translate_x,
-            bar_y + left_l.location.y + l.location.y + (20.0 - time_font * 1.35) * 0.5,
+            bar_y + (bar_h - line_h) * 0.5,
             l.size.width,
-            20.0,
+            line_h,
         );
         let left_str = UiState::format_time(state.current_secs);
         let dur_str = if state.is_live_stream {
@@ -2842,7 +2967,7 @@ fn build_controls_bar(
             let speed_txt = if (state.speed - state.speed.round()).abs() < 0.01 {
                 format!("{}x", state.speed.round() as i32)
             } else {
-                format!("{:.2}x", state.speed)
+                format!("{:.2}", state.speed)
                     .trim_end_matches('0')
                     .trim_end_matches('.')
                     .to_string()
@@ -3267,16 +3392,18 @@ fn build_playlist_sidebar(
                     Some(list_rect),
                 );
             }
-            b.push_hit(
+            b.push_hit_clipped(
                 HitTarget::PlaylistRow(*orig_idx),
                 ZIndex::PLAYLIST_SIDEBAR,
                 row_rect,
+                list_rect,
                 CursorHint::Pointer,
             );
-            b.push_hit(
+            b.push_hit_clipped(
                 HitTarget::PlaylistRowRemove(*orig_idx),
                 ZIndex::PLAYLIST_SIDEBAR + 1,
                 rm_rect,
+                list_rect,
                 CursorHint::Pointer,
             );
         }
@@ -3571,17 +3698,29 @@ fn build_overlays(
         }
     }
 
-    // Seek Indicator
+    // Seek Indicator (always dark obsidian glass for white mono text legibility in Light mode)
     if state.seek_indicator.visible {
         let rect = RectPx::new((main_w - 160.0) * 0.5, h * 0.25, 160.0, 40.0);
-        b.push_glass(
+        let mut seek_glass = GlassRect::new(
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+            RootTokens::RADIUS_MD,
+            ThemeMode::Dark,
+        );
+        if theme.mode == ThemeMode::Light {
+            seek_glass.fill_color_0 = theme.volume_osd_bg;
+            seek_glass.fill_color_1 = theme.volume_osd_bg;
+            seek_glass.border_color_0 = rgba(255, 255, 255, 0.14);
+            seek_glass.border_color_1 = rgba(255, 255, 255, 0.14);
+            seek_glass.border_color_2 = rgba(255, 255, 255, 0.14);
+        }
+        b.push_custom_glass(
             "seek-indicator",
             ZIndex::SEEK_INDICATOR,
-            rect,
-            RootTokens::RADIUS_MD,
+            seek_glass,
             None,
-            ChameleonSkin::None,
-            theme,
             None,
         );
         b.push_text(
@@ -3895,14 +4034,27 @@ fn build_overlays(
             let pill_w = (12.0 + 14.0 + 18.0 + title_w + pts_w + 12.0 + chip_w + 12.0).max(229.6);
             let rect = RectPx::new((main_w - pill_w) * 0.5, 48.0, pill_w, 30.0);
             let pill_cp = b.checkpoint();
-            b.push_glass(
+            let mut burst_glass = GlassRect::new(
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                RootTokens::RADIUS_FULL,
+                ThemeMode::Dark,
+            )
+            .with_backdrop_rule(CssBackdropRule::RecordingIndicator, ThemeMode::Dark);
+            if theme.mode == ThemeMode::Light {
+                burst_glass.fill_color_0 = theme.volume_osd_bg;
+                burst_glass.fill_color_1 = theme.volume_osd_bg;
+                burst_glass.border_color_0 = rgba(255, 255, 255, 0.14);
+                burst_glass.border_color_1 = rgba(255, 255, 255, 0.14);
+                burst_glass.border_color_2 = rgba(255, 255, 255, 0.14);
+            }
+            b.push_custom_glass(
                 "recording-burst-pill",
                 ZIndex::RECORDING_BURST_PILL,
-                rect,
-                RootTokens::RADIUS_FULL,
+                burst_glass,
                 Some(CssBackdropRule::RecordingIndicator),
-                ChameleonSkin::None,
-                theme,
                 None,
             );
             let cam_alpha = (255.0 * rec_breath.opacity).round().clamp(120.0, 255.0) as u8;
@@ -4211,14 +4363,27 @@ fn build_overlays(
                 };
                 let pill_w = 248.0;
                 let rect = RectPx::new((main_w - pill_w) * 0.5, 48.0, pill_w, 30.0);
-                b.push_glass(
+                let mut saved_glass = GlassRect::new(
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    RootTokens::RADIUS_FULL,
+                    ThemeMode::Dark,
+                )
+                .with_backdrop_rule(CssBackdropRule::RecordingIndicator, ThemeMode::Dark);
+                if theme.mode == ThemeMode::Light {
+                    saved_glass.fill_color_0 = theme.volume_osd_bg;
+                    saved_glass.fill_color_1 = theme.volume_osd_bg;
+                    saved_glass.border_color_0 = rgba(255, 255, 255, 0.14);
+                    saved_glass.border_color_1 = rgba(255, 255, 255, 0.14);
+                    saved_glass.border_color_2 = rgba(255, 255, 255, 0.14);
+                }
+                b.push_custom_glass(
                     "recording-saved-pill",
                     ZIndex::RECORDING_BURST_PILL,
-                    rect,
-                    RootTokens::RADIUS_FULL,
+                    saved_glass,
                     Some(CssBackdropRule::RecordingIndicator),
-                    ChameleonSkin::None,
-                    theme,
                     None,
                 );
                 b.push_svg(
@@ -5526,50 +5691,8 @@ fn build_modal(
         rgba(255, 255, 255, 0.08)
     };
 
-    let sub_extra_h = {
-        let mw = (w * 0.92).min(470.0);
-        let cw = mw - 36.0;
-        let max_inner_w = (cw - 28.0).max(60.0);
-        let mut px = 50.0_f32;
-        let mut rows = 1usize;
-        for trk in &state.subtitle_tracks {
-            let lbl = if trk.label.is_empty() {
-                format!("Track {}", trk.id)
-            } else {
-                trk.label.clone()
-            };
-            let lbl_w = measure_text_width(&lbl, FontRole::Ui, 11.5, 600, 0.0, state.font_config);
-            let pw = (lbl_w + 22.0).clamp(52.0, max_inner_w.min(180.0));
-            if px > 0.0 && px + pw > max_inner_w {
-                rows += 1;
-                px = 0.0;
-            }
-            px += pw + 6.0;
-        }
-        ((rows.saturating_sub(1)) as f32) * 36.0
-    };
-    let audio_extra_h = {
-        let mw = (w * 0.92).min(470.0);
-        let cw = mw - 38.0;
-        let max_inner_w = (cw - 28.0).max(70.0);
-        let mut px = 0.0_f32;
-        let mut rows = 1usize;
-        for trk in &state.audio_tracks {
-            let lbl = if trk.label.is_empty() {
-                format!("Track {}", trk.id)
-            } else {
-                trk.label.clone()
-            };
-            let lbl_w = measure_text_width(&lbl, FontRole::Ui, 11.0, 600, 0.0, state.font_config);
-            let tw = (lbl_w + 22.0).clamp(64.0, max_inner_w.min(190.0));
-            if px > 0.0 && px + tw > max_inner_w {
-                rows += 1;
-                px = 0.0;
-            }
-            px += tw + 6.0;
-        }
-        ((rows.saturating_sub(1)) as f32) * 36.0
-    };
+    let sub_extra_h = compute_sub_modal_extra_h(state, w);
+    let audio_extra_h = compute_audio_modal_extra_h(state, w);
 
     let z = ZIndex::MODAL_OVERLAY + 1;
     let panel_rect = match modal {
@@ -5823,6 +5946,7 @@ fn build_modal(
     );
 
     let mut bg_section_cp = None;
+    let compact_modal_body_cp = b.checkpoint();
     match modal {
         ModalId::Equalizer => {
             let preset_r = RectPx::new(
@@ -5981,7 +6105,7 @@ fn build_modal(
                 );
             }
 
-            let footer_y = panel_rect.y + panel_rect.height - 62.0;
+            let footer_y = (tracks_top + track_h + 28.0).max(panel_rect.y + panel_rect.height - 62.0);
             b.push_solid(
                 "eq-footer-divider",
                 z,
@@ -6030,6 +6154,37 @@ fn build_modal(
                 Some(panel_rect),
             );
             b.push_hit(HitTarget::EqReset, z, reset_r, CursorHint::Pointer);
+
+            let content_bottom = footer_y + 62.0 - panel_rect.y;
+            let max_scroll = (content_bottom - panel_rect.height).max(0.0);
+            if max_scroll > 0.5 {
+                let body_clip = RectPx::new(
+                    panel_rect.x,
+                    panel_rect.y + header_h + 1.0,
+                    panel_rect.width,
+                    (panel_rect.height - header_h - 2.0).max(40.0),
+                );
+                let scroll_y = state.modal_scroll_y.clamp(0.0, max_scroll);
+                b.scroll_and_clip_subtree(compact_modal_body_cp, scroll_y, body_clip, panel_rect);
+                let track_h_sb = (body_clip.height - 8.0).max(20.0);
+                let thumb_h = ((body_clip.height / (body_clip.height + max_scroll)) * track_h_sb)
+                    .clamp(24.0, track_h_sb);
+                let thumb_y = body_clip.y + 4.0 + (scroll_y / max_scroll) * (track_h_sb - thumb_h);
+                b.push_solid(
+                    "eq-scroll-thumb",
+                    z + 1,
+                    RectPx::new(panel_rect.x + panel_rect.width - 7.0, thumb_y, 4.0, thumb_h),
+                    if is_light {
+                        rgba(0, 0, 0, 0.20)
+                    } else {
+                        rgba(255, 255, 255, 0.18)
+                    },
+                    [2.0; 4],
+                    0.0,
+                    [0.0; 4],
+                    Some(body_clip),
+                );
+            }
         }
         ModalId::Speed => {
             let cw = panel_rect.width - 40.0;
@@ -6992,6 +7147,37 @@ fn build_modal(
                 TextAlign::Right,
                 Some(panel_rect),
             );
+
+            let content_bottom = (c3.y + c3.height + 16.0) - panel_rect.y;
+            let max_scroll = (content_bottom - panel_rect.height).max(0.0);
+            if max_scroll > 0.5 {
+                let body_clip = RectPx::new(
+                    panel_rect.x,
+                    panel_rect.y + header_h + 1.0,
+                    panel_rect.width,
+                    (panel_rect.height - header_h - 2.0).max(40.0),
+                );
+                let scroll_y = state.modal_scroll_y.clamp(0.0, max_scroll);
+                b.scroll_and_clip_subtree(compact_modal_body_cp, scroll_y, body_clip, panel_rect);
+                let track_h_sb = (body_clip.height - 8.0).max(20.0);
+                let thumb_h = ((body_clip.height / (body_clip.height + max_scroll)) * track_h_sb)
+                    .clamp(24.0, track_h_sb);
+                let thumb_y = body_clip.y + 4.0 + (scroll_y / max_scroll) * (track_h_sb - thumb_h);
+                b.push_solid(
+                    "sub-scroll-thumb",
+                    z + 1,
+                    RectPx::new(panel_rect.x + panel_rect.width - 7.0, thumb_y, 4.0, thumb_h),
+                    if is_light {
+                        rgba(0, 0, 0, 0.20)
+                    } else {
+                        rgba(255, 255, 255, 0.18)
+                    },
+                    [2.0; 4],
+                    0.0,
+                    [0.0; 4],
+                    Some(body_clip),
+                );
+            }
         }
         ModalId::Audio => {
             let cx = panel_rect.x + 19.0;
@@ -7269,7 +7455,12 @@ fn build_modal(
                     11.0,
                     600,
                     if is_val {
-                        theme.accent
+                        // High-contrast ink for WCAG AA >= 4.5:1 on accent_dim badge
+                        if is_light {
+                            theme.text_primary
+                        } else {
+                            rgba(224, 244, 255, 1.0)
+                        }
                     } else {
                         theme.text_primary
                     },
@@ -7280,8 +7471,40 @@ fn build_modal(
                     b.push_hit(HitTarget::AudioDelayStep(step), z, r, CursorHint::Pointer);
                 }
             }
+
+            let content_bottom = (c3.y + c3.height + 16.0) - panel_rect.y;
+            let max_scroll = (content_bottom - panel_rect.height).max(0.0);
+            if max_scroll > 0.5 {
+                let body_clip = RectPx::new(
+                    panel_rect.x,
+                    panel_rect.y + header_h + 1.0,
+                    panel_rect.width,
+                    (panel_rect.height - header_h - 2.0).max(40.0),
+                );
+                let scroll_y = state.modal_scroll_y.clamp(0.0, max_scroll);
+                b.scroll_and_clip_subtree(compact_modal_body_cp, scroll_y, body_clip, panel_rect);
+                let track_h_sb = (body_clip.height - 8.0).max(20.0);
+                let thumb_h = ((body_clip.height / (body_clip.height + max_scroll)) * track_h_sb)
+                    .clamp(24.0, track_h_sb);
+                let thumb_y = body_clip.y + 4.0 + (scroll_y / max_scroll) * (track_h_sb - thumb_h);
+                b.push_solid(
+                    "audio-scroll-thumb",
+                    z + 1,
+                    RectPx::new(panel_rect.x + panel_rect.width - 7.0, thumb_y, 4.0, thumb_h),
+                    if is_light {
+                        rgba(0, 0, 0, 0.20)
+                    } else {
+                        rgba(255, 255, 255, 0.18)
+                    },
+                    [2.0; 4],
+                    0.0,
+                    [0.0; 4],
+                    Some(body_clip),
+                );
+            }
         }
         ModalId::Settings => {
+            let settings_hits_start = b.hit_regions.len();
             // Settings modal layout: continuous scrollable layout clipped to `body_clip`.
             // At scroll_y=0: APPEARANCE, BEHAVIOR, SCREENSHOTS at top; shortcuts & footer below clip.
             let content_x = panel_rect.x + 20.0;
@@ -8301,7 +8524,7 @@ fn build_modal(
                                         TextAlign::Center,
                                         Some(sc_clip),
                                     );
-                                    b.push_hit(
+                                    b.push_hit_clipped(
                                         HitTarget::ShortcutRebind((*id).to_string()),
                                         z,
                                         RectPx::new(
@@ -8310,6 +8533,7 @@ fn build_modal(
                                             reset_one.x - rrect.x - 2.0,
                                             rrect.height,
                                         ),
+                                        sc_clip,
                                         CursorHint::Pointer,
                                     );
                                     if is_recording {
@@ -8326,7 +8550,6 @@ fn build_modal(
                                             kf,
                                             false,
                                         );
-                                        b.hit_regions.truncate(shortcut_key_cp.hit);
                                     }
 
                                     let reset_alpha = if is_customized { 1.0 } else { 0.22 };
@@ -8366,10 +8589,11 @@ fn build_modal(
                                         Some(sc_clip),
                                     );
                                     if is_customized {
-                                        b.push_hit(
+                                        b.push_hit_clipped(
                                             HitTarget::ShortcutResetOne((*id).to_string()),
                                             z,
                                             reset_one,
+                                            sc_clip,
                                             CursorHint::Pointer,
                                         );
                                     }
@@ -9049,6 +9273,7 @@ fn build_modal(
                     }
                 }
             }
+            b.clip_hits_since(settings_hits_start, body_clip);
         }
         ModalId::NetworkStream => {
             let cx = panel_rect.x + 22.0;
@@ -9222,6 +9447,7 @@ fn build_modal(
         }
         ModalId::BgSettings => {
             bg_section_cp = Some(b.checkpoint());
+            let bg_hits_start = b.hit_regions.len();
             let chameleon = ChameleonTokens::resolve(
                 state.welcome_background,
                 theme,
@@ -9239,7 +9465,9 @@ fn build_modal(
                 panel_rect.width,
                 (panel_rect.height - 99.0).max(40.0),
             );
-            let scroll_y = state.bg_settings_scroll_y;
+            let scroll_y = state
+                .bg_settings_scroll_y
+                .clamp(0.0, bg_settings_scroll_max(state));
             let cx = panel_rect.x + 33.0;
             let cw = panel_rect.width - 68.0;
             let mut cy = body_clip.y + 21.0 - scroll_y;
@@ -9568,8 +9796,8 @@ fn build_modal(
                                 RectPx::new(track_x + thumb_off, track_y - 5.0, 16.0, 16.0),
                                 chameleon.accent,
                                 [8.0; 4],
-                                0.0,
-                                [0.0; 4],
+                                2.0,
+                                rgba(255, 255, 255, 1.0),
                                 Some(body_clip),
                             );
                             b.push_text(
@@ -10022,12 +10250,31 @@ fn build_modal(
                 }
             }
 
+            b.clip_hits_since(bg_hits_start, body_clip);
+            // Apply `bgSectionIn` BEFORE `#bgAccordionPopover` so the sibling popover is not captured
+            // and live clicks are preserved during the enter transition.
+            if state.anim.bg_section_t < 0.999 {
+                if let Some(cp) = bg_section_cp.take() {
+                    let kf = evaluate_keyframe(
+                        KeyframeId::BgSectionIn,
+                        state.anim.bg_section_t,
+                        state.motion_profile,
+                    );
+                    b.apply_subtree_anim(
+                        cp,
+                        panel_rect.x + panel_rect.width * 0.5,
+                        panel_rect.y + 120.0,
+                        kf,
+                        false,
+                    );
+                }
+            }
+
             // `#bgAccordionPopover` (`z: 2100`, horizontal expanding flex cards 1.0 / 2.0 / 3.8 + top-right × + 22px red check circle)
             if state.bg_accordion_open
                 || (state.anim.bg_accordion_closing && state.anim.bg_accordion_t < 1.0)
             {
                 let acc_cp = b.checkpoint();
-                let right_pad = (if bp.max_w_950 { 16.0 } else { 20.0 }) + playlist_w;
                 let dpr = if state.dpr.is_finite() && state.dpr > 0.0 {
                     state.dpr
                 } else {
@@ -10036,18 +10283,32 @@ fn build_modal(
                 let snap = |v: f32| -> f32 { (v * dpr).round() / dpr };
                 let border_1px = (1.0 * dpr).floor().max(1.0) / dpr;
                 let stacked_vertical = bp.max_w_640;
+                let left_room = panel_rect.x - 30.0;
+                let max_side_w = left_room.max(140.0);
                 let (pop_x_raw, pop_w_raw, pop_bottom, gallery_h) = if stacked_vertical {
                     // `@media (max-width: 640px)` (`settings.css:2276-2280`):
-                    // vertical column layout with min-height: 64px per card.
-                    let pw = (w - 32.0).max(220.0);
-                    let col_h = (5.0_f32 * 64.0 + 4.0 * 8.0 + 8.0).min((h - 190.0).max(220.0));
+                    // vertical column layout; keep side-by-side left of BgSettings when >=140px fits
+                    // so BgSettings body is not obscured, otherwise fit cleanly within `main_w`.
+                    let pw = if left_room >= 140.0 {
+                        left_room.min(260.0)
+                    } else {
+                        (w - playlist_w - 32.0).max(180.0)
+                    };
+                    let col_h = (5.0_f32 * 44.0 + 4.0 * 6.0 + 8.0).min((h - 190.0).max(160.0));
                     (16.0, pw, 72.0, col_h)
                 } else if bp.max_w_950 {
-                    let avail = (w - right_pad - panel_rect.width - 28.0).max(240.0);
+                    let avail = if left_room >= 140.0 {
+                        left_room.min((w - playlist_w - panel_rect.width - 44.0).max(140.0))
+                    } else {
+                        (w - playlist_w - 32.0).max(180.0)
+                    };
                     (16.0, avail, 72.0, (h - 210.0).clamp(120.0, 200.0))
                 } else {
-                    let pw = (w - 410.0).min(w - 32.0).clamp(260.0, 860.0);
-                    let px = (w - right_pad - panel_rect.width - 14.0 - pw).max(16.0);
+                    let pw = (w - 410.0)
+                        .min(w - 32.0)
+                        .min(max_side_w)
+                        .clamp(140.0, 860.0);
+                    let px = (panel_rect.x - 14.0 - pw).max(16.0);
                     (px, pw, 80.0, 240.0)
                 };
                 let pop_x = snap(pop_x_raw);
@@ -10333,28 +10594,25 @@ fn build_modal(
                                 (rgba(5, 5, 8, 1.0), rgba(5, 5, 8, 1.0), 135.0)
                             }
                         };
-                        // The CSS gradient sits beneath the live canvas; with no canvas
-                        // mounted (non-selected, non-hovered card) Electron's card shows
-                        // only its flat `#050508` frame.
-                        if is_sel || is_hov {
-                            b.push_gradient(
-                                format!("bg-accordion-preview-{kind:?}"),
-                                ZIndex::BG_ACCORDION_POPOVER,
-                                RectPx::new(
-                                    card_rect.x + border_1px,
-                                    card_rect.y + border_1px,
-                                    (card_rect.width - 2.0 * border_1px).max(1.0),
-                                    (card_rect.height - 2.0 * border_1px).max(1.0),
-                                ),
-                                g0,
-                                g1,
-                                angle,
-                                [11.0; 4],
-                                0.0,
-                                [0.0; 4],
-                                Some(pop_rect),
-                            );
-                        }
+                        // Always render each effect's distinct preview gradient so unselected cards
+                        // are visually distinguishable rather than flat unlabeled `#050508` boxes.
+                        b.push_gradient(
+                            format!("bg-accordion-preview-{kind:?}"),
+                            ZIndex::BG_ACCORDION_POPOVER,
+                            RectPx::new(
+                                card_rect.x + border_1px,
+                                card_rect.y + border_1px,
+                                (card_rect.width - 2.0 * border_1px).max(1.0),
+                                (card_rect.height - 2.0 * border_1px).max(1.0),
+                            ),
+                            g0,
+                            g1,
+                            angle,
+                            [11.0; 4],
+                            0.0,
+                            [0.0; 4],
+                            Some(pop_rect),
+                        );
                         let inner_clip = RectPx::new(
                             card_rect.x + border_1px,
                             card_rect.y + border_1px,
@@ -10453,6 +10711,43 @@ fn build_modal(
                             TextAlign::Left,
                             Some(card_rect),
                         );
+                    } else {
+                        // Compact bottom scrim + label on unselected cards so every card is identifiable.
+                        let compact_h = 34.0_f32.min(card_rect.height);
+                        b.push_gradient(
+                            format!("bg-card-compact-grad-{kind:?}"),
+                            ZIndex::BG_ACCORDION_POPOVER + 1,
+                            RectPx::new(
+                                card_rect.x + border_1px,
+                                card_rect.y + card_rect.height - compact_h,
+                                (card_rect.width - 2.0 * border_1px).max(1.0),
+                                (compact_h - border_1px).max(1.0),
+                            ),
+                            rgba(0, 0, 0, 0.82),
+                            rgba(0, 0, 0, 0.0),
+                            0.0,
+                            [0.0, 0.0, 11.0, 11.0],
+                            0.0,
+                            [0.0; 4],
+                            Some(card_rect),
+                        );
+                        b.push_text(
+                            format!("bg-card-compact-name-{kind:?}"),
+                            ZIndex::BG_ACCORDION_POPOVER + 1,
+                            RectPx::new(
+                                card_rect.x + 6.0,
+                                card_rect.y + card_rect.height - 22.0,
+                                (card_rect.width - 12.0).max(16.0),
+                                16.0,
+                            ),
+                            name,
+                            FontRole::Display,
+                            10.5,
+                            600,
+                            rgba(255, 255, 255, 0.90),
+                            TextAlign::Center,
+                            Some(card_rect),
+                        );
                     }
                     if is_sel && reveal > 0.01 {
                         let check_badge = RectPx::new(
@@ -10518,24 +10813,7 @@ fn build_modal(
             }
         }
     }
-    if modal == ModalId::BgSettings && state.anim.bg_section_t < 0.999 {
-        if let Some(cp) = bg_section_cp {
-            // Electron `.bg-settings-group` -> bgSectionIn on background switch.
-            let kf = evaluate_keyframe(
-                KeyframeId::BgSectionIn,
-                state.anim.bg_section_t,
-                state.motion_profile,
-            );
-            b.apply_subtree_anim(
-                cp,
-                panel_rect.x + panel_rect.width * 0.5,
-                panel_rect.y + 120.0,
-                kf,
-                false,
-            );
-            b.hit_regions.truncate(cp.hit);
-        }
-    }
+    let _ = bg_section_cp;
     if state.anim.modal_closing {
         let eased = MotionProfile::ease_standard(state.anim.modal_t);
         let kf = evaluate_keyframe(KeyframeId::ModalSlideOut, eased, state.motion_profile);
@@ -10702,10 +10980,10 @@ fn build_floating_popovers(
                     "Off".into(),
                 ],
                 match state.screenshot_mouse_button {
+                    3 => 0,
                     4 => 1,
                     1 => 2,
-                    -1 => 3,
-                    _ => 0,
+                    _ => 3,
                 },
             ),
             DropdownKind::EqPreset => {
@@ -10961,7 +11239,6 @@ fn build_floating_popovers(
                 kf,
                 false,
             );
-            b.hit_regions.truncate(dropdown_cp.hit);
         }
     }
 
@@ -11334,12 +11611,97 @@ pub fn settings_scroll_max(state: &UiState) -> f32 {
         + 14.0
         + sc_card_h
         + 14.0
-        + 310.0
+        + 346.0
         + 14.0
         + 250.0
         + 20.0;
     let body_clip_h = (state.viewport_h * 0.88 - 71.0).max(40.0);
     (total_settings_h - body_clip_h).max(0.0)
+}
+
+fn compute_sub_modal_extra_h(state: &UiState, w: f32) -> f32 {
+    let mw = (w * 0.92).min(470.0);
+    let cw = mw - 36.0;
+    let max_inner_w = (cw - 28.0).max(60.0);
+    let mut px = 50.0_f32;
+    let mut rows = 1usize;
+    for trk in &state.subtitle_tracks {
+        let lbl = if trk.label.is_empty() {
+            format!("Track {}", trk.id)
+        } else {
+            trk.label.clone()
+        };
+        let lbl_w = measure_text_width(&lbl, FontRole::Ui, 11.5, 600, 0.0, state.font_config);
+        let pw = (lbl_w + 22.0).clamp(52.0, max_inner_w.min(180.0));
+        if px > 0.0 && px + pw > max_inner_w {
+            rows += 1;
+            px = 0.0;
+        }
+        px += pw + 6.0;
+    }
+    ((rows.saturating_sub(1)) as f32) * 36.0
+}
+
+fn compute_audio_modal_extra_h(state: &UiState, w: f32) -> f32 {
+    let mw = (w * 0.92).min(470.0);
+    let cw = mw - 38.0;
+    let max_inner_w = (cw - 28.0).max(70.0);
+    let mut px = 0.0_f32;
+    let mut rows = 1usize;
+    for trk in &state.audio_tracks {
+        let lbl = if trk.label.is_empty() {
+            format!("Track {}", trk.id)
+        } else {
+            trk.label.clone()
+        };
+        let lbl_w = measure_text_width(&lbl, FontRole::Ui, 11.0, 600, 0.0, state.font_config);
+        let tw = (lbl_w + 22.0).clamp(64.0, max_inner_w.min(190.0));
+        if px > 0.0 && px + tw > max_inner_w {
+            rows += 1;
+            px = 0.0;
+        }
+        px += tw + 6.0;
+    }
+    ((rows.saturating_sub(1)) as f32) * 36.0
+}
+
+/// Computes the exact maximum vertical scroll offset for compact modals (`Equalizer`, `Subtitles`, `Audio`)
+/// matching `build_modal` geometry identically on short viewports (e.g. `640x360`).
+pub fn modal_scroll_max(state: &UiState) -> f32 {
+    let h = state.viewport_h.max(240.0);
+    let w = state.viewport_w.max(320.0);
+    let bp = BreakpointState::evaluate(w, h, state.playlist.open);
+    match state.active_modal {
+        Some(ModalId::Equalizer) => {
+            let panel_h = (h * 0.88).min(557.0);
+            let track_h = if bp.max_h_620 {
+                (panel_h - 259.0).clamp(80.0, 120.0)
+            } else {
+                (panel_h - 279.0).clamp(140.0, 264.0)
+            };
+            let content_bottom = (191.0 + track_h + 28.0).max(panel_h - 62.0) + 62.0;
+            (content_bottom - panel_h).max(0.0)
+        }
+        Some(ModalId::Subtitles) => {
+            let sub_extra_h = compute_sub_modal_extra_h(state, w);
+            let panel_h = (h * 0.88)
+                .min(580.0 + sub_extra_h)
+                .min((h - 24.0).max(320.0));
+            let c3_y = 366.0 + sub_extra_h;
+            let c3_h = (panel_h - (386.0 + sub_extra_h)).max(176.0);
+            let content_bottom = c3_y + c3_h + 16.0;
+            (content_bottom - panel_h).max(0.0)
+        }
+        Some(ModalId::Audio) => {
+            let audio_extra_h = compute_audio_modal_extra_h(state, w);
+            let panel_h = (h * 0.84)
+                .min(367.0 + audio_extra_h)
+                .min((h - 24.0).max(280.0));
+            let content_bottom = 265.0 + audio_extra_h + 82.0 + 16.0;
+            (content_bottom - panel_h).max(0.0)
+        }
+        _ => 0.0,
+    }
 }
 
 /// Computes the exact maximum vertical scroll offset (in DIP) for the Background Settings modal body.
@@ -11457,10 +11819,9 @@ fn draw_text_input_box(
         let scroll_x = if text_w <= inner_w {
             0.0
         } else {
-            cur.scroll_x.clamp(
-                (caret_rel_w - (inner_w - 3.0)).max(0.0),
-                caret_rel_w.min((text_w - inner_w + 3.0).max(0.0)),
-            )
+            let lo = (caret_rel_w - (inner_w - 3.0)).max(0.0);
+            let hi = caret_rel_w.min((text_w - inner_w + 3.0).max(0.0)).max(lo);
+            cur.scroll_x.clamp(lo, hi)
         };
 
         if is_focused {
@@ -11544,7 +11905,11 @@ fn draw_text_input_box(
         );
     }
 
-    b.push_hit(hit_target, z, rect, CursorHint::Text);
+    if let Some(clip) = outer_clip {
+        b.push_hit_clipped(hit_target, z, rect, clip, CursorHint::Text);
+    } else {
+        b.push_hit(hit_target, z, rect, CursorHint::Text);
+    }
 }
 
 fn shortcut_suffix(state: &UiState, action_id: &str) -> String {
@@ -11687,8 +12052,7 @@ fn build_focus_ring_and_tooltip(
         if let Some(target) = &state.focused_target {
             if !matches!(
                 target,
-                HitTarget::ModalClose
-                    | HitTarget::ModalBackdrop
+                HitTarget::ModalBackdrop
                     | HitTarget::DropdownBackdrop
                     | HitTarget::ModalPanelSurface
                     | HitTarget::PopoverSurface
@@ -11740,6 +12104,12 @@ fn build_focus_ring_and_tooltip(
                             10.0,
                         )
                     };
+                    let viewport_clip = RectPx::new(0.0, 0.0, w, h);
+                    let ring_clip = match reg.clip_rect {
+                        Some(hc) => FrameBuilder::intersect_rect(hc, viewport_clip)
+                            .unwrap_or(viewport_clip),
+                        None => viewport_clip,
+                    };
                     b.push_solid(
                         "focus-visible-ring",
                         reg.z_index + 1,
@@ -11748,7 +12118,7 @@ fn build_focus_ring_and_tooltip(
                         [radius; 4],
                         stroke_w,
                         theme.accent,
-                        None,
+                        Some(ring_clip),
                     );
                 }
             }
@@ -11764,13 +12134,14 @@ fn build_focus_ring_and_tooltip(
                         measure_text_width(&label, FontRole::Ui, 11.5, 500, 0.0, state.font_config);
                     let tip_w = (text_w + 16.0).clamp(42.0, 280.0);
                     let tip_h = 24.0;
-                    let tx = (reg.rect.x + (reg.rect.width - tip_w) * 0.5)
+                    let anchor = reg.clipped_rect().unwrap_or(reg.rect);
+                    let tx = (anchor.x + (anchor.width - tip_w) * 0.5)
                         .clamp(8.0, (w - tip_w - 8.0).max(8.0));
-                    let above_y = reg.rect.y - tip_h - 6.0;
+                    let above_y = anchor.y - tip_h - 6.0;
                     let ty = if above_y >= 8.0 {
                         above_y
                     } else {
-                        (reg.rect.y + reg.rect.height + 6.0).min((h - tip_h - 8.0).max(8.0))
+                        (anchor.y + anchor.height + 6.0).min((h - tip_h - 8.0).max(8.0))
                     };
                     let tip_rect = RectPx::new(tx, ty, tip_w, tip_h);
                     let is_light = state.theme == ThemeMode::Light;

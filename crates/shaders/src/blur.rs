@@ -200,8 +200,12 @@ impl DualKawaseBlur {
             self.down
                 .push(make_level(lw, lh, &format!("kawase-down-{idx}")));
         }
-        for idx in 0..3u32 {
-            let div = 1u32 << (idx + 1);
+        // 4 progressively blurred upsample outputs:
+        // up[0] (1/2 res):  upsample(down[0]) -> blur4  (1 down + 1 up)
+        // up[1] (1/4 res):  upsample(down[1]) -> blur8  (2 down + 1 up)
+        // up[2] (1/8 res):  upsample(down[2]) -> blur16 (3 down + 1 up)
+        // up[3] (1/8 res):  upsample(down[3]) -> blur32 (4 down + 1 up, smoothly upsampled from 1/16)
+        for (idx, div) in [2u32, 4, 8, 8].into_iter().enumerate() {
             let lw = (width / div).max(1);
             let lh = (height / div).max(1);
             self.up
@@ -259,25 +263,18 @@ impl DualKawaseBlur {
             ));
         }
 
-        // Upsample chain: down[3] -> up[2] -> up[1] -> up[0]
-        self.up_passes.push(make_slot(
-            &self.down[3].view,
-            self.down[3].width,
-            self.down[3].height,
-            "kawase-up-slot-2",
-        ));
-        self.up_passes.push(make_slot(
-            &self.up[2].view,
-            self.up[2].width,
-            self.up[2].height,
-            "kawase-up-slot-1",
-        ));
-        self.up_passes.push(make_slot(
-            &self.up[1].view,
-            self.up[1].width,
-            self.up[1].height,
-            "kawase-up-slot-0",
-        ));
+        // Upsample each downsample level independently so blur radii progress monotonically:
+        // down[0] -> up[0] (blur4), down[1] -> up[1] (blur8),
+        // down[2] -> up[2] (blur16), down[3] -> up[3] (blur32).
+        for idx in 0..4 {
+            let src = &self.down[idx];
+            self.up_passes.push(make_slot(
+                &src.view,
+                src.width,
+                src.height,
+                &format!("kawase-up-slot-{idx}"),
+            ));
+        }
 
         Ok(())
     }
@@ -306,9 +303,7 @@ impl DualKawaseBlur {
             pass.draw(0..3, 0..1);
         }
 
-        // Upsample targets order: up[2], up[1], up[0]
-        let up_targets = [&self.up[2], &self.up[1], &self.up[0]];
-        for (slot_idx, target) in up_targets.iter().enumerate() {
+        for (slot_idx, target) in self.up.iter().enumerate() {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("kawase-upsample-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -331,24 +326,24 @@ impl DualKawaseBlur {
         }
     }
 
-    /// Texture view covering `blur(4px)` (upsampled 1/2 resolution).
+    /// Texture view covering `blur(4px)` (upsampled 1/2 resolution, 1 down + 1 up).
     pub fn blur4_view(&self) -> &wgpu::TextureView {
         &self.up[0].view
     }
 
-    /// Texture view covering `blur(8px)` (upsampled 1/4 resolution).
+    /// Texture view covering `blur(8px)` (upsampled 1/4 resolution, 2 down + 1 up).
     pub fn blur8_view(&self) -> &wgpu::TextureView {
         &self.up[1].view
     }
 
-    /// Texture view covering `blur(16px)` (upsampled 1/8 resolution).
+    /// Texture view covering `blur(16px)` (upsampled 1/8 resolution, 3 down + 1 up).
     pub fn blur16_view(&self) -> &wgpu::TextureView {
         &self.up[2].view
     }
 
-    /// Texture view covering `blur(32px)` (downsampled 1/16 resolution).
+    /// Texture view covering `blur(32px)` (upsampled 1/8 resolution from 1/16, 4 down + 1 up).
     pub fn blur32_view(&self) -> &wgpu::TextureView {
-        &self.down[3].view
+        &self.up[3].view
     }
 
     /// Underlying `Blur4` texture (useful for GPU readback verification).
@@ -358,16 +353,16 @@ impl DualKawaseBlur {
 
     /// Underlying `Blur32` texture (useful for GPU readback verification).
     pub fn blur32_texture(&self) -> &wgpu::Texture {
-        &self.down[3]._texture
+        &self.up[3]._texture
     }
 
-    /// Dimensions of the `Blur4` and `Blur32` pyramid targets.
+    /// Dimensions of the `Blur4`..`Blur32` pyramid targets.
     pub fn level_dimensions(&self) -> [(u32, u32); 4] {
         [
             (self.up[0].width, self.up[0].height),
             (self.up[1].width, self.up[1].height),
             (self.up[2].width, self.up[2].height),
-            (self.down[3].width, self.down[3].height),
+            (self.up[3].width, self.up[3].height),
         ]
     }
 }

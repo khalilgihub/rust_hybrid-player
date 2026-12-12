@@ -507,6 +507,15 @@ impl ScenePass {
             &self.mitchell_v_pipeline
         };
 
+        // Clamp video output strictly to the normalized viewport rectangle so
+        // `VideoFitMode::Cover` cannot bleed into adjacent chrome (e.g. open playlist).
+        let sx = ((vp_norm[0].clamp(0.0, 1.0)) * (self.width as f32)).floor() as u32;
+        let sy = ((vp_norm[1].clamp(0.0, 1.0)) * (self.height as f32)).floor() as u32;
+        let ex = (((vp_norm[0] + vp_norm[2]).clamp(0.0, 1.0)) * (self.width as f32)).ceil() as u32;
+        let ey = (((vp_norm[1] + vp_norm[3]).clamp(0.0, 1.0)) * (self.height as f32)).ceil() as u32;
+        let sw = ex.min(self.width).saturating_sub(sx.min(self.width));
+        let sh = ey.min(self.height).saturating_sub(sy.min(self.height));
+
         let uv_rect = transform.uv_rect_in_viewport(self.width, self.height, vp_norm);
         let fitted_w = (uv_rect[0] * (self.width as f32)).max(1.0);
         let fitted_h = (uv_rect[1] * (self.height as f32)).max(1.0);
@@ -548,9 +557,12 @@ impl ScenePass {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(active_blit_pipeline);
-            pass.set_bind_group(0, &self.blit_bind_group, &[]);
-            pass.draw(0..3, 0..1);
+            if sw > 0 && sh > 0 {
+                pass.set_scissor_rect(sx, sy, sw, sh);
+                pass.set_pipeline(active_blit_pipeline);
+                pass.set_bind_group(0, &self.blit_bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
             return;
         }
 
@@ -654,9 +666,12 @@ impl ScenePass {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        v_pass.set_pipeline(active_mitchell_v_pipeline);
-        v_pass.set_bind_group(0, &self.blit_bind_group, &[]);
-        v_pass.draw(0..3, 0..1);
+        if sw > 0 && sh > 0 {
+            v_pass.set_scissor_rect(sx, sy, sw, sh);
+            v_pass.set_pipeline(active_mitchell_v_pipeline);
+            v_pass.set_bind_group(0, &self.blit_bind_group, &[]);
+            v_pass.draw(0..3, 0..1);
+        }
     }
 
     /// Copies `SceneTex` to the final target view before Pass 2 SDF glass overlays.

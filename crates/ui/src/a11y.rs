@@ -3,9 +3,13 @@
 //! ARIA roles, slider ranges, toggle states, live OSD announcements, and hit bounds.
 
 use accesskit::{Action, Live, Node, NodeId, Rect, Role, Toggled, TreeId, TreeInfo, TreeUpdate};
+use hybrid_shaders::parse_hex_rgb;
 
 use crate::primitives::{HitRegion, HitTarget, RectPx, VirtualSlice};
-use crate::state::{ModalId, RecordingIndicatorMode, RepeatMode, UiState, BG_CONTROLS_CATALOG};
+use crate::state::{
+    BgControlInputType, ColorPickerTarget, ModalId, RecordingIndicatorMode, RepeatMode, UiState,
+    BG_CONTROLS_CATALOG,
+};
 
 pub const A11Y_ROOT_ID: NodeId = NodeId(1);
 pub const A11Y_TITLEBAR_ID: NodeId = NodeId(2);
@@ -28,21 +32,25 @@ fn find_bounds(hit_regions: &[HitRegion], target: &HitTarget) -> Option<RectPx> 
     hit_regions
         .iter()
         .find(|h| &h.target == target)
-        .map(|h| h.rect)
+        .and_then(HitRegion::clipped_rect)
 }
 
 struct TreeBuilder<'a> {
     nodes: Vec<(NodeId, Node)>,
     next_id: u64,
     hit_regions: &'a [HitRegion],
+    focused_target: Option<&'a HitTarget>,
+    focused_node: Option<NodeId>,
 }
 
 impl<'a> TreeBuilder<'a> {
-    fn new(hit_regions: &'a [HitRegion]) -> Self {
+    fn new(hit_regions: &'a [HitRegion], focused_target: Option<&'a HitTarget>) -> Self {
         Self {
             nodes: Vec::new(),
             next_id: 100,
             hit_regions,
+            focused_target,
+            focused_node: None,
         }
     }
 
@@ -50,6 +58,12 @@ impl<'a> TreeBuilder<'a> {
         let id = NodeId(self.next_id);
         self.next_id += 1;
         id
+    }
+
+    fn track_focus(&mut self, id: NodeId, target: &HitTarget) {
+        if self.focused_target == Some(target) {
+            self.focused_node = Some(id);
+        }
     }
 
     fn push_button(&mut self, parent_children: &mut Vec<NodeId>, label: &str, target: &HitTarget) {
@@ -62,6 +76,7 @@ impl<'a> TreeBuilder<'a> {
             node.add_action(Action::Focus);
             self.nodes.push((id, node));
             parent_children.push(id);
+            self.track_focus(id, target);
         }
     }
 
@@ -82,6 +97,28 @@ impl<'a> TreeBuilder<'a> {
             node.add_action(Action::Focus);
             self.nodes.push((id, node));
             parent_children.push(id);
+            self.track_focus(id, target);
+        }
+    }
+
+    fn push_checkbox(
+        &mut self,
+        parent_children: &mut Vec<NodeId>,
+        label: &str,
+        checked: bool,
+        target: &HitTarget,
+    ) {
+        if let Some(bounds) = find_bounds(self.hit_regions, target) {
+            let id = self.alloc_id();
+            let mut node = Node::new(Role::CheckBox);
+            node.set_label(label);
+            node.set_toggled(Toggled::from(checked));
+            node.set_bounds(to_ak_rect(bounds));
+            node.add_action(Action::Click);
+            node.add_action(Action::Focus);
+            self.nodes.push((id, node));
+            parent_children.push(id);
+            self.track_focus(id, target);
         }
     }
 
@@ -108,7 +145,135 @@ impl<'a> TreeBuilder<'a> {
             node.add_action(Action::Decrement);
             self.nodes.push((id, node));
             parent_children.push(id);
+            self.track_focus(id, target);
         }
+    }
+
+    fn push_dropdown_and_color_picker(&mut self, parent_children: &mut Vec<NodeId>, state: &UiState) {
+        if state.active_dropdown.is_some() {
+            for h in self.hit_regions {
+                if let HitTarget::DropdownOption(idx) = &h.target {
+                    if let Some(bounds) = h.clipped_rect() {
+                        let id = self.alloc_id();
+                        let mut node = Node::new(Role::ListBoxOption);
+                        node.set_label(format!("Option {}", idx + 1));
+                        node.set_bounds(to_ak_rect(bounds));
+                        node.add_action(Action::Click);
+                        node.add_action(Action::Focus);
+                        self.nodes.push((id, node));
+                        parent_children.push(id);
+                        self.track_focus(id, &h.target);
+                    }
+                }
+            }
+        }
+        if let Some(picker_target) = &state.active_color_picker {
+            self.push_button(
+                parent_children,
+                "Color Spectrum",
+                &HitTarget::ColorPickerSpectrum,
+            );
+            let rgb = active_color_picker_rgb(state, picker_target);
+            self.push_slider(
+                parent_children,
+                "Hue",
+                0.0,
+                360.0,
+                state.color_picker_hue.clamp(0.0, 360.0) as f64,
+                &HitTarget::ColorPickerChannel(0),
+            );
+            for (ch, lbl, comp) in [
+                (1u8, "Red Channel", rgb[0]),
+                (2u8, "Green Channel", rgb[1]),
+                (3u8, "Blue Channel", rgb[2]),
+            ] {
+                self.push_slider(
+                    parent_children,
+                    lbl,
+                    0.0,
+                    255.0,
+                    (comp.clamp(0.0, 1.0) * 255.0).round() as f64,
+                    &HitTarget::ColorPickerChannel(ch),
+                );
+            }
+            for h in self.hit_regions {
+                if let HitTarget::ColorPickerSwatch(idx) = &h.target {
+                    self.push_button(
+                        parent_children,
+                        &format!("Color Swatch {}", idx + 1),
+                        &h.target,
+                    );
+                }
+            }
+            self.push_button(
+                parent_children,
+                "Close Color Picker",
+                &HitTarget::ColorPickerClose,
+            );
+        }
+    }
+}
+
+fn active_color_picker_rgb(state: &UiState, target: &ColorPickerTarget) -> [f32; 3] {
+    match target {
+        ColorPickerTarget::Accent => {
+            parse_hex_rgb(&state.accent_hex).unwrap_or([0.231, 0.510, 0.965])
+        }
+        ColorPickerTarget::SubtitleFontColor => {
+            parse_hex_rgb(&state.subtitle_font_color).unwrap_or([1.0, 1.0, 1.0])
+        }
+        ColorPickerTarget::SubtitleBgColor => {
+            parse_hex_rgb(&state.subtitle_bg_color).unwrap_or([0.0, 0.0, 0.0])
+        }
+        ColorPickerTarget::BgControl(id) => match id.as_str() {
+            "bgDitherColor" => state.dither_cfg.wave_color,
+            "bgDitherBgColor" => state.dither_cfg.bg_color,
+            "bgParticlesColor" => state
+                .particles_cfg
+                .particle_colors
+                .first()
+                .copied()
+                .unwrap_or([1.0, 1.0, 1.0]),
+            "bgFaultyTint" => state.faulty_cfg.tint,
+            "bgGridmotionGradientColor" => state.gridmotion_cfg.gradient_color,
+            _ => [1.0, 1.0, 1.0],
+        },
+    }
+}
+
+fn bg_control_range_value(state: &UiState, id: &str, default_display: &str) -> f64 {
+    match id {
+        "bgDitherSpeed" => state.dither_cfg.wave_speed as f64,
+        "bgDitherFrequency" => state.dither_cfg.wave_frequency as f64,
+        "bgDitherAmplitude" => state.dither_cfg.wave_amplitude as f64,
+        "bgDitherPixelSize" => state.dither_cfg.pixel_size as f64,
+        "bgDitherColorNum" => state.dither_cfg.color_num as f64,
+        "bgParticlesCount" => state.particles_cfg.particle_count as f64,
+        "bgParticlesSpeed" => state.particles_cfg.speed as f64,
+        "bgParticlesSpread" => state.particles_cfg.particle_spread as f64,
+        "bgParticlesSize" => state.particles_cfg.particle_base_size as f64,
+        "bgFaultyScale" => state.faulty_cfg.scale as f64,
+        "bgFaultyGlitch" => state.faulty_cfg.glitch_amount as f64,
+        "bgFaultyScanlines" => state.faulty_cfg.scanline_intensity as f64,
+        "bgFaultyFlicker" => state.faulty_cfg.flicker_amount as f64,
+        "bgFaultyAberration" => state.faulty_cfg.chromatic_aberration as f64,
+        "bgFaultyCurvature" => state.faulty_cfg.curvature as f64,
+        "bgFaultyBrightness" => state.faulty_cfg.brightness as f64,
+        "bgGridmotionScale" => state.gridmotion_cfg.scale as f64,
+        "bgGridmotionSpeed" => state.gridmotion_cfg.speed as f64,
+        "bgGridmotionMaxMove" => state.gridmotion_cfg.max_move as f64,
+        _ => default_display.parse().unwrap_or(0.0),
+    }
+}
+
+fn bg_control_checkbox_state(state: &UiState, id: &str) -> bool {
+    match id {
+        "bgDitherMouse" => state.dither_cfg.enable_mouse_interaction,
+        "bgParticlesHover" => state.particles_cfg.move_particles_on_hover,
+        "bgParticlesAlpha" => state.particles_cfg.alpha_particles,
+        "bgFaultyMouse" => state.faulty_cfg.mouse_react,
+        "bgGridmotionAutoMove" => state.gridmotion_cfg.auto_move,
+        _ => false,
     }
 }
 
@@ -120,7 +285,7 @@ pub fn build_accessibility_tree(
     hit_regions: &[HitRegion],
     playlist_slice: &VirtualSlice,
 ) -> TreeUpdate {
-    let mut b = TreeBuilder::new(hit_regions);
+    let mut b = TreeBuilder::new(hit_regions, state.focused_target.as_ref());
     let mut root_children = Vec::new();
     let mut focus = A11Y_ROOT_ID;
 
@@ -170,6 +335,19 @@ pub fn build_accessibility_tree(
                 );
             }
             ModalId::Subtitles => {
+                for trk in &state.subtitle_tracks {
+                    let lbl = if trk.label.is_empty() {
+                        format!("Subtitle Track {}", trk.id)
+                    } else {
+                        trk.label.clone()
+                    };
+                    b.push_toggle_button(
+                        &mut modal_children,
+                        &lbl,
+                        trk.selected,
+                        &HitTarget::SubtitleTrackSelect(trk.id),
+                    );
+                }
                 b.push_button(
                     &mut modal_children,
                     "Load External Subtitle",
@@ -188,8 +366,8 @@ pub fn build_accessibility_tree(
                 b.push_slider(
                     &mut modal_children,
                     "Subtitle Delay",
-                    -600.0,
-                    600.0,
+                    -10.0,
+                    10.0,
                     state.subtitle_delay_secs,
                     &HitTarget::SubDelaySlider,
                 );
@@ -201,12 +379,22 @@ pub fn build_accessibility_tree(
                     state.subtitle_font_size as f64,
                     &HitTarget::SubtitleFontSizeSlider,
                 );
+                b.push_button(
+                    &mut modal_children,
+                    "Subtitle Font Color",
+                    &HitTarget::SubtitleFontColorPicker,
+                );
+                b.push_button(
+                    &mut modal_children,
+                    "Subtitle Background Color",
+                    &HitTarget::SubtitleBgColorPicker,
+                );
                 b.push_slider(
                     &mut modal_children,
                     "Subtitle Background Opacity",
                     0.0,
-                    1.0,
-                    (state.subtitle_bg_opacity_pct as f64) / 100.0,
+                    100.0,
+                    state.subtitle_bg_opacity_pct as f64,
                     &HitTarget::SubtitleBgOpacitySlider,
                 );
             }
@@ -221,6 +409,19 @@ pub fn build_accessibility_tree(
                     "Dubs Mode Preset",
                     &HitTarget::AudioPresetDubs,
                 );
+                for trk in &state.audio_tracks {
+                    let lbl = if trk.label.is_empty() {
+                        format!("Audio Track {}", trk.id)
+                    } else {
+                        trk.label.clone()
+                    };
+                    b.push_toggle_button(
+                        &mut modal_children,
+                        &lbl,
+                        trk.selected,
+                        &HitTarget::AudioTrackSelect(trk.id),
+                    );
+                }
                 b.push_button(
                     &mut modal_children,
                     "Audio Delay -100ms",
@@ -298,7 +499,13 @@ pub fn build_accessibility_tree(
                     input.add_action(Action::SetValue);
                     b.nodes.push((id, input));
                     modal_children.push(id);
+                    b.track_focus(id, &HitTarget::ShortcutSearch);
                 }
+                b.push_button(
+                    &mut modal_children,
+                    "Accent Color",
+                    &HitTarget::SettingsAccentPicker,
+                );
                 for (id_str, _cat, label, combo) in state.filtered_shortcuts().into_iter().take(52)
                 {
                     let target = HitTarget::ShortcutRebind(id_str.to_string());
@@ -352,6 +559,7 @@ pub fn build_accessibility_tree(
                     input.add_action(Action::SetValue);
                     b.nodes.push((id, input));
                     modal_children.push(id);
+                    b.track_focus(id, &HitTarget::NetworkStreamInput);
                 }
                 b.push_button(
                     &mut modal_children,
@@ -386,10 +594,38 @@ pub fn build_accessibility_tree(
                     .iter()
                     .filter(|c| c.bg == state.welcome_background)
                 {
+                    let target = HitTarget::BgControlInput(ctrl.id.to_string());
+                    match ctrl.input_type {
+                        BgControlInputType::Range { min, max, .. } => {
+                            let min_f = min.parse::<f64>().unwrap_or(0.0);
+                            let max_f = max.parse::<f64>().unwrap_or(1.0);
+                            let val = bg_control_range_value(state, ctrl.id, ctrl.default_display);
+                            b.push_slider(&mut modal_children, ctrl.label, min_f, max_f, val, &target);
+                        }
+                        BgControlInputType::Checkbox => {
+                            let checked = bg_control_checkbox_state(state, ctrl.id);
+                            b.push_checkbox(&mut modal_children, ctrl.label, checked, &target);
+                        }
+                        BgControlInputType::Color | BgControlInputType::Select => {
+                            b.push_button(&mut modal_children, ctrl.label, &target);
+                        }
+                    }
+                }
+                b.push_button(
+                    &mut modal_children,
+                    "Add Custom Images",
+                    &HitTarget::BgGridmotionAddImages,
+                );
+                b.push_button(
+                    &mut modal_children,
+                    "Clear Custom Images",
+                    &HitTarget::BgGridmotionClearImages,
+                );
+                for idx in 0..state.gridmotion_custom_pictures.len() {
                     b.push_button(
                         &mut modal_children,
-                        ctrl.label,
-                        &HitTarget::BgControlInput(ctrl.id.to_string()),
+                        &format!("Remove Custom Image {}", idx + 1),
+                        &HitTarget::BgGridmotionRemoveImage(idx),
                     );
                 }
                 if state.bg_accordion_open {
@@ -409,6 +645,7 @@ pub fn build_accessibility_tree(
                 }
             }
         }
+        b.push_dropdown_and_color_picker(&mut modal_children, state);
 
         let mut modal_node = Node::new(Role::Dialog);
         modal_node.set_label(match modal {
@@ -601,22 +838,33 @@ pub fn build_accessibility_tree(
                 search.add_action(Action::SetValue);
                 b.nodes.push((id, search));
                 pl_children.push(id);
+                b.track_focus(id, &HitTarget::PlaylistSearch);
             }
 
             let filtered = state.playlist.filtered_items();
             let mut list_children = Vec::new();
             for row_pos in playlist_slice.start_index..playlist_slice.end_index {
                 if let Some((orig_idx, item)) = filtered.get(row_pos) {
-                    if let Some(bounds) =
-                        find_bounds(hit_regions, &HitTarget::PlaylistRow(*orig_idx))
-                    {
+                    let row_target = HitTarget::PlaylistRow(*orig_idx);
+                    if let Some(bounds) = find_bounds(hit_regions, &row_target) {
                         let row_id = b.alloc_id();
                         let mut row = Node::new(Role::ListItem);
                         row.set_label(item.name.as_str());
                         row.set_bounds(to_ak_rect(bounds));
                         row.add_action(Action::Click);
+                        row.add_action(Action::Focus);
+                        let mut row_kids = Vec::new();
+                        b.push_button(
+                            &mut row_kids,
+                            &format!("Remove {}", item.name),
+                            &HitTarget::PlaylistRowRemove(*orig_idx),
+                        );
+                        if !row_kids.is_empty() {
+                            row.set_children(row_kids);
+                        }
                         b.nodes.push((row_id, row));
                         list_children.push(row_id);
+                        b.track_focus(row_id, &row_target);
                     }
                 }
             }
@@ -632,6 +880,32 @@ pub fn build_accessibility_tree(
             pl.set_children(pl_children);
             b.nodes.push((A11Y_PLAYLIST_ID, pl));
             root_children.push(A11Y_PLAYLIST_ID);
+        }
+
+        // Interactive overlays (Unlock button, Screenshot carousel, Recording actions, Dropdowns, Toasts)
+        b.push_button(&mut root_children, "Unlock Controls", &HitTarget::UnlockControls);
+        b.push_button(&mut root_children, "Stop Clip Recording", &HitTarget::RecordingStopClip);
+        b.push_button(&mut root_children, "Open Captures Folder", &HitTarget::RecordingOpenFolder);
+        b.push_button(&mut root_children, "Previous Screenshot", &HitTarget::CarouselPrev);
+        b.push_button(&mut root_children, "Next Screenshot", &HitTarget::CarouselNext);
+        b.push_button(&mut root_children, "Confirm Screenshot Action", &HitTarget::CarouselConfirm);
+        b.push_button(&mut root_children, "Close Screenshot Preview", &HitTarget::CarouselClose);
+        b.push_button(&mut root_children, "Open Screenshot Folder", &HitTarget::SinglePreviewOpenFolder);
+        b.push_dropdown_and_color_picker(&mut root_children, state);
+        b.push_button(&mut root_children, "Update yt-dlp Now", &HitTarget::ToastUpdateNow);
+        for toast in &state.toasts {
+            for (idx, act) in toast.actions.iter().enumerate() {
+                b.push_button(
+                    &mut root_children,
+                    act.label.as_str(),
+                    &HitTarget::ToastAction(toast.id, idx),
+                );
+            }
+            b.push_button(
+                &mut root_children,
+                "Dismiss Notification",
+                &HitTarget::ToastDismiss(toast.id),
+            );
         }
     }
 
@@ -681,6 +955,7 @@ pub fn build_accessibility_tree(
     root.set_children(root_children);
     b.nodes.insert(0, (A11Y_ROOT_ID, root));
 
+    let final_focus = b.focused_node.unwrap_or(focus);
     TreeUpdate {
         nodes: b.nodes,
         tree: Some(TreeInfo {
@@ -689,6 +964,6 @@ pub fn build_accessibility_tree(
             toolkit_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         }),
         tree_id: TreeId::ROOT,
-        focus,
+        focus: final_focus,
     }
 }

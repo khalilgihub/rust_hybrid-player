@@ -1828,3 +1828,148 @@ fn hdr10_and_scrgb_encode_clear_bars_welcome_and_mitchell_large_downscale() {
         );
     });
 }
+
+#[test]
+fn parse_hex_rejects_non_ascii_without_panicking() {
+    for bad in ["#動画", "#🔥🔥", "#あいう", "#12あ456", "🎉🎉", "#ab\u{00e9}"] {
+        assert_eq!(
+            hybrid_shaders::parse_hex_rgba(bad),
+            None,
+            "expected None for {bad:?}"
+        );
+        assert_eq!(
+            hybrid_shaders::parse_hex_rgb(bad),
+            None,
+            "expected None for {bad:?}"
+        );
+    }
+    assert!(hybrid_shaders::parse_hex_rgba("#fff").is_some());
+    assert!(hybrid_shaders::parse_hex_rgba("#11223344").is_some());
+}
+
+#[test]
+fn effect_lifecycle_should_render_dt_accumulates_30fps_interval() {
+    let mut lc = EffectLifecycle::default();
+    lc.fps_limit = Some(30.0);
+    let dt0 = lc.should_render_dt(0.0, 1.0 / 60.0);
+    assert!(dt0.is_some());
+    assert!(lc.should_render_dt(0.016, 1.0 / 60.0).is_none());
+    let dt1 = lc
+        .should_render_dt(0.034, 1.0 / 60.0)
+        .expect("should render at 34ms");
+    assert!(
+        (dt1 - 0.034).abs() < 1e-4,
+        "expected elapsed ~0.034s, got {dt1}"
+    );
+}
+
+#[test]
+fn dual_kawase_blur_radii_increase_monotonically_from_blur4_to_blur32() {
+    block_on(async {
+        let ctx = GpuContext::new_headless().await.expect("headless GPU");
+        let (w, h) = (320u32, 180u32);
+
+        // Sharp vertical black->red step at x = 160
+        let scene_tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("blur-order-scene"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let mut raw = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                if x >= 160 {
+                    raw[idx] = 255;
+                    raw[idx + 3] = 255;
+                } else {
+                    raw[idx + 3] = 255;
+                }
+            }
+        }
+        ctx.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &scene_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &raw,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        let scene_view = scene_tex.create_view(&Default::default());
+
+        let mut graph = RenderGraph::new(
+            &ctx.device,
+            &ctx.queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            w,
+            h,
+            EffectInstanceConfig::default(),
+        )
+        .expect("graph");
+
+        // Sample diffused red 14px left of the step edge (x = 146) at blur_px = 4, 8, 16, 32
+        let mut samples = Vec::new();
+        for blur_px in [4.0f32, 8.0, 16.0, 32.0] {
+            let (target_tex, target_view) = create_target(&ctx.device, w, h);
+            let mut glass = GlassRect::new(100.0, 20.0, 120.0, 140.0, 0.0, ThemeMode::Dark);
+            glass.blur_px = blur_px;
+            glass.saturation = 1.0;
+            glass.fill_color_0 = [0.0; 4];
+            glass.fill_color_1 = [0.0; 4];
+            glass.border_width = 0.0;
+            glass.shadow_blur = 0.0;
+            glass.shadow_color = [0.0; 4];
+
+            let mut enc = ctx.device.create_command_encoder(&Default::default());
+            graph.encode(
+                &ctx.device,
+                &ctx.queue,
+                &mut enc,
+                &target_view,
+                ClearContext::default(),
+                SceneSource::Video {
+                    texture_view: &scene_view,
+                    transform: VideoFrameTransform {
+                        video_width: w,
+                        video_height: h,
+                        fit_mode: VideoFitMode::Stretch,
+                        opacity: 1.0,
+                    },
+                },
+                &[glass],
+                0.0,
+            );
+            ctx.queue.submit(Some(enc.finish()));
+            let pixels = ctx.readback_texture(&target_tex, w, h).expect("readback");
+            let r = pixel_at(&pixels, w, 146, 90)[0];
+            samples.push((blur_px, r));
+        }
+
+        assert!(
+            samples[0].1 < samples[1].1
+                && samples[1].1 < samples[2].1
+                && samples[2].1 < samples[3].1,
+            "expected monotonic blur diffusion blur4 < blur8 < blur16 < blur32 at x=146, got {samples:?}"
+        );
+    });
+}

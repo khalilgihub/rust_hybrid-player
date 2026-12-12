@@ -286,8 +286,8 @@ impl AccordionPreviewGallery {
         dt_secs: f32,
     ) -> [bool; 4] {
         let mut rendered = [false; 4];
-        if self.bundle.dither.lifecycle.should_render(now_secs) {
-            self.bundle.dither.update(dt_secs);
+        if let Some(elapsed) = self.bundle.dither.lifecycle.should_render_dt(now_secs, dt_secs) {
+            self.bundle.dither.update(elapsed);
             self.bundle.dither.encode(
                 queue,
                 encoder,
@@ -297,8 +297,13 @@ impl AccordionPreviewGallery {
             );
             rendered[0] = true;
         }
-        if self.bundle.particles.lifecycle.should_render(now_secs) {
-            self.bundle.particles.update(dt_secs);
+        if let Some(elapsed) = self
+            .bundle
+            .particles
+            .lifecycle
+            .should_render_dt(now_secs, dt_secs)
+        {
+            self.bundle.particles.update(elapsed);
             self.bundle.particles.encode(
                 device,
                 queue,
@@ -309,8 +314,8 @@ impl AccordionPreviewGallery {
             );
             rendered[1] = true;
         }
-        if self.bundle.faulty.lifecycle.should_render(now_secs) {
-            self.bundle.faulty.update(dt_secs);
+        if let Some(elapsed) = self.bundle.faulty.lifecycle.should_render_dt(now_secs, dt_secs) {
+            self.bundle.faulty.update(elapsed);
             self.bundle.faulty.encode(
                 device,
                 queue,
@@ -321,8 +326,13 @@ impl AccordionPreviewGallery {
             );
             rendered[2] = true;
         }
-        if self.bundle.grid_motion.lifecycle.should_render(now_secs) {
-            self.bundle.grid_motion.update(dt_secs);
+        if let Some(elapsed) = self
+            .bundle
+            .grid_motion
+            .lifecycle
+            .should_render_dt(now_secs, dt_secs)
+        {
+            self.bundle.grid_motion.update(elapsed);
             self.bundle.grid_motion.encode(
                 device,
                 queue,

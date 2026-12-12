@@ -191,9 +191,172 @@ pub struct ScanStats {
     pub hit_dir_limit: bool,
 }
 
+pub const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+pub const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+pub const IO_REPARSE_TAG_CLOUD_BASE: u32 = 0x9000_001A;
+pub const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0x0000_F000;
+const IO_REPARSE_TAG_NAME_SURROGATE_BIT: u32 = 0x2000_0000;
+const IO_REPARSE_TAG_DFS: u32 = 0x8000_000A;
+const IO_REPARSE_TAG_DFSR: u32 = 0x8000_0012;
+const IO_REPARSE_TAG_NFS: u32 = 0x8000_0014;
+
+/// Returns `true` for Windows OneDrive / Cloud Files API placeholder tags
+/// (`IO_REPARSE_TAG_CLOUD` through `IO_REPARSE_TAG_CLOUD_F`: `0x9000_001A`..=`0x9000_F01A`).
+pub const fn is_cloud_placeholder_reparse_tag(tag: u32) -> bool {
+    (tag & !IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD_BASE
+}
+
+/// Returns `true` if a Windows reparse tag can redirect traversal outside the scanned local tree
+/// (NTFS junctions, symlinks, other name-surrogate reparse points, or DFS/NFS network links)
+/// or is invalid (`0`), while allowing OneDrive Files On-Demand cloud placeholders and other
+/// non-surrogate storage filters (e.g. WOF / Dedup).
+pub const fn is_disallowed_windows_reparse_tag(tag: u32) -> bool {
+    if tag == 0 {
+        return true;
+    }
+    if is_cloud_placeholder_reparse_tag(tag) {
+        return false;
+    }
+    tag == IO_REPARSE_TAG_MOUNT_POINT
+        || tag == IO_REPARSE_TAG_SYMLINK
+        || (tag & IO_REPARSE_TAG_NAME_SURROGATE_BIT) != 0
+        || tag == IO_REPARSE_TAG_DFS
+        || tag == IO_REPARSE_TAG_DFSR
+        || tag == IO_REPARSE_TAG_NFS
+}
+
+#[cfg(windows)]
+fn query_windows_reparse_tag(path: &Path) -> Option<u32> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    #[repr(C)]
+    struct FileTime {
+        low_date_time: u32,
+        high_date_time: u32,
+    }
+
+    #[repr(C)]
+    struct Win32FindDataW {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        file_size_high: u32,
+        file_size_low: u32,
+        reserved0: u32,
+        reserved1: u32,
+        file_name: [u16; 260],
+        alternate_file_name: [u16; 14],
+    }
+
+    const _: () = assert!(std::mem::size_of::<Win32FindDataW>() == 592);
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn FindFirstFileW(
+            file_name: *const u16,
+            find_file_data: *mut Win32FindDataW,
+        ) -> *mut c_void;
+        fn FindClose(find_file: *mut c_void) -> i32;
+    }
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    while matches!(wide.last().copied(), Some(0x005C | 0x002F)) {
+        wide.pop();
+    }
+    if wide.is_empty() {
+        return None;
+    }
+
+    // Apply extended-length prefix for long local drive paths so `FindFirstFileW` can inspect them.
+    let has_extended_prefix = wide.len() >= 4
+        && (wide[0] == 0x005C || wide[0] == 0x002F)
+        && (wide[1] == 0x005C || wide[1] == 0x002F)
+        && (wide[2] == 0x003F || wide[2] == 0x002E)
+        && (wide[3] == 0x005C || wide[3] == 0x002F);
+    if !has_extended_prefix
+        && wide.len() >= 248
+        && wide.len() >= 3
+        && u8::try_from(wide[0]).is_ok_and(|b| b.is_ascii_alphabetic())
+        && wide[1] == b':' as u16
+        && (wide[2] == 0x005C || wide[2] == 0x002F)
+    {
+        for c in &mut wide {
+            if *c == 0x002F {
+                *c = 0x005C;
+            }
+        }
+        let mut prefixed = Vec::with_capacity(wide.len() + 5);
+        prefixed.extend_from_slice(&[0x005C, 0x005C, 0x003F, 0x005C]);
+        prefixed.extend_from_slice(&wide);
+        wide = prefixed;
+    }
+
+    let check_start = if wide.len() >= 4
+        && (wide[0] == 0x005C || wide[0] == 0x002F)
+        && (wide[1] == 0x005C || wide[1] == 0x002F)
+        && (wide[2] == 0x003F || wide[2] == 0x002E)
+        && (wide[3] == 0x005C || wide[3] == 0x002F)
+    {
+        4
+    } else {
+        0
+    };
+    if wide[check_start..]
+        .iter()
+        .any(|&c| c == 0x002A || c == 0x003F || c == 0)
+    {
+        return None;
+    }
+    wide.push(0);
+
+    let mut data = std::mem::MaybeUninit::<Win32FindDataW>::zeroed();
+    // SAFETY: `wide` is NUL-terminated UTF-16 with no interior NULs, and `data` points to valid
+    // writable storage matching the Win32 `WIN32_FIND_DATAW` ABI layout.
+    let handle = unsafe { FindFirstFileW(wide.as_ptr(), data.as_mut_ptr()) };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: `FindFirstFileW` succeeded, so `handle` is valid and `data` is initialized.
+    let data = unsafe {
+        let _ = FindClose(handle);
+        data.assume_init()
+    };
+    if (data.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        Some(data.reserved0)
+    } else {
+        None
+    }
+}
+
+fn is_symlink_or_reparse_point(path: &Path, meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            // Inspect the Win32 reparse tag so NTFS junctions/symlinks (and other name surrogates
+            // or network links) are rejected while OneDrive Files On-Demand cloud placeholders
+            // (`IO_REPARSE_TAG_CLOUD*`) remain scannable. Fail closed if the tag cannot be queried.
+            return query_windows_reparse_tag(path).is_none_or(is_disallowed_windows_reparse_tag);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    false
+}
+
 /// Scans `root` recursively up to `FOLDER_SCAN_MAX_DEPTH` (8), `FOLDER_SCAN_MAX_FILES` (2000),
-/// and `FOLDER_SCAN_MAX_DIRS` (5000). Rejects UNC/SMB paths, skips symlinks and canonical duplicate
-/// directories, and returns matching media paths sorted naturally.
+/// and `FOLDER_SCAN_MAX_DIRS` (5000). Rejects UNC/SMB paths, skips symlinks and redirecting
+/// Windows reparse points (such as NTFS junctions) while permitting OneDrive cloud placeholders,
+/// deduplicates canonical directories, and returns matching media paths sorted naturally.
 pub fn scan_folder_for_media(root: &Path) -> Result<ScanStats, MediaScanError> {
     let raw = root.to_string_lossy();
     if is_unc_or_network_path(&raw) {
@@ -203,13 +366,16 @@ pub fn scan_folder_for_media(root: &Path) -> Result<ScanStats, MediaScanError> {
 
     let root_meta = fs::symlink_metadata(&normalized_root)
         .map_err(|_| MediaScanError::InvalidRoot(raw.to_string()))?;
-    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+    if is_symlink_or_reparse_point(&normalized_root, &root_meta) || !root_meta.is_dir() {
         return Err(MediaScanError::InvalidRoot(raw.into_owned()));
     }
 
     let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
     let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
     if let Ok(canon) = fs::canonicalize(&normalized_root) {
+        if is_unc_or_network_path(&canon.to_string_lossy()) {
+            return Err(MediaScanError::UncPathRejected(raw.into_owned()));
+        }
         visited_dirs.insert(canon);
     } else {
         visited_dirs.insert(normalized_root.clone());
@@ -241,17 +407,25 @@ pub fn scan_folder_for_media(root: &Path) -> Result<ScanStats, MediaScanError> {
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse_point(&path, &meta) {
                 continue;
             }
             if meta.is_dir() {
                 if depth < FOLDER_SCAN_MAX_DEPTH {
                     let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    if is_unc_or_network_path(&key.to_string_lossy()) {
+                        continue;
+                    }
                     if visited_dirs.insert(key) {
                         queue.push_back((path, depth + 1));
                     }
                 }
             } else if meta.is_file() && is_media_extension(&path) {
+                if let Ok(canon) = fs::canonicalize(&path) {
+                    if is_unc_or_network_path(&canon.to_string_lossy()) {
+                        continue;
+                    }
+                }
                 files.push(path);
             }
         }

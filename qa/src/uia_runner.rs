@@ -27,14 +27,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
     MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
-    SendInput, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
+    MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClientRect, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
     GetWindowThreadProcessId, GWL_EXSTYLE, GWL_STYLE, IsWindow, IsWindowVisible,
-    PW_RENDERFULLCONTENT, SM_CXSCREEN, SM_CYSCREEN, SetForegroundWindow, WS_CAPTION,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+    PW_RENDERFULLCONTENT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SetForegroundWindow, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
 };
 
 use crate::pixel_diff::RgbaImageBuffer;
@@ -96,7 +97,7 @@ impl AppLaunchConfig {
             args: Vec::new(),
             working_dir: None,
             mute_audio: true,
-            window_wait_timeout: Duration::from_secs(12),
+            window_wait_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -112,8 +113,8 @@ impl LaunchedApp {
         let mut cmd = Command::new(&cfg.binary_path);
         cmd.args(&cfg.args)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         if let Some(dir) = &cfg.working_dir {
             cmd.current_dir(dir);
         }
@@ -278,12 +279,27 @@ pub fn run_headless_snapshot_cli(
         .spawn()
         .map_err(|e| QaError::Process(format!("failed to spawn headless snapshot: {e}")))?;
 
+    // Drain piped stdout/stderr on background threads so >4KB child output cannot deadlock.
+    let stdout_drain = child.stdout.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut sink = std::io::sink();
+            let _ = std::io::copy(&mut pipe, &mut sink);
+        })
+    });
+    let stderr_drain = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut pipe, &mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+
     let deadline = Instant::now() + timeout;
-    loop {
+    let res = loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) if status.success() => break Ok(()),
             Ok(Some(status)) => {
-                return Err(QaError::Process(format!(
+                break Err(QaError::Process(format!(
                     "headless snapshot failed with exit status {status}"
                 )));
             }
@@ -291,16 +307,33 @@ pub fn run_headless_snapshot_cli(
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(QaError::Process(format!(
+                break Err(QaError::Process(format!(
                     "headless snapshot timed out after {timeout:?}"
                 )));
             }
             Err(e) => {
                 let _ = child.kill();
-                return Err(QaError::Process(format!("wait failed: {e}")));
+                let _ = child.wait();
+                break Err(QaError::Process(format!("wait failed: {e}")));
             }
         }
+    };
+
+    if let Some(h) = stdout_drain {
+        let _ = h.join();
     }
+    let stderr_text = stderr_drain
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    res.map_err(|e| {
+        let trimmed = stderr_text.trim();
+        if trimmed.is_empty() {
+            e
+        } else {
+            QaError::Process(format!("{e} (stderr: {trimmed})"))
+        }
+    })
 }
 
 struct EnumSearch {
@@ -315,8 +348,8 @@ unsafe extern "system" fn enum_windows_for_pid(hwnd: HWND, lparam: LPARAM) -> BO
     if pid == ctx.target_pid && IsWindowVisible(hwnd).as_bool() {
         let mut rect = RECT::default();
         if GetWindowRect(hwnd, &mut rect).is_ok()
-            && (rect.right - rect.left) > 32
-            && (rect.bottom - rect.top) > 32
+            && (rect.right - rect.left) >= 300
+            && (rect.bottom - rect.top) >= 200
         {
             ctx.found = Some(hwnd);
             return BOOL(0);
@@ -531,27 +564,39 @@ pub struct UiaNodeInfo {
     pub depth: usize,
 }
 
+struct ComGuard(bool);
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
 /// Windows UI Automation (`IUIAutomation`) session for querying `accesskit` control trees.
+///
+/// Field declaration order guarantees `automation` is dropped *before* `_com_guard`
+/// calls `CoUninitialize()`.
 pub struct UiaSession {
     automation: IUIAutomation,
-    com_initialized: bool,
+    _com_guard: ComGuard,
 }
 
 impl UiaSession {
     pub fn new() -> Result<Self> {
         unsafe {
             let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let com_initialized = hr.is_ok();
+            let com_guard = ComGuard(hr.is_ok());
             let automation: IUIAutomation =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).map_err(|e| {
-                    if com_initialized {
-                        CoUninitialize();
-                    }
                     QaError::Win32(format!("CoCreateInstance(CUIAutomation) failed: {e}"))
                 })?;
             Ok(Self {
                 automation,
-                com_initialized,
+                _com_guard: com_guard,
             })
         }
     }
@@ -660,16 +705,6 @@ impl UiaSession {
             pattern
                 .Invoke()
                 .map_err(|e| QaError::Win32(format!("InvokePattern::Invoke failed: {e}")))
-        }
-    }
-}
-
-impl Drop for UiaSession {
-    fn drop(&mut self) {
-        if self.com_initialized {
-            unsafe {
-                CoUninitialize();
-            }
         }
     }
 }
@@ -783,7 +818,9 @@ impl InputInjector {
                 abs_x,
                 abs_y,
                 0,
-                MOUSE_EVENT_FLAGS(MOUSEEVENTF_MOVE.0 | MOUSEEVENTF_ABSOLUTE.0),
+                MOUSE_EVENT_FLAGS(
+                    MOUSEEVENTF_MOVE.0 | MOUSEEVENTF_ABSOLUTE.0 | MOUSEEVENTF_VIRTUALDESK.0,
+                ),
             ),
             mouse_input(abs_x, abs_y, x_data, down_flag),
         ])?;
@@ -798,7 +835,9 @@ impl InputInjector {
                 abs_x,
                 abs_y,
                 0,
-                MOUSE_EVENT_FLAGS(MOUSEEVENTF_MOVE.0 | MOUSEEVENTF_ABSOLUTE.0),
+                MOUSE_EVENT_FLAGS(
+                    MOUSEEVENTF_MOVE.0 | MOUSEEVENTF_ABSOLUTE.0 | MOUSEEVENTF_VIRTUALDESK.0,
+                ),
             ),
             mouse_input(abs_x, abs_y, detents * 120, MOUSEEVENTF_WHEEL),
         ])
@@ -848,10 +887,12 @@ fn mouse_input(dx: i32, dy: i32, mouse_data: i32, flags: MOUSE_EVENT_FLAGS) -> I
 }
 
 fn to_absolute_coords(screen_x: i32, screen_y: i32) -> (i32, i32) {
-    let w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1);
-    let h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(1);
-    let ax = ((screen_x as i64 * 65535) / (w as i64 - 1).max(1)).clamp(0, 65535) as i32;
-    let ay = ((screen_y as i64 * 65535) / (h as i64 - 1).max(1)).clamp(0, 65535) as i32;
+    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1);
+    let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1);
+    let ax = (((screen_x - vx) as i64 * 65535) / (vw as i64 - 1).max(1)).clamp(0, 65535) as i32;
+    let ay = (((screen_y - vy) as i64 * 65535) / (vh as i64 - 1).max(1)).clamp(0, 65535) as i32;
     (ax, ay)
 }
 

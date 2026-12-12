@@ -415,7 +415,10 @@ pub fn normalize_youtube_watch_key(value: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let unwrapped = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("ytdl://") {
+    let unwrapped = if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("ytdl://"))
+    {
         let rest = trimmed[7..].trim();
         if rest.len() == 11
             && rest
