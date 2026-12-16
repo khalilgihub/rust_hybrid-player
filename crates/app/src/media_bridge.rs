@@ -722,6 +722,19 @@ impl MediaBridge {
         false
     }
 
+    fn apply_demuxer_cache_for_source(mpv: &MpvClient, path: &str) {
+        let is_network = normalize_network_media_url(path).is_some()
+            || path.starts_with("http://")
+            || path.starts_with("https://");
+        let (max_bytes, max_back_bytes) = if is_network {
+            ("150MiB", "50MiB")
+        } else {
+            ("48MiB", "16MiB")
+        };
+        let _ = mpv.set_property_string("demuxer-max-bytes", max_bytes);
+        let _ = mpv.set_property_string("demuxer-max-back-bytes", max_back_bytes);
+    }
+
     fn spawn_mpv_load_file(&self, mpv: Arc<MpvClient>, path: String, start_secs: Option<f64>) {
         let seq = self.latest_mpv_load_seq.fetch_add(1, Ordering::AcqRel) + 1;
         let latest = Arc::clone(&self.latest_mpv_load_seq);
@@ -730,6 +743,7 @@ impl MediaBridge {
             if latest.load(Ordering::Acquire) != seq {
                 return;
             }
+            Self::apply_demuxer_cache_for_source(&mpv, &path);
             if let Err(err) = mpv.load_file_at(&path, start_secs).await {
                 if latest.load(Ordering::Acquire) == seq {
                     let _ = tx.send(BridgeAsyncMsg::Toast {
@@ -1556,6 +1570,11 @@ impl MediaBridge {
         self.paused_frame_data = None;
         self.hide_paused_frame();
         self.ui.welcome_active = false;
+        // `loadfile` starts playback immediately. mpv does not emit a `pause` event when
+        // pause was already false, so the UI must be seeded here or it stays stuck in
+        // the paused state (frozen paused-frame overlay + audio still playing) — most
+        // visibly when opening a file from the Welcome screen's Recently Played list.
+        self.apply_pause_ui_state(false);
         if self.ui.active_modal == Some(ModalId::BgSettings)
             || self.ui.closing_modal == Some(ModalId::BgSettings)
         {
@@ -2149,6 +2168,7 @@ impl MediaBridge {
                     }
                 }
                 self.apply_quality_switch_playback_restore();
+                self.sync_playback_state_from_mpv();
                 self.finish_loading(false);
                 self.try_execute_pending_resume();
             }
@@ -2173,6 +2193,7 @@ impl MediaBridge {
                     }
                 }
                 self.apply_quality_switch_playback_restore();
+                self.sync_playback_state_from_mpv();
                 self.finish_loading(false);
                 self.try_execute_pending_resume();
             }
@@ -2259,6 +2280,7 @@ impl MediaBridge {
                                         if latest.load(Ordering::Acquire) != seq {
                                             return;
                                         }
+                                        Self::apply_demuxer_cache_for_source(&mpv_clone, &target_url);
                                         if let Err(err) = mpv_clone
                                             .load_file_at(
                                                 &target_url,
@@ -2402,22 +2424,49 @@ impl MediaBridge {
         }
     }
 
+    /// Applies mpv's authoritative pause state to every UI mirror of it.
+    ///
+    /// mpv does not emit a `pause` property-change event when `pause` keeps its value
+    /// across a `loadfile`. Callers that start or restore playback must therefore seed
+    /// this state themselves, otherwise `ui.playing` can stay `false` while mpv is
+    /// actually playing (stale paused-frame drawn over live video, Play icon shown,
+    /// audio still running).
+    fn apply_pause_ui_state(&mut self, paused: bool) {
+        let has_media = self.current_file.is_some() && !self.ui.welcome_active;
+        let (playing, center_play, smtc_status) = resolve_pause_ui_state(has_media, paused);
+        self.ui.playing = playing;
+        self.ui.center_play_visible = center_play;
+        if playing {
+            self.hide_paused_frame();
+        } else {
+            self.schedule_paused_frame_capture(Duration::from_millis(120));
+        }
+        if let Some(smtc) = &self.smtc {
+            let _ = smtc.set_playback_status(smtc_status);
+        }
+    }
+
+    /// Re-reads mpv's current pause state and reconciles the UI with it.
+    /// Used at reliable sync points (file loaded / playback restart) to recover from
+    /// dropped or misordered property-change events.
+    fn sync_playback_state_from_mpv(&mut self) {
+        let Some(mpv) = self.mpv.as_ref().map(Arc::clone) else {
+            return;
+        };
+        if let Some(paused) = mpv
+            .get_property_json("pause")
+            .ok()
+            .and_then(|v| v.as_bool())
+        {
+            self.apply_pause_ui_state(paused);
+        }
+    }
+
     fn handle_mpv_property(&mut self, name: &str, value: &Value) {
         match name {
             "pause" => {
                 let paused = value.as_bool().unwrap_or(false);
-                let has_media = self.current_file.is_some() && !self.ui.welcome_active;
-                let (playing, center_play, smtc_status) = resolve_pause_ui_state(has_media, paused);
-                self.ui.playing = playing;
-                self.ui.center_play_visible = center_play;
-                if playing {
-                    self.hide_paused_frame();
-                } else {
-                    self.schedule_paused_frame_capture(Duration::from_millis(120));
-                }
-                if let Some(smtc) = &self.smtc {
-                    let _ = smtc.set_playback_status(smtc_status);
-                }
+                self.apply_pause_ui_state(paused);
             }
             "time-pos" => {
                 if let Some(t) = value.as_f64() {
@@ -2497,6 +2546,17 @@ impl MediaBridge {
                 if let Some(title) = value.as_str() {
                     let trimmed = title.trim();
                     if !trimmed.is_empty() {
+                        // Parity with Electron (`app.js:1285-1289`): local files always keep their
+                        // filename in the titlebar so embedded/copy-pasted MKV title tags or stale
+                        // mpv `media-title` events across playlist transitions never overwrite the
+                        // active file name.
+                        let is_network = self
+                            .current_file
+                            .as_deref()
+                            .is_some_and(|p| normalize_network_media_url(p).is_some());
+                        if !self.is_youtube && !is_network {
+                            return;
+                        }
                         if self.is_youtube {
                             let current_vid =
                                 self.current_file.as_deref().and_then(extract_youtube_id);
@@ -2942,6 +3002,7 @@ impl MediaBridge {
                                     if latest.load(Ordering::Acquire) != seq {
                                         return;
                                     }
+                                    Self::apply_demuxer_cache_for_source(&mpv_clone, &target_url);
                                     if let Err(err) = mpv_clone
                                         .load_file_at(
                                             &target_url,
@@ -4379,6 +4440,7 @@ impl MediaBridge {
                         if latest.load(Ordering::Acquire) != seq {
                             return;
                         }
+                        Self::apply_demuxer_cache_for_source(&mpv_clone, &target_url);
                         if let Err(err) = mpv_clone
                             .load_file_at(
                                 &target_url,
@@ -7218,6 +7280,33 @@ mod tests {
     }
 
     #[test]
+    fn loading_media_seeds_playing_state_even_without_a_pause_event() {
+        let rt = Arc::new(Runtime::new().unwrap());
+        let dir = std::env::temp_dir().join(format!(
+            "hybrid-load-play-state-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let mut bridge = MediaBridge::new(dir, rt);
+
+        // Simulate the "Recently Played" path: the app was on Welcome (playing=false),
+        // then a file is loaded. mpv starts playing but emits no `pause` event because
+        // its pause property never changed.
+        assert!(!bridge.ui.playing);
+        bridge.current_file = Some("video.mkv".to_string());
+        bridge.ui.welcome_active = false;
+        bridge.ui.paused_frame_visible = true;
+        bridge.apply_pause_ui_state(false);
+
+        assert!(bridge.ui.playing, "UI must reflect that mpv started playing");
+        assert!(
+            !bridge.ui.paused_frame_visible,
+            "stale paused-frame overlay must be hidden"
+        );
+        assert!(!bridge.ui.center_play_visible);
+    }
+
+    #[test]
     fn resolve_pause_ui_state_stays_stopped_while_idle_on_welcome() {
         assert_eq!(
             resolve_pause_ui_state(false, false),
@@ -8486,6 +8575,65 @@ mod tests {
             b"precious-bytes",
             "failed cross-volume fallback must never delete a pre-existing destination file"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_file_title_is_not_overwritten_by_mpv_media_title() {
+        let dir = std::env::temp_dir().join(format!(
+            "hybrid-local-title-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let mut bridge = MediaBridge::new(dir.clone(), rt);
+
+        let ep2 = PlaylistItem {
+            id: "ep2".to_string(),
+            path: "C:\\Videos\\[Judas] Boku no Hero Academia S2 - 02.mkv".to_string(),
+            title: "[Judas] Boku no Hero Academia S2 - 02.mkv".to_string(),
+            duration: None,
+            is_url: false,
+            thumbnail: None,
+        };
+        bridge.load_media_item(&ep2);
+        assert_eq!(
+            bridge.ui.window_title,
+            "[Judas] Boku no Hero Academia S2 - 02.mkv — Hybrid Player"
+        );
+
+        // Embedded MKV metadata or stale mpv media-title from episode 00 must NOT overwrite local filename
+        bridge.handle_mpv_property(
+            "media-title",
+            &serde_json::Value::String("My Hero Academia S2 - 00 - Hero Note".to_string()),
+        );
+        assert_eq!(
+            bridge.ui.window_title,
+            "[Judas] Boku no Hero Academia S2 - 02.mkv — Hybrid Player"
+        );
+        assert_eq!(
+            bridge.current_title.as_deref(),
+            Some("[Judas] Boku no Hero Academia S2 - 02.mkv")
+        );
+
+        // Network streams should still accept mpv media-title updates
+        let stream = PlaylistItem {
+            id: "stream".to_string(),
+            path: "https://example.com/live/stream.m3u8".to_string(),
+            title: "Network Stream".to_string(),
+            duration: None,
+            is_url: true,
+            thumbnail: None,
+        };
+        bridge.load_media_item(&stream);
+        bridge.handle_mpv_property(
+            "media-title",
+            &serde_json::Value::String("Live Channel HD".to_string()),
+        );
+        assert_eq!(bridge.ui.window_title, "Live Channel HD — Hybrid Player");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

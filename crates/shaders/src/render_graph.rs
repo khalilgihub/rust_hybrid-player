@@ -440,15 +440,18 @@ impl CompositorOp {
 
 /// Complete frame compositor uniting Pass 0 (`ScenePass`), Pass 1 (`DualKawaseBlur`),
 /// Pass 2 (`SdfGlassPass` + Chameleon skins + `UiQuadPass` z-ordered & scissor-clipped),
-/// surface resize, and `400x240 @ 30fps` accordion preview textures.
+/// surface resize, and lazily-allocated `400x240 @ 30fps` accordion preview textures.
 pub struct FrameCompositor {
     pub graph: RenderGraph,
     pub ui_quads: UiQuadPass,
-    pub previews: AccordionPreviewGallery,
+    pub previews: Option<AccordionPreviewGallery>,
 }
 
 impl FrameCompositor {
     /// Creates a new compositor targeting `present_format` at `(width, height)`.
+    ///
+    /// `AccordionPreviewGallery` is allocated lazily via [`Self::ensure_previews`] /
+    /// [`Self::update_previews`] only when the background picker accordion is open.
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -458,31 +461,57 @@ impl FrameCompositor {
         instance: EffectInstanceConfig,
     ) -> Result<Self, ShaderError> {
         let graph = RenderGraph::new(device, queue, present_format, width, height, instance)?;
-        let mut ui_quads = UiQuadPass::new(device, queue, present_format);
-        let previews = AccordionPreviewGallery::new(device, queue);
-
-        for (kind, id) in [
-            (WelcomeBackgroundKind::Dither, UiTextureId::PREVIEW_DITHER),
-            (
-                WelcomeBackgroundKind::Particles,
-                UiTextureId::PREVIEW_PARTICLES,
-            ),
-            (WelcomeBackgroundKind::Faulty, UiTextureId::PREVIEW_FAULTY),
-            (
-                WelcomeBackgroundKind::Gridmotion,
-                UiTextureId::PREVIEW_GRIDMOTION,
-            ),
-        ] {
-            if let Some(view) = previews.view(kind) {
-                ui_quads.register_view(device, id, view);
-            }
-        }
+        let ui_quads = UiQuadPass::new(device, queue, present_format);
 
         Ok(Self {
             graph,
             ui_quads,
-            previews,
+            previews: None,
         })
+    }
+
+    /// Lazily allocates the `400x240 @ 30fps` accordion preview gallery and registers its
+    /// texture views with `ui_quads`.
+    pub fn ensure_previews(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> &mut AccordionPreviewGallery {
+        if self.previews.is_none() {
+            let previews = AccordionPreviewGallery::new(device, queue);
+            for (kind, id) in [
+                (WelcomeBackgroundKind::Dither, UiTextureId::PREVIEW_DITHER),
+                (
+                    WelcomeBackgroundKind::Particles,
+                    UiTextureId::PREVIEW_PARTICLES,
+                ),
+                (WelcomeBackgroundKind::Faulty, UiTextureId::PREVIEW_FAULTY),
+                (
+                    WelcomeBackgroundKind::Gridmotion,
+                    UiTextureId::PREVIEW_GRIDMOTION,
+                ),
+            ] {
+                if let Some(view) = previews.view(kind) {
+                    self.ui_quads.register_view(device, id, view);
+                }
+            }
+            self.previews = Some(previews);
+        }
+        self.previews.as_mut().expect("previews just initialized")
+    }
+
+    /// Releases the lazily-allocated accordion preview gallery and its registered texture views.
+    pub fn release_previews(&mut self) {
+        if self.previews.take().is_some() {
+            for id in [
+                UiTextureId::PREVIEW_DITHER,
+                UiTextureId::PREVIEW_PARTICLES,
+                UiTextureId::PREVIEW_FAULTY,
+                UiTextureId::PREVIEW_GRIDMOTION,
+            ] {
+                self.ui_quads.remove_texture(id);
+            }
+        }
     }
 
     /// Resizes `SceneTex` and rebuilds the Dual-Kawase blur pyramid if surface dimensions changed.
@@ -586,18 +615,18 @@ impl FrameCompositor {
         now_secs: f64,
         dt_secs: f32,
     ) -> [bool; 4] {
-        self.previews
-            .render_due_previews(device, queue, encoder, now_secs, dt_secs)
+        let previews = self.ensure_previews(device, queue);
+        previews.render_due_previews(device, queue, encoder, now_secs, dt_secs)
     }
 
     /// Returns the `400x240` offscreen texture for `kind` (for readback/export).
     pub fn preview_texture(&self, kind: WelcomeBackgroundKind) -> Option<&wgpu::Texture> {
-        self.previews.texture(kind)
+        self.previews.as_ref().and_then(|p| p.texture(kind))
     }
 
     /// Returns the `400x240` offscreen texture view for `kind`.
     pub fn preview_texture_view(&self, kind: WelcomeBackgroundKind) -> Option<&wgpu::TextureView> {
-        self.previews.view(kind)
+        self.previews.as_ref().and_then(|p| p.view(kind))
     }
 
     /// Returns the bound [`UiTextureId`] for sampling `kind`'s `400x240` preview inside a [`UiTexturedQuad`].

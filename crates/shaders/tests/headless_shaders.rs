@@ -796,7 +796,11 @@ fn frame_compositor_clipping_and_accordion_preview_resize() {
         .expect("FrameCompositor");
 
         // Render 400x240 @ 30fps previews
-        compositor.previews.bundle.dither.set_time(1.0);
+        compositor
+            .ensure_previews(&ctx.device, &ctx.queue)
+            .bundle
+            .dither
+            .set_time(1.0);
         let mut enc_prev = ctx.device.create_command_encoder(&Default::default());
         let due = compositor.update_previews(&ctx.device, &ctx.queue, &mut enc_prev, 0.0, 0.016);
         assert_eq!(due, [true, true, true, true]);

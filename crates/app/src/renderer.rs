@@ -84,17 +84,22 @@ struct TextCacheKey {
     brand_font: bool,
 }
 
+const MAX_TEXT_TEXTURES: usize = 256;
+const MAX_SVG_TEXTURES: usize = 128;
+
 /// Bridges `HybridUi` primitives (`TextEngine`, `SvgRasterizer`, `UiFrameOutput`) onto
 /// `hybrid_shaders::FrameCompositor` (`SdfGlassRect` + `UiTexturedQuad`).
 pub struct UiGpuBridge {
     pub compositor: FrameCompositor,
     pub text_engine: TextEngine,
     pub svg_rasterizer: SvgRasterizer,
-    svg_textures: HashMap<SvgCacheKey, UiTextureId>,
-    text_textures: HashMap<TextCacheKey, Option<(UiTextureId, u32, u32)>>,
+    svg_textures: HashMap<SvgCacheKey, (UiTextureId, u64)>,
+    text_textures: HashMap<TextCacheKey, (Option<(UiTextureId, u32, u32)>, u64)>,
+    cache_frame_tick: u64,
     image_textures: HashMap<String, (UiTextureId, u32, u32)>,
     image_key_order: VecDeque<String>,
     last_welcome_bg: Option<WelcomeBackgroundKind>,
+    cached_custom_pictures: Vec<String>,
 }
 
 impl UiGpuBridge {
@@ -115,9 +120,11 @@ impl UiGpuBridge {
             svg_rasterizer: SvgRasterizer::new(),
             svg_textures: HashMap::new(),
             text_textures: HashMap::new(),
+            cache_frame_tick: 0,
             image_textures: HashMap::new(),
             image_key_order: VecDeque::new(),
             last_welcome_bg: None,
+            cached_custom_pictures: Vec::new(),
         })
     }
 
@@ -205,33 +212,41 @@ impl UiGpuBridge {
             gridmotion,
         );
 
-        let preview_bundle = &mut self.compositor.previews.bundle;
-        preview_bundle.faulty.config.curvature = if ui_state.faulty_cfg.curvature > 0.0 {
-            ui_state.faulty_cfg.curvature
-        } else {
-            0.14
-        };
-        preview_bundle.faulty.config.glitch_amount = ui_state.faulty_cfg.glitch_amount;
-        preview_bundle.faulty.config.scanline_intensity = ui_state.faulty_cfg.scanline_intensity;
-        preview_bundle.faulty.config.flicker_amount = ui_state.faulty_cfg.flicker_amount;
-        preview_bundle.faulty.config.chromatic_aberration =
-            ui_state.faulty_cfg.chromatic_aberration;
-        preview_bundle.faulty.config.brightness = ui_state.faulty_cfg.brightness;
-        preview_bundle.faulty.config.tint = ui_state.faulty_cfg.tint;
-        preview_bundle.grid_motion.config.brand_font_enabled =
-            ui_state.font_config.brand_font_enabled;
+        if let Some(previews) = self.compositor.previews.as_mut() {
+            let preview_bundle = &mut previews.bundle;
+            preview_bundle.faulty.config.curvature = if ui_state.faulty_cfg.curvature > 0.0 {
+                ui_state.faulty_cfg.curvature
+            } else {
+                0.14
+            };
+            preview_bundle.faulty.config.glitch_amount = ui_state.faulty_cfg.glitch_amount;
+            preview_bundle.faulty.config.scanline_intensity = ui_state.faulty_cfg.scanline_intensity;
+            preview_bundle.faulty.config.flicker_amount = ui_state.faulty_cfg.flicker_amount;
+            preview_bundle.faulty.config.chromatic_aberration =
+                ui_state.faulty_cfg.chromatic_aberration;
+            preview_bundle.faulty.config.brightness = ui_state.faulty_cfg.brightness;
+            preview_bundle.faulty.config.tint = ui_state.faulty_cfg.tint;
+            preview_bundle.grid_motion.config.brand_font_enabled =
+                ui_state.font_config.brand_font_enabled;
+        }
 
         if custom_pics_dirty {
+            self.cached_custom_pictures = custom_pictures.to_vec();
             if custom_pictures.is_empty() {
                 effects.grid_motion.clear_custom_images();
-                preview_bundle.grid_motion.clear_custom_images();
+                if let Some(previews) = self.compositor.previews.as_mut() {
+                    previews.bundle.grid_motion.clear_custom_images();
+                }
             } else {
                 effects
                     .grid_motion
                     .load_image_sources_async(custom_pictures.to_vec());
-                preview_bundle
-                    .grid_motion
-                    .load_image_sources_async(custom_pictures.to_vec());
+                if let Some(previews) = self.compositor.previews.as_mut() {
+                    previews
+                        .bundle
+                        .grid_motion
+                        .load_image_sources_async(custom_pictures.to_vec());
+                }
             }
         }
     }
@@ -278,6 +293,30 @@ impl UiGpuBridge {
         if ui_state.bg_accordion_open
             || (ui_state.anim.bg_accordion_closing && ui_state.anim.bg_accordion_t < 1.0)
         {
+            if self.compositor.previews.is_none() {
+                let previews = self.compositor.ensure_previews(device, queue);
+                let preview_bundle = &mut previews.bundle;
+                preview_bundle.faulty.config.curvature = if ui_state.faulty_cfg.curvature > 0.0 {
+                    ui_state.faulty_cfg.curvature
+                } else {
+                    0.14
+                };
+                preview_bundle.faulty.config.glitch_amount = ui_state.faulty_cfg.glitch_amount;
+                preview_bundle.faulty.config.scanline_intensity =
+                    ui_state.faulty_cfg.scanline_intensity;
+                preview_bundle.faulty.config.flicker_amount = ui_state.faulty_cfg.flicker_amount;
+                preview_bundle.faulty.config.chromatic_aberration =
+                    ui_state.faulty_cfg.chromatic_aberration;
+                preview_bundle.faulty.config.brightness = ui_state.faulty_cfg.brightness;
+                preview_bundle.faulty.config.tint = ui_state.faulty_cfg.tint;
+                preview_bundle.grid_motion.config.brand_font_enabled =
+                    ui_state.font_config.brand_font_enabled;
+                if !self.cached_custom_pictures.is_empty() {
+                    preview_bundle
+                        .grid_motion
+                        .load_image_sources_async(self.cached_custom_pictures.clone());
+                }
+            }
             self.compositor.update_previews(
                 device,
                 queue,
@@ -285,6 +324,8 @@ impl UiGpuBridge {
                 now_secs,
                 dt_secs.max(1.0 / 60.0),
             );
+        } else if self.compositor.previews.is_some() {
+            self.compositor.release_previews();
         }
 
         let (glass_rects, ui_quads) =
@@ -304,6 +345,40 @@ impl UiGpuBridge {
         );
     }
 
+    fn evict_stale_ui_textures(&mut self) {
+        let cur_tick = self.cache_frame_tick;
+        if self.text_textures.len() > MAX_TEXT_TEXTURES {
+            let excess = self.text_textures.len() - MAX_TEXT_TEXTURES;
+            let mut candidates: Vec<(u64, TextCacheKey)> = self
+                .text_textures
+                .iter()
+                .filter(|(_, &(_, last_used))| last_used < cur_tick)
+                .map(|(k, &(_, last_used))| (last_used, k.clone()))
+                .collect();
+            candidates.sort_unstable_by_key(|(tick, _)| *tick);
+            for (_, key) in candidates.into_iter().take(excess) {
+                if let Some((Some((tex_id, _, _)), _)) = self.text_textures.remove(&key) {
+                    self.compositor.remove_texture(tex_id);
+                }
+            }
+        }
+        if self.svg_textures.len() > MAX_SVG_TEXTURES {
+            let excess = self.svg_textures.len() - MAX_SVG_TEXTURES;
+            let mut candidates: Vec<(u64, SvgCacheKey)> = self
+                .svg_textures
+                .iter()
+                .filter(|(_, &(_, last_used))| last_used < cur_tick)
+                .map(|(k, &(_, last_used))| (last_used, k.clone()))
+                .collect();
+            candidates.sort_unstable_by_key(|(tick, _)| *tick);
+            for (_, key) in candidates.into_iter().take(excess) {
+                if let Some((tex_id, _)) = self.svg_textures.remove(&key) {
+                    self.compositor.remove_texture(tex_id);
+                }
+            }
+        }
+    }
+
     fn build_gpu_primitives(
         &mut self,
         device: &wgpu::Device,
@@ -312,19 +387,7 @@ impl UiGpuBridge {
         frame: &UiFrameOutput,
         dpr: f32,
     ) -> (Vec<SdfGlassRect>, Vec<UiTexturedQuad>) {
-        // Bound GPU texture cache growth over very long sessions.
-        if self.text_textures.len() > 2048 {
-            for (_, val) in self.text_textures.drain() {
-                if let Some((tex_id, _, _)) = val {
-                    self.compositor.remove_texture(tex_id);
-                }
-            }
-        }
-        if self.svg_textures.len() > 512 {
-            for (_, tex_id) in self.svg_textures.drain() {
-                self.compositor.remove_texture(tex_id);
-            }
-        }
+        self.cache_frame_tick = self.cache_frame_tick.wrapping_add(1);
 
         let glass_rects: Vec<SdfGlassRect> = frame
             .glass_panels
@@ -415,8 +478,9 @@ impl UiGpuBridge {
                 h_px,
                 tint: svg.tint_rgba,
             };
-            let tex_id = if let Some(&cached) = self.svg_textures.get(&key) {
-                cached
+            let tex_id = if let Some((cached, last_used)) = self.svg_textures.get_mut(&key) {
+                *last_used = self.cache_frame_tick;
+                *cached
             } else if let Ok(rasterized) =
                 self.svg_rasterizer
                     .rasterize(svg.svg, svg.variant, w_px, h_px, svg.tint_rgba)
@@ -429,7 +493,7 @@ impl UiGpuBridge {
                     rasterized.height,
                     &rasterized.rgba,
                 );
-                self.svg_textures.insert(key, id);
+                self.svg_textures.insert(key, (id, self.cache_frame_tick));
                 id
             } else {
                 continue;
@@ -463,6 +527,8 @@ impl UiGpuBridge {
                 quads.push(q);
             }
         }
+
+        self.evict_stale_ui_textures();
 
         (glass_rects, quads)
     }
@@ -522,7 +588,8 @@ impl UiGpuBridge {
         let snapped_x = (run.rect.x * dpr).round();
         let snapped_y = (run.rect.y * dpr).round();
 
-        if let Some(cached) = self.text_textures.get(&key) {
+        if let Some((cached, last_used)) = self.text_textures.get_mut(&key) {
+            *last_used = self.cache_frame_tick;
             let (tex_id, tw, th) = (*cached)?;
             return Some(
                 UiTexturedQuad::textured(
@@ -564,7 +631,7 @@ impl UiGpuBridge {
         );
 
         if glyphs.is_empty() {
-            self.text_textures.insert(key, None);
+            self.text_textures.insert(key, (None, self.cache_frame_tick));
             return None;
         }
 
@@ -643,8 +710,10 @@ impl UiGpuBridge {
         let tex_id = self
             .compositor
             .upload_rgba8(device, queue, &run.id, box_w_px, box_h_px, &bitmap);
-        self.text_textures
-            .insert(key, Some((tex_id, box_w_px, box_h_px)));
+        self.text_textures.insert(
+            key,
+            (Some((tex_id, box_w_px, box_h_px)), self.cache_frame_tick),
+        );
         Some(
             UiTexturedQuad::textured(
                 run.z_index,
@@ -1087,7 +1156,10 @@ pub fn render_headless_snapshot(opts: &HeadlessSnapshotOptions) -> Result<(), St
         effects.grid_motion.set_scroll_state(0.0, 0.0);
         if opts.bg_accordion_open {
             let ptime = opts.preview_time_secs.unwrap_or(opts.time_secs);
-            let pbundle = &mut gpu_bridge.compositor.previews.bundle;
+            let pbundle = &mut gpu_bridge
+                .compositor
+                .ensure_previews(&gpu.device, &gpu.queue)
+                .bundle;
             pbundle.dither.set_time(ptime);
             pbundle.particles.set_time(ptime);
             pbundle
@@ -1416,9 +1488,19 @@ impl DesktopApp {
             .and_then(|s| s.last_frame_output.as_ref())
             .and_then(|f| self.ui_engine.hit_test(f, x, y))
             .map(|r| r.target.clone());
-        let hovering_controls = hover_target
-            .as_ref()
-            .is_some_and(|t| !matches!(t, HitTarget::ModalBackdrop | HitTarget::DropdownBackdrop));
+        let hovering_controls = hover_target.as_ref().is_some_and(|t| {
+            !matches!(
+                t,
+                HitTarget::ModalBackdrop
+                    | HitTarget::DropdownBackdrop
+                    | HitTarget::SinglePreviewOpenFolder
+                    | HitTarget::CarouselPrev
+                    | HitTarget::CarouselNext
+                    | HitTarget::CarouselConfirm
+                    | HitTarget::CarouselClose
+                    | HitTarget::RecordingOpenFolder
+            )
+        });
         let in_wheel_exclusion_zone = hover_target.is_some();
 
         let is_fs = self
@@ -2329,6 +2411,7 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                 required_features: wgpu::Features::empty(),
                 required_limits:
                     wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
                 ..Default::default()
             })) {
             Ok(pair) => pair,

@@ -233,8 +233,6 @@ impl ChromeAutoHide {
             || ctx.bg_accordion_open
             || ctx.dropdown_open
             || ctx.text_input_focused
-            || ctx.carousel_open
-            || (!ctx.is_playing && !ctx.is_fullscreen)
     }
 
     /// Returns `true` when bottom chrome should be auto-hidden.
@@ -252,6 +250,38 @@ impl ChromeAutoHide {
     pub fn is_hidden(&self) -> bool {
         self.hidden
     }
+}
+
+fn is_pure_modifier_or_unmapped_code(code: &str) -> bool {
+    code.is_empty()
+        || matches!(
+            code,
+            "ControlLeft"
+                | "ControlRight"
+                | "ShiftLeft"
+                | "ShiftRight"
+                | "AltLeft"
+                | "AltRight"
+                | "MetaLeft"
+                | "MetaRight"
+                | "SuperLeft"
+                | "SuperRight"
+        )
+}
+
+fn is_silent_chrome_action(action: Option<&str>) -> bool {
+    matches!(
+        action,
+        Some(
+            "toggle-play"
+                | "screenshot"
+                | "screenshot-png"
+                | "delete-latest-screenshot"
+                | "restore-latest-screenshot"
+                | "toggle-screenshot-carousel"
+                | "toggle-restore-carousel"
+        )
+    )
 }
 
 /// Hold-to-burst screenshot state machine (`shortcuts.js:642-813`).
@@ -312,8 +342,8 @@ impl InputController {
         is_repeat: bool,
         ctx: &InputContext,
     ) -> Vec<InputAction> {
-        self.chrome_hide.record_activity(now);
         if ctx.recording_shortcut || ctx.text_input_focused {
+            self.chrome_hide.record_activity(now);
             if self.burst_active {
                 self.cancel_burst();
                 return vec![InputAction::StopBurstCapture];
@@ -324,6 +354,19 @@ impl InputController {
 
         let combo = build_combo_string(code, mods);
         let action = self.shortcuts.resolve_action(&combo).map(str::to_string);
+
+        // Play/pause, screenshot capture, delete, restore, and carousel navigation should not
+        // wake the hidden control bar or titlebar.
+        let suppress_chrome_wake = is_pure_modifier_or_unmapped_code(code)
+            || is_silent_chrome_action(action.as_deref())
+            || (ctx.carousel_open
+                && matches!(
+                    code,
+                    "ArrowLeft" | "ArrowRight" | "Escape" | "Enter" | "KeyZ" | "KeyD"
+                ));
+        if !suppress_chrome_wake {
+            self.chrome_hide.record_activity(now);
+        }
 
         // Screenshot carousel keyboard interception (`shortcuts.js:571-606`)
         if ctx.carousel_open {
@@ -477,17 +520,28 @@ impl InputController {
         mouse_btn: i32,
         ctx: &InputContext,
     ) -> Vec<InputAction> {
-        self.cursor_tracker.record_activity(now);
-        self.chrome_hide.record_activity(now);
-
         let target = self.shortcuts.screenshot_mouse_button();
-        if target < 0
-            || mouse_btn != target
-            || ctx.text_input_focused
-            || ctx.modal_open
-            || !ctx.has_active_media
-            || ctx.carousel_open
-        {
+        let is_screenshot_trigger = target >= 0
+            && mouse_btn == target
+            && !ctx.text_input_focused
+            && !ctx.modal_open
+            && ctx.has_active_media
+            && !ctx.carousel_open;
+
+        if !is_screenshot_trigger {
+            self.cursor_tracker.record_activity(now);
+            let is_bare_video_left_click = mouse_btn == 0
+                && ctx.has_active_media
+                && !ctx.hovering_controls
+                && !ctx.modal_open
+                && !ctx.bg_accordion_open
+                && !ctx.dropdown_open
+                && !ctx.playlist_open
+                && !ctx.text_input_focused
+                && !ctx.is_locked;
+            if !is_bare_video_left_click {
+                self.chrome_hide.record_activity(now);
+            }
             return Vec::new();
         }
 
@@ -662,14 +716,14 @@ mod tests {
         ctrl.chrome_hide.last_activity = past;
         let now = Instant::now();
 
-        // Paused in windowed mode: auto-hide is blocked -> must NOT return a stale past deadline
-        let paused_ctx = InputContext {
-            has_active_media: true,
+        // Welcome / no active media: auto-hide is blocked -> must NOT return a stale past deadline
+        let idle_ctx = InputContext {
+            has_active_media: false,
             is_playing: false,
             is_fullscreen: false,
             ..Default::default()
         };
-        assert!(ctrl.next_wake_deadline(now, &paused_ctx).is_none());
+        assert!(ctrl.next_wake_deadline(now, &idle_ctx).is_none());
 
         // Playing but hovering controls: blocked -> must NOT spin
         let hovering_ctx = InputContext {

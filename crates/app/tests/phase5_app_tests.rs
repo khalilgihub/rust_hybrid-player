@@ -1055,9 +1055,9 @@ fn playlist_animation_slides_overlays_smoothly_and_bg_swatch_matches_css() {
     let engine = HybridUi::new();
     let closed_frame = engine.build_frame(&ui);
     let closed_vol_x = closed_frame
-        .solid_rects
+        .text_runs
         .iter()
-        .find(|q| q.id == "top-right-volume-osd")
+        .find(|q| q.id == "top-right-volume-osd-val")
         .unwrap()
         .rect
         .x;
@@ -1073,9 +1073,9 @@ fn playlist_animation_slides_overlays_smoothly_and_bg_swatch_matches_css() {
     ui.anim.playlist_t = 0.5;
     let mid_frame = engine.build_frame(&ui);
     let mid_vol_x = mid_frame
-        .solid_rects
+        .text_runs
         .iter()
-        .find(|q| q.id == "top-right-volume-osd")
+        .find(|q| q.id == "top-right-volume-osd-val")
         .unwrap()
         .rect
         .x;
@@ -1090,9 +1090,9 @@ fn playlist_animation_slides_overlays_smoothly_and_bg_swatch_matches_css() {
     ui.anim.playlist_t = 1.0;
     let open_frame = engine.build_frame(&ui);
     let open_vol_x = open_frame
-        .solid_rects
+        .text_runs
         .iter()
-        .find(|q| q.id == "top-right-volume-osd")
+        .find(|q| q.id == "top-right-volume-osd-val")
         .unwrap()
         .rect
         .x;
@@ -2247,4 +2247,104 @@ fn audit_app_regressions_c04_c05_c06_a08_a10_a11_e01() {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn screenshot_delete_restore_do_not_wake_hidden_chrome() {
+    let mut input = InputController::new(BTreeMap::new(), 3);
+    let t0 = Instant::now();
+    let playing_ctx = InputContext {
+        has_active_media: true,
+        is_playing: true,
+        ..Default::default()
+    };
+
+    // Let chrome auto-hide after idle timeout
+    let t_hidden = t0 + CHROME_AUTO_HIDE_TIMEOUT + Duration::from_millis(100);
+    let (_, _, hide_chrome) = input.tick(t_hidden, &playing_ctx);
+    assert!(hide_chrome, "chrome should be hidden before screenshot actions");
+
+    // Single screenshot (KeyS)
+    input.on_key_down(t_hidden, "KeyS", 1, KeyModifiers::default(), false, &playing_ctx);
+    let up = input.on_key_up("KeyS", 1, KeyModifiers::default(), &playing_ctx);
+    assert_eq!(up, vec![InputAction::TakeSingleScreenshot]);
+    assert!(input.tick(t_hidden, &playing_ctx).2, "KeyS must not wake chrome");
+
+    // PNG screenshot (Shift + KeyS), including leading pure modifier key
+    input.on_key_down(
+        t_hidden,
+        "",
+        2,
+        KeyModifiers { shift: true, ..Default::default() },
+        false,
+        &playing_ctx,
+    );
+    let png = input.on_key_down(
+        t_hidden,
+        "KeyS",
+        3,
+        KeyModifiers { shift: true, ..Default::default() },
+        false,
+        &playing_ctx,
+    );
+    assert_eq!(png, vec![InputAction::TakePngScreenshot]);
+    assert!(input.tick(t_hidden, &playing_ctx).2, "Shift+KeyS must not wake chrome");
+
+    // Configured screenshot mouse button (Back / X1 = 3)
+    input.on_mouse_button_down(t_hidden, 3, &playing_ctx);
+    let mouse_up = input.on_mouse_button_up(3);
+    assert_eq!(mouse_up, vec![InputAction::TakeSingleScreenshot]);
+    assert!(input.tick(t_hidden, &playing_ctx).2, "screenshot mouse button must not wake chrome");
+
+    // Delete latest screenshot (KeyD)
+    let del = input.on_key_down(t_hidden, "KeyD", 4, KeyModifiers::default(), false, &playing_ctx);
+    assert_eq!(del, vec![InputAction::ShortcutAction("delete-latest-screenshot".into())]);
+    assert!(input.tick(t_hidden, &playing_ctx).2, "KeyD must not wake chrome");
+
+    // Restore latest screenshot (KeyZ)
+    let res = input.on_key_down(t_hidden, "KeyZ", 5, KeyModifiers::default(), false, &playing_ctx);
+    assert_eq!(res, vec![InputAction::ShortcutAction("restore-latest-screenshot".into())]);
+    assert!(input.tick(t_hidden, &playing_ctx).2, "KeyZ must not wake chrome");
+
+    // Delete/Restore carousel open + navigation + confirm + close
+    let ctrl_mods = KeyModifiers { ctrl: true, ..Default::default() };
+    input.on_key_down(t_hidden, "ControlLeft", 6, ctrl_mods, false, &playing_ctx);
+    let open_del = input.on_key_down(t_hidden, "KeyD", 7, ctrl_mods, false, &playing_ctx);
+    assert_eq!(open_del, vec![InputAction::ShortcutAction("toggle-screenshot-carousel".into())]);
+    let carousel_ctx = InputContext {
+        carousel_open: true,
+        ..playing_ctx
+    };
+    assert!(input.tick(t_hidden, &carousel_ctx).2, "carousel open must not wake chrome");
+    assert_eq!(
+        input.on_key_down(t_hidden, "ArrowLeft", 8, KeyModifiers::default(), false, &carousel_ctx),
+        vec![InputAction::CarouselNavigate(-1)]
+    );
+    assert!(input.tick(t_hidden, &carousel_ctx).2, "carousel nav must not wake chrome");
+    assert_eq!(
+        input.on_key_down(t_hidden, "Enter", 9, KeyModifiers::default(), false, &carousel_ctx),
+        vec![InputAction::CarouselConfirmAction]
+    );
+    assert!(input.tick(t_hidden, &carousel_ctx).2, "carousel confirm must not wake chrome");
+
+    // Pause & unpause (Space, KeyK, bare video left-click) must NOT wake hidden chrome
+    let play = input.on_key_down(t_hidden, "Space", 10, KeyModifiers::default(), false, &playing_ctx);
+    assert_eq!(play, vec![InputAction::ShortcutAction("toggle-play".into())]);
+    let paused_ctx = InputContext {
+        is_playing: false,
+        ..playing_ctx
+    };
+    assert!(input.tick(t_hidden, &paused_ctx).2, "pausing via Space must not wake chrome");
+
+    let unplay = input.on_key_down(t_hidden, "KeyK", 11, KeyModifiers::default(), false, &paused_ctx);
+    assert_eq!(unplay, vec![InputAction::ShortcutAction("toggle-play".into())]);
+    assert!(input.tick(t_hidden, &playing_ctx).2, "unpausing via KeyK must not wake chrome");
+
+    input.on_mouse_button_down(t_hidden, 0, &playing_ctx);
+    assert!(input.tick(t_hidden, &paused_ctx).2, "pausing via video click must not wake chrome");
+
+    // Other shortcuts (e.g. seek forward) should still wake chrome
+    let seek = input.on_key_down(t_hidden, "ArrowRight", 12, KeyModifiers::default(), false, &playing_ctx);
+    assert_eq!(seek, vec![InputAction::ShortcutAction("seek-forward-5".into())]);
+    assert!(!input.tick(t_hidden, &playing_ctx).2, "ArrowRight should still wake chrome");
 }

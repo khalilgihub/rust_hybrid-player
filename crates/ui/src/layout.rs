@@ -3549,7 +3549,7 @@ fn build_overlays(
 ) {
     let main_w = (w - playlist_w).max(0.0);
 
-    // Top-right Volume OSD (`.top-right-volume-osd`: `{val}%` with bold num + cyan `%`, radius 20px)
+    // Top-right Volume OSD: bare `{val}%` text (bold white number + cyan `%`) with no pill background.
     if state.volume_osd.visible {
         let top = if state.ab_loop != AbLoopState::Off {
             138.0
@@ -3561,34 +3561,58 @@ fn build_overlays(
         let val_str = format!("{}", state.volume_osd.percent);
         let val_w = measure_text_width(&val_str, FontRole::Ui, 28.0, 900, -0.04, state.font_config);
         let pct_w = measure_text_width("%", FontRole::Ui, 16.0, 700, 0.0, state.font_config);
-        let pill_w = (28.0 + val_w + 3.0 + pct_w).max(68.0);
-        let pill_h = 40.0;
+        let content_w = val_w + 3.0 + pct_w;
         let right_offset = 28.0 + playlist_w;
-        let rect = RectPx::new((w - right_offset - pill_w).max(8.0), top, pill_w, pill_h);
-        b.push_glass(
-            "top-right-volume-osd-glass",
-            ZIndex::TOP_RIGHT_VOLUME_OSD,
-            rect,
-            20.0,
-            Some(CssBackdropRule::TopRightVolumeOsd),
-            ChameleonSkin::None,
-            theme,
-            None,
-        );
-        b.push_solid(
-            "top-right-volume-osd",
-            ZIndex::TOP_RIGHT_VOLUME_OSD,
-            rect,
-            theme.volume_osd_bg,
-            [20.0; 4],
-            1.0,
-            theme.volume_osd_border,
-            None,
-        );
+        let base_x = (w - right_offset - content_w).max(8.0);
+        let val_rect = RectPx::new(base_x, top + 4.0, val_w + 2.0, 30.0);
+        let pct_rect = RectPx::new(base_x + val_w + 3.0, top + 13.0, pct_w + 2.0, 20.0);
+
+        // Subtle text shadow so bare digits stay legible over bright video frames.
+        for (suffix, dx, dy, alpha) in [
+            ("shadow-top", 0.0_f32, -0.75_f32, 0.45_f32),
+            ("shadow-left", -0.75, 0.5, 0.50),
+            ("shadow-right", 0.75, 0.5, 0.50),
+            ("shadow", 0.0, 1.5, 0.75),
+        ] {
+            b.push_text(
+                format!("top-right-volume-osd-val-{suffix}"),
+                ZIndex::TOP_RIGHT_VOLUME_OSD,
+                RectPx::new(
+                    val_rect.x + dx,
+                    val_rect.y + dy,
+                    val_rect.width,
+                    val_rect.height,
+                ),
+                val_str.clone(),
+                FontRole::Ui,
+                28.0,
+                900,
+                [0.0, 0.0, 0.0, alpha],
+                TextAlign::Left,
+                None,
+            );
+            b.push_text(
+                format!("top-right-volume-osd-pct-{suffix}"),
+                ZIndex::TOP_RIGHT_VOLUME_OSD,
+                RectPx::new(
+                    pct_rect.x + dx,
+                    pct_rect.y + dy,
+                    pct_rect.width,
+                    pct_rect.height,
+                ),
+                "%",
+                FontRole::Ui,
+                16.0,
+                700,
+                [0.0, 0.0, 0.0, alpha],
+                TextAlign::Left,
+                None,
+            );
+        }
         b.push_text(
             "top-right-volume-osd-val",
             ZIndex::TOP_RIGHT_VOLUME_OSD,
-            RectPx::new(rect.x + 14.0, rect.y + 4.0, val_w + 2.0, 30.0),
+            val_rect,
             val_str,
             FontRole::Ui,
             28.0,
@@ -3600,12 +3624,7 @@ fn build_overlays(
         b.push_text(
             "top-right-volume-osd-pct",
             ZIndex::TOP_RIGHT_VOLUME_OSD,
-            RectPx::new(
-                rect.x + 14.0 + val_w + 3.0,
-                rect.y + 13.0,
-                pct_w + 2.0,
-                20.0,
-            ),
+            pct_rect,
             "%",
             FontRole::Ui,
             16.0,
@@ -4548,23 +4567,27 @@ fn build_overlays(
                 // CSS box-shadow rings are drawn OUTSIDE the box, so use the
                 // shader's outer ring (not border_width, which paints inside
                 // and doubled the apparent ring to 4px).
-                last.glass.shadow_blur = 36.0;
-                last.glass.shadow_offset = [0.0, 12.0];
                 last.glass.border_width = 0.0;
                 if state.anim.screenshot_deleting {
                     // `.deleting` (main.css:1133): red ring + red glow.
+                    last.glass.shadow_blur = 36.0;
+                    last.glass.shadow_offset = [0.0, 12.0];
                     last.glass.outer_ring_width = 2.0;
                     last.glass.outer_ring_color = [1.0, 77.0 / 255.0, 77.0 / 255.0, 1.0];
                     last.glass.shadow_color = [1.0, 77.0 / 255.0, 77.0 / 255.0, 0.4];
                 } else if is_restored_badge {
                     // `.restoring` (main.css:1139): 2px #34d399 ring + green glow.
+                    last.glass.shadow_blur = 36.0;
+                    last.glass.shadow_offset = [0.0, 12.0];
                     last.glass.outer_ring_width = 2.0;
                     last.glass.outer_ring_color = [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 1.0];
                     last.glass.shadow_color = [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 0.35];
                 } else {
+                    last.glass.shadow_blur = 0.0;
+                    last.glass.shadow_offset = [0.0, 0.0];
+                    last.glass.shadow_color = [0.0, 0.0, 0.0, 0.0];
                     last.glass.outer_ring_width = 1.0;
                     last.glass.outer_ring_color = [1.0, 1.0, 1.0, 0.18];
-                    last.glass.shadow_color = [0.0, 0.0, 0.0, 0.75];
                 }
             }
             b.image_slots.push(UiImageSlot {

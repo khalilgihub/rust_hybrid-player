@@ -1416,33 +1416,39 @@ fn workstream_b_titlebar_live_time_chapters_thumb_osd_eq_and_tracks() {
         .iter()
         .any(|r| r.id == "progress-hover-thumb-shimmer"));
 
-    // B.5: Volume OSD compact `{val}%` layout shifted below active AB loop indicator
+    // B.5: Volume OSD bare `{val}%` text (no background pill) shifted below active AB loop indicator
     s.hover_thumb_norm = None;
     s.volume_osd.visible = true;
     s.volume_osd.percent = 85;
     s.anim.volume_osd_ttl_secs = 0.9;
     s.ab_loop = AbLoopState::Active(10, 40);
     let osd_frame = ui.build_frame(&s);
-    let vol_osd = osd_frame
-        .solid_rects
-        .iter()
-        .find(|r| r.id == "top-right-volume-osd")
-        .expect("top-right-volume-osd");
+    assert!(
+        !osd_frame
+            .solid_rects
+            .iter()
+            .any(|r| r.id == "top-right-volume-osd"),
+        "volume OSD must not draw a solid background pill"
+    );
+    assert!(
+        !osd_frame
+            .glass_panels
+            .iter()
+            .any(|g| g.id == "top-right-volume-osd-glass"),
+        "volume OSD must not draw a glass background pill"
+    );
     let ab_ind = osd_frame
         .solid_rects
         .iter()
         .find(|r| r.id == "ab-loop-indicator")
         .expect("ab-loop-indicator");
-    assert!((vol_osd.corner_radii[0] - 20.0).abs() < 0.01);
-    assert!(vol_osd.rect.y >= ab_ind.rect.y + ab_ind.rect.height);
-    assert_eq!(
-        osd_frame
-            .text_runs
-            .iter()
-            .find(|t| t.id == "top-right-volume-osd-val")
-            .map(|t| t.text.as_str()),
-        Some("85")
-    );
+    let vol_val = osd_frame
+        .text_runs
+        .iter()
+        .find(|t| t.id == "top-right-volume-osd-val")
+        .expect("top-right-volume-osd-val");
+    assert!(vol_val.rect.y >= ab_ind.rect.y + ab_ind.rect.height);
+    assert_eq!(vol_val.text.as_str(), "85");
     assert_eq!(
         osd_frame
             .text_runs
@@ -2722,6 +2728,8 @@ fn screenshot_capture_delete_and_restore_animation_parity_with_electron() {
     );
     assert_eq!(normal_card.glass.outer_ring_width, 1.0);
     assert_eq!(normal_card.glass.outer_ring_color, [1.0, 1.0, 1.0, 0.18]);
+    assert_eq!(normal_card.glass.shadow_blur, 0.0);
+    assert_eq!(normal_card.glass.shadow_color, [0.0, 0.0, 0.0, 0.0]);
 
     // 8. Hover state: hovering single preview scales by 1.03; card radius is 12px, img is 8px
     assert_eq!(normal_card.glass.corner_radii, [12.0; 4]);
