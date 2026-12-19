@@ -144,7 +144,8 @@ impl ScenePass {
             })
         };
 
-        let blit_pipeline = create_video_pipeline("scene-video-blit", "fs_scene_blit", scene_format);
+        let blit_pipeline =
+            create_video_pipeline("scene-video-blit", "fs_scene_blit", scene_format);
         // Pass H writes linear-light un-clamped Rgba16Float intermediates so negative Mitchell
         // sharpening lobes are preserved without gamma distortion or [0, 1] quantization.
         let mitchell_h_pipeline = create_video_pipeline(
@@ -154,23 +155,23 @@ impl ScenePass {
         );
         let mitchell_v_pipeline =
             create_video_pipeline("scene-video-mitchell-v", "fs_mitchell_v", scene_format);
-        let (present_blit_pipeline, present_mitchell_v_pipeline) =
-            if present_format != scene_format {
-                (
-                    Some(create_video_pipeline(
-                        "present-video-blit",
-                        "fs_scene_blit",
-                        present_format,
-                    )),
-                    Some(create_video_pipeline(
-                        "present-video-mitchell-v",
-                        "fs_mitchell_v",
-                        present_format,
-                    )),
-                )
-            } else {
-                (None, None)
-            };
+        let (present_blit_pipeline, present_mitchell_v_pipeline) = if present_format != scene_format
+        {
+            (
+                Some(create_video_pipeline(
+                    "present-video-blit",
+                    "fs_scene_blit",
+                    present_format,
+                )),
+                Some(create_video_pipeline(
+                    "present-video-mitchell-v",
+                    "fs_mitchell_v",
+                    present_format,
+                )),
+            )
+        } else {
+            (None, None)
+        };
 
         let copy_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("scene-copy-present"),
@@ -462,14 +463,7 @@ impl ScenePass {
         vp_norm: [f32; 4],
     ) {
         self.encode_video_to_view(
-            device,
-            queue,
-            encoder,
-            None,
-            clear,
-            video_view,
-            transform,
-            vp_norm,
+            device, queue, encoder, None, clear, video_view, transform, vp_norm,
         );
     }
 
@@ -588,20 +582,29 @@ impl ScenePass {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba16Float,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
             let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
             self.inter_target = Some((inter_w, inter_h, tex, view));
         }
-        let inter_view = &self.inter_target.as_ref().expect("inter_target initialized").3;
+        let inter_view = &self
+            .inter_target
+            .as_ref()
+            .expect("inter_target initialized")
+            .3;
         let transfer_mode = self.color_transfer.mode_f32();
 
         let horiz_uniform = SceneBlitUniforms {
             uv_rect: [1.0, 1.0, 0.0, 0.0],
             params: [1.0, transfer_mode, inter_w as f32, inter_h as f32],
         };
-        queue.write_buffer(&self.horiz_uniform_buf, 0, bytemuck::bytes_of(&horiz_uniform));
+        queue.write_buffer(
+            &self.horiz_uniform_buf,
+            0,
+            bytemuck::bytes_of(&horiz_uniform),
+        );
         self.horiz_bind_group = Self::make_bind_group(
             device,
             &self.bind_group_layout,

@@ -666,12 +666,7 @@ impl VideoFrameTransform {
 
     /// Computes normalized UV rect `[scale_x, scale_y, offset_x, offset_y]` within a
     /// normalized sub-viewport `[vp_x, vp_y, vp_w, vp_h]` of `SceneTex`.
-    pub fn uv_rect_in_viewport(
-        self,
-        scene_w: u32,
-        scene_h: u32,
-        vp_norm: [f32; 4],
-    ) -> [f32; 4] {
+    pub fn uv_rect_in_viewport(self, scene_w: u32, scene_h: u32, vp_norm: [f32; 4]) -> [f32; 4] {
         let sw = scene_w.max(1) as f32;
         let sh = scene_h.max(1) as f32;
         let vp_x = vp_norm[0].clamp(0.0, 1.0);

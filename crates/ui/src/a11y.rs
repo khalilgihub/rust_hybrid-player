@@ -149,7 +149,11 @@ impl<'a> TreeBuilder<'a> {
         }
     }
 
-    fn push_dropdown_and_color_picker(&mut self, parent_children: &mut Vec<NodeId>, state: &UiState) {
+    fn push_dropdown_and_color_picker(
+        &mut self,
+        parent_children: &mut Vec<NodeId>,
+        state: &UiState,
+    ) {
         if state.active_dropdown.is_some() {
             for h in self.hit_regions {
                 if let HitTarget::DropdownOption(idx) = &h.target {
@@ -526,16 +530,18 @@ pub fn build_accessibility_tree(
                     "Sign in to YouTube",
                     &HitTarget::YoutubeSignIn,
                 );
-                b.push_button(
-                    &mut modal_children,
-                    "Import Browser Cookies",
-                    &HitTarget::YoutubeImportBrowserCookies,
-                );
-                b.push_button(
-                    &mut modal_children,
-                    "Import cookies.txt",
-                    &HitTarget::YoutubeImportCookiesFile,
-                );
+                if state.youtube_extras_enabled {
+                    b.push_button(
+                        &mut modal_children,
+                        "Import Browser Cookies",
+                        &HitTarget::YoutubeImportBrowserCookies,
+                    );
+                    b.push_button(
+                        &mut modal_children,
+                        "Import cookies.txt",
+                        &HitTarget::YoutubeImportCookiesFile,
+                    );
+                }
                 b.push_button(
                     &mut modal_children,
                     "Open Multiple Files",
@@ -600,7 +606,14 @@ pub fn build_accessibility_tree(
                             let min_f = min.parse::<f64>().unwrap_or(0.0);
                             let max_f = max.parse::<f64>().unwrap_or(1.0);
                             let val = bg_control_range_value(state, ctrl.id, ctrl.default_display);
-                            b.push_slider(&mut modal_children, ctrl.label, min_f, max_f, val, &target);
+                            b.push_slider(
+                                &mut modal_children,
+                                ctrl.label,
+                                min_f,
+                                max_f,
+                                val,
+                                &target,
+                            );
                         }
                         BgControlInputType::Checkbox => {
                             let checked = bg_control_checkbox_state(state, ctrl.id);
@@ -883,16 +896,52 @@ pub fn build_accessibility_tree(
         }
 
         // Interactive overlays (Unlock button, Screenshot carousel, Recording actions, Dropdowns, Toasts)
-        b.push_button(&mut root_children, "Unlock Controls", &HitTarget::UnlockControls);
-        b.push_button(&mut root_children, "Stop Clip Recording", &HitTarget::RecordingStopClip);
-        b.push_button(&mut root_children, "Open Captures Folder", &HitTarget::RecordingOpenFolder);
-        b.push_button(&mut root_children, "Previous Screenshot", &HitTarget::CarouselPrev);
-        b.push_button(&mut root_children, "Next Screenshot", &HitTarget::CarouselNext);
-        b.push_button(&mut root_children, "Confirm Screenshot Action", &HitTarget::CarouselConfirm);
-        b.push_button(&mut root_children, "Close Screenshot Preview", &HitTarget::CarouselClose);
-        b.push_button(&mut root_children, "Open Screenshot Folder", &HitTarget::SinglePreviewOpenFolder);
+        b.push_button(
+            &mut root_children,
+            "Unlock Controls",
+            &HitTarget::UnlockControls,
+        );
+        b.push_button(
+            &mut root_children,
+            "Stop Clip Recording",
+            &HitTarget::RecordingStopClip,
+        );
+        b.push_button(
+            &mut root_children,
+            "Open Captures Folder",
+            &HitTarget::RecordingOpenFolder,
+        );
+        b.push_button(
+            &mut root_children,
+            "Previous Screenshot",
+            &HitTarget::CarouselPrev,
+        );
+        b.push_button(
+            &mut root_children,
+            "Next Screenshot",
+            &HitTarget::CarouselNext,
+        );
+        b.push_button(
+            &mut root_children,
+            "Confirm Screenshot Action",
+            &HitTarget::CarouselConfirm,
+        );
+        b.push_button(
+            &mut root_children,
+            "Close Screenshot Preview",
+            &HitTarget::CarouselClose,
+        );
+        b.push_button(
+            &mut root_children,
+            "Open Screenshot Folder",
+            &HitTarget::SinglePreviewOpenFolder,
+        );
         b.push_dropdown_and_color_picker(&mut root_children, state);
-        b.push_button(&mut root_children, "Update yt-dlp Now", &HitTarget::ToastUpdateNow);
+        b.push_button(
+            &mut root_children,
+            "Update yt-dlp Now",
+            &HitTarget::ToastUpdateNow,
+        );
         for toast in &state.toasts {
             for (idx, act) in toast.actions.iter().enumerate() {
                 b.push_button(

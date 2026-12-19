@@ -17,3 +17,7 @@ url.workspace = true
 regex.workspace = true
 windows-sys.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+webview2-com = "0.39.1"

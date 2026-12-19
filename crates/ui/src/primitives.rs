@@ -269,6 +269,8 @@ pub struct UiTextRun {
     pub color: [f32; 4],
     pub align: TextAlign,
     pub allow_wrap: bool,
+    /// CSS `font-style: italic` (used by the oracle's `.empty-track-msg`).
+    pub italic: bool,
     pub clip_rect: Option<RectPx>,
     /// Clockwise rotation in degrees (applied by the GPU quad pass).
     pub rotation_deg: f32,
@@ -356,6 +358,9 @@ pub enum HitTarget {
     LockToggle,
     YoutubeQualityButton,
     SettingsButton,
+    MiniPlayerToggle,
+    MiniPlayerRewind10,
+    MiniPlayerForward10,
     FullscreenToggle,
     UnlockControls,
     RecordingStopClip,

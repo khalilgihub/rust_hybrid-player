@@ -122,29 +122,16 @@ fn golden_manifest_and_all_27_pngs_validate_cleanly() {
         assert!(img.width >= entry.inner_width);
         assert!(img.height >= entry.inner_height);
 
-        if entry.file == "shader-particles-1280x720.png" {
-            assert!(
-                manifest.is_known_blank_capture(entry),
-                "expected particles capture limitation flag"
-            );
-            // Electron WebGL particles canvas rendered #000000 behind Welcome UI, matching shader-none
-            let none_img =
-                RgbaImageBuffer::load_png(&golden_dir.join("shader-none-1280x720.png"))
-                    .expect("load shader-none");
-            let (rep, _) = compare_rgba(&none_img, &img, &PixelDiffConfig::strict(), false).unwrap();
-            assert_eq!(rep.mae, 0.0);
-        } else {
-            assert!(
-                !manifest.is_known_blank_capture(entry),
-                "{} should not be marked blank",
-                entry.file
-            );
-            assert!(
-                img.non_zero_rgb_pixels() > 0,
-                "{} unexpectedly had 0 non-zero pixels",
-                entry.file
-            );
-        }
+        assert!(
+            !manifest.is_known_blank_capture(entry),
+            "{} should not be marked blank",
+            entry.file
+        );
+        assert!(
+            img.non_zero_rgb_pixels() > 0,
+            "{} unexpectedly had 0 non-zero pixels",
+            entry.file
+        );
 
         // Self-comparison sanity check on first & modal captures
         if entry.file == "welcome-1280x720-dark.png" || entry.file == "modal-settingsModal-1280x720.png" {
@@ -154,6 +141,37 @@ fn golden_manifest_and_all_27_pngs_validate_cleanly() {
             assert!((rep.ssim - 1.0).abs() < 1e-9);
         }
     }
+
+    let diag = manifest
+        .particles_diagnostics
+        .as_ref()
+        .expect("manifest must retain particles diagnostics");
+    assert!(
+        diag.canvas_info.non_zero_pixels > 0,
+        "particles capture diagnostics must report non-zero canvas pixels"
+    );
+    let particles_img =
+        RgbaImageBuffer::load_png(&golden_dir.join("shader-particles-1280x720.png"))
+            .expect("load particles golden");
+    let none_img = RgbaImageBuffer::load_png(&golden_dir.join("shader-none-1280x720.png"))
+        .expect("load shader-none golden");
+    let changed_pixels = particles_img
+        .data
+        .chunks_exact(4)
+        .zip(none_img.data.chunks_exact(4))
+        .filter(|(a, b)| {
+            // Only count pixels that are pure background in shader-none, excluding UI chrome.
+            let baseline_black = b[0] <= 2 && b[1] <= 2 && b[2] <= 2;
+            baseline_black
+                && ((a[0] as i32 - b[0] as i32).abs() > 2
+                    || (a[1] as i32 - b[1] as i32).abs() > 2
+                    || (a[2] as i32 - b[2] as i32).abs() > 2)
+        })
+        .count();
+    assert!(
+        changed_pixels > 100,
+        "recaptured particles golden must visibly differ from shader-none (changed={changed_pixels})"
+    );
 }
 
 #[test]
@@ -676,7 +694,45 @@ fn live_headless_snapshot_golden_suite() {
     let mut parity_passes = 0usize;
     let mut parity_failures = Vec::new();
     let mut json_rows = Vec::new();
-    let mut shader_none_non_zero: Option<usize> = None;
+
+    // Render the shader-none baseline up-front so the particles check never depends
+    // on manifest ordering (particles is listed before none).
+    let (baseline_w, baseline_h, shader_none_baseline) = {
+        let entry = manifest
+            .captures
+            .iter()
+            .find(|e| e.file == "shader-none-1280x720.png")
+            .expect("manifest must include shader-none baseline capture");
+        let baseline_path = actual_dir.join(&entry.file);
+        let golden_raw = RgbaImageBuffer::load_png(&golden_dir.join(&entry.file))
+            .expect("load shader-none golden");
+        let (render_w, render_h) = resolve_golden_logical_dimensions(
+            golden_raw.width,
+            golden_raw.height,
+            entry.inner_width,
+            entry.inner_height,
+            session_dpr,
+        );
+        let mut spec = snapshot_spec_for_golden_entry(
+            &root,
+            &entry.file,
+            (render_w, render_h),
+            &entry.theme,
+            &entry.bg,
+            baseline_path.clone(),
+            app_data_dir.clone(),
+        );
+        spec.dpr = Some(session_dpr as f32);
+        run_headless_snapshot_cli(&bin, &spec, Duration::from_secs(30))
+            .expect("render shader-none baseline before golden loop");
+        let baseline_img =
+            RgbaImageBuffer::load_png(&baseline_path).expect("load rendered shader-none baseline");
+        assert!(
+            baseline_img.non_zero_rgb_pixels() > 0,
+            "shader-none baseline must contain UI pixels"
+        );
+        (render_w, render_h, baseline_img)
+    };
 
     for entry in &manifest.captures {
         let actual_path = actual_dir.join(&entry.file);
@@ -714,7 +770,8 @@ fn live_headless_snapshot_golden_suite() {
         assert_eq!(actual_img.width, expected_w);
         assert_eq!(actual_img.height, expected_h);
         if entry.file == "shader-none-1280x720.png" {
-            shader_none_non_zero = Some(actual_img.non_zero_rgb_pixels());
+            assert_eq!(render_w, baseline_w);
+            assert_eq!(render_h, baseline_h);
         }
 
         verify_intentional_audit_fixes(&entry.file, &actual_img, render_w, render_h, session_dpr);
@@ -741,10 +798,32 @@ fn live_headless_snapshot_golden_suite() {
 
         let (mut report, diff_img) =
             compare_rgba(&golden_norm, &actual_img, &entry_cfg, true).expect("compare golden vs actual");
-        if manifest.is_known_blank_capture(entry) {
-            let baseline_nz = shader_none_non_zero.unwrap_or(0);
-            let actual_nz = actual_img.non_zero_rgb_pixels();
-            if actual_nz <= baseline_nz {
+        if entry.file == "shader-particles-1280x720.png" || manifest.is_known_blank_capture(entry) {
+            // Compare only the background canvas by diffing against the rendered
+            // shader-none baseline, so overlay/UI pixels can never mask a blank canvas.
+            assert_eq!(
+                actual_img.width, shader_none_baseline.width,
+                "particles capture width must match shader-none baseline"
+            );
+            assert_eq!(
+                actual_img.height, shader_none_baseline.height,
+                "particles capture height must match shader-none baseline"
+            );
+            let canvas_changed_pixels = actual_img
+                .data
+                .chunks_exact(4)
+                .zip(shader_none_baseline.data.chunks_exact(4))
+                .filter(|(a, b)| {
+                    // Restrict to pixels that are pure background in shader-none so UI
+                    // chrome can never satisfy the non-blank check.
+                    let baseline_black = b[0] <= 2 && b[1] <= 2 && b[2] <= 2;
+                    baseline_black
+                        && ((a[0] as i32 - b[0] as i32).abs() > 2
+                            || (a[1] as i32 - b[1] as i32).abs() > 2
+                            || (a[2] as i32 - b[2] as i32).abs() > 2)
+                })
+                .count();
+            if canvas_changed_pixels == 0 {
                 report.passed = false;
             }
         }

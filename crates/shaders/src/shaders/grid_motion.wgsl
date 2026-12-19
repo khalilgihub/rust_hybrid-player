@@ -1,5 +1,5 @@
 struct GridBgUniforms {
-    // xy = viewport_size, zw = unused
+    // xy = viewport_size, z = device pixel ratio, w = unused
     viewport: vec4<f32>,
     // xyz = gradient_color (center), w = scale
     center_color_scale: vec4<f32>,
@@ -83,7 +83,8 @@ fn vs_grid_card(in: CardInstanceInput) -> CardVertexOut {
     );
     let corner = corners[in.vertex_index % 6u];
     let half_size = in.rect.zw * 0.5;
-    let shadow_pad = 24.0;
+    let dpr = max(u_grid.viewport.z, 0.0001);
+    let shadow_pad = 24.0 * dpr;
     let local_px = corner * (half_size + vec2<f32>(shadow_pad));
 
     // Position in grid-space relative to center, then rotate(-12deg) & scale
@@ -120,12 +121,13 @@ fn sd_rounded_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
 
 @fragment
 fn fs_grid_card(in: CardVertexOut) -> @location(0) vec4<f32> {
+    let dpr = max(u_grid.viewport.z, 0.0001);
     let radius = min(in.style.x, min(in.half_size.x, in.half_size.y));
     let d = sd_rounded_box(in.local_px, in.half_size, radius);
 
-    // Shadow: 0 4px 20px rgba(0, 0, 0, 0.4)
-    let d_shadow = sd_rounded_box(in.local_px - vec2<f32>(0.0, 4.0), in.half_size, radius);
-    let shadow_alpha = smoothstep(20.0, -4.0, d_shadow) * 0.4;
+    // Shadow: 0 4px 20px rgba(0, 0, 0, 0.4), scaled from CSS px to physical px
+    let d_shadow = sd_rounded_box(in.local_px - vec2<f32>(0.0, 4.0 * dpr), in.half_size, radius);
+    let shadow_alpha = smoothstep(20.0 * dpr, -4.0 * dpr, d_shadow) * 0.4;
 
     let card_alpha = smoothstep(0.85, -0.85, d);
     if (card_alpha <= 0.001 && shadow_alpha <= 0.001) {
@@ -182,8 +184,8 @@ fn fs_grid_card(in: CardVertexOut) -> @location(0) vec4<f32> {
         fill_rgb = fill_rgb * in.style.z;
     }
 
-    // 1px border: rgba(255, 255, 255, 0.06)
-    let border_cov = smoothstep(0.6, -0.6, d) - smoothstep(0.6, -0.6, d + 1.0);
+    // 1px CSS border: rgba(255, 255, 255, 0.06), scaled to physical px
+    let border_cov = smoothstep(0.6, -0.6, d) - smoothstep(0.6, -0.6, d + dpr);
     let card_col = mix(fill_rgb, vec3<f32>(1.0), border_cov * 0.06);
 
     // Combine shadow behind card

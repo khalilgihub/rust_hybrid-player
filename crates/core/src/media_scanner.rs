@@ -462,15 +462,27 @@ pub fn sanitize_windows_name(input: &str) -> String {
     while RE_DUP_DASH.get().is_match(&clean) {
         clean = RE_DUP_DASH.get().replace_all(&clean, " - ").into_owned();
     }
-    clean = clean.trim().to_string();
-    clean = clean
-        .trim_start_matches([' ', '-'])
-        .trim_end_matches([' ', '-', '.'])
-        .to_string();
+    let trim_edges = |value: &str| -> String {
+        value
+            .trim()
+            .trim_start_matches([' ', '-'])
+            .trim_end_matches([' ', '-', '.'])
+            .to_string()
+    };
+    clean = trim_edges(&clean);
     clean = clean.chars().take(80).collect();
+    // Truncation can expose a trailing space/dot/dash; Windows rejects those names.
+    clean = trim_edges(&clean);
+    if clean.is_empty() || clean == "." || clean == ".." {
+        return String::new();
+    }
 
-    if DOS_DEVICE_NAMES.contains(&clean.to_ascii_uppercase().as_str()) {
-        clean.push('_');
+    // Reserved DOS device names are also reserved when followed by an extension
+    // (e.g. `CON.txt`); check the stem before the first dot.
+    let stem_raw = clean.split('.').next().unwrap_or("");
+    if DOS_DEVICE_NAMES.contains(&stem_raw.trim_end().to_ascii_uppercase().as_str()) {
+        let rest = &clean[stem_raw.len()..];
+        clean = format!("{}_{}", stem_raw.trim_end(), rest);
     }
     clean
 }

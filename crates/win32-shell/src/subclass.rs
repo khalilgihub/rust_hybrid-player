@@ -19,8 +19,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsIconic,
     IsZoomed, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, GWL_STYLE, HTBOTTOM,
     HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP,
-    HTTOPLEFT, HTTOPRIGHT, HWND_TOP, MINMAXINFO, NCCALCSIZE_PARAMS, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW, SW_MAXIMIZE, SW_MINIMIZE,
+    HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, MINMAXINFO, NCCALCSIZE_PARAMS,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_MAXIMIZE, SW_MINIMIZE,
     SW_RESTORE, SW_SHOWMAXIMIZED, WINDOWPLACEMENT, WM_ACTIVATE, WM_CAPTURECHANGED, WM_DPICHANGED,
     WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_LBUTTONUP,
     WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
@@ -38,6 +39,11 @@ use crate::os_integration::set_high_res_timer;
 pub const RESIZE_BORDER_DIP: i32 = 8;
 pub const MIN_WINDOW_WIDTH_DIP: i32 = 640;
 pub const MIN_WINDOW_HEIGHT_DIP: i32 = 360;
+pub const MINI_PLAYER_MIN_WIDTH_DIP: i32 = 300;
+pub const MINI_PLAYER_MIN_HEIGHT_DIP: i32 = 170;
+pub const MINI_PLAYER_DEFAULT_WIDTH_DIP: i32 = 480;
+pub const MINI_PLAYER_DEFAULT_HEIGHT_DIP: i32 = 270;
+pub const MINI_PLAYER_MARGIN_DIP: i32 = 24;
 
 // Drag-from-maximize constants matching `ipc-handlers.js:15-18`.
 pub const TITLEBAR_DRAG_VERTICAL_OFFSET: i32 = 14;
@@ -83,12 +89,8 @@ impl ModalDialogPaintGuard {
         if prev == 0 {
             if let Some(hwnd) = owner {
                 unsafe {
-                    let _ = RedrawWindow(
-                        Some(hwnd),
-                        None,
-                        None,
-                        RDW_VALIDATE | RDW_NOINTERNALPAINT,
-                    );
+                    let _ =
+                        RedrawWindow(Some(hwnd), None, None, RDW_VALIDATE | RDW_NOINTERNALPAINT);
                 }
             }
         }
@@ -485,6 +487,7 @@ pub enum ShellWindowEvent {
     DpiChanged { dpi: u32, scale_factor: f64 },
     MaxButtonHovered(bool),
     MaxButtonClicked,
+    MiniPlayerDoubleClicked,
 }
 
 /// Callback invoked for shell window lifecycle events (DPI change, size, close, restore).
@@ -511,6 +514,11 @@ pub struct SubclassState {
     pub pre_fullscreen_maximized: AtomicBool,
     pub pre_fullscreen_bounds: Mutex<Option<WindowBounds>>,
     pub pre_fullscreen_wp: Mutex<Option<WINDOWPLACEMENT>>,
+    pub is_mini_player: AtomicBool,
+    pub pre_mini_fullscreen: AtomicBool,
+    pub pre_mini_maximized: AtomicBool,
+    pub pre_mini_bounds: Mutex<Option<WindowBounds>>,
+    pub last_mini_bounds: Mutex<Option<WindowBounds>>,
     pub on_event: Mutex<Option<ShellEventCallback>>,
 }
 
@@ -534,6 +542,11 @@ impl SubclassState {
             pre_fullscreen_maximized: AtomicBool::new(false),
             pre_fullscreen_bounds: Mutex::new(None),
             pre_fullscreen_wp: Mutex::new(None),
+            is_mini_player: AtomicBool::new(false),
+            pre_mini_fullscreen: AtomicBool::new(false),
+            pre_mini_maximized: AtomicBool::new(false),
+            pre_mini_bounds: Mutex::new(None),
+            last_mini_bounds: Mutex::new(None),
             on_event: Mutex::new(None),
         }
     }
@@ -606,6 +619,8 @@ impl WindowSubclass {
         if let Ok(mut t) = self.state.theme.lock() {
             *t = theme;
         }
+        // Invalidate any delayed DWM style refresh scheduled with the previous theme.
+        self.state.schedule_guard.bump_generation();
         let is_resizing = self.state.is_resizing.load(Ordering::Acquire);
         let is_fs = self.state.is_fullscreen.load(Ordering::Acquire);
         let _ = apply_native_dwm_window_styles(self.hwnd, theme, is_resizing, is_fs)?;
@@ -819,6 +834,11 @@ impl WindowSubclass {
             }
             if let Some(mon) = monitor_info_for_window(self.hwnd) {
                 let r = mon.monitor;
+                // Keep the fullscreen window 1 px shorter than the monitor rect so DXGI
+                // stays on DWM `Composed: Flip` (prevents cross-GPU Optimus corner pulsing
+                // on 144 Hz laptops), and explicitly tell Explorer to hide the taskbar via
+                // `ITaskbarList2::MarkFullscreenWindow`.
+                let h = (r.bottom - r.top).saturating_sub(1).max(1);
                 unsafe {
                     let _ = SetWindowPos(
                         self.hwnd,
@@ -826,10 +846,11 @@ impl WindowSubclass {
                         r.left,
                         r.top,
                         r.right - r.left,
-                        r.bottom - r.top,
+                        h,
                         SWP_FRAMECHANGED | SWP_SHOWWINDOW,
                     );
                 }
+                mark_taskbar_fullscreen(self.hwnd, true);
             }
             self.state
                 .updating_fullscreen
@@ -849,6 +870,294 @@ impl WindowSubclass {
             return Ok(false);
         }
         exit_fullscreen_internal(self.hwnd, &self.state, FullscreenExitTarget::Windowed);
+        Ok(false)
+    }
+
+    pub fn is_mini_player(&self) -> bool {
+        self.state.is_mini_player.load(Ordering::Acquire)
+    }
+
+    /// Toggles floating always-on-top Picture-in-Picture (Mini Player) window mode,
+    /// saving and restoring the previous fullscreen / maximized / windowed bounds.
+    pub fn set_mini_player(&self, enabled: bool) -> Result<bool> {
+        let was_mini = self.is_mini_player();
+        if was_mini == enabled {
+            return Ok(enabled);
+        }
+
+        if enabled {
+            let was_fs = self.is_fullscreen();
+            let was_iconic = unsafe { IsIconic(self.hwnd).as_bool() };
+            self.state
+                .pre_mini_fullscreen
+                .store(was_fs, Ordering::Release);
+
+            let (was_max, saved_bounds) = if was_fs {
+                // Preserve pre_fullscreen_maximized / pre_fullscreen_bounds / pre_fullscreen_wp
+                // instead of calling exit_fullscreen_to_windowed() (which discards maximized state
+                // and performs a redundant SetWindowPos).
+                let fs_was_max = self.state.pre_fullscreen_maximized.load(Ordering::Acquire);
+                let fs_bounds = self
+                    .state
+                    .pre_fullscreen_bounds
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .or_else(|| get_normal_window_bounds(self.hwnd));
+
+                self.state.updating_fullscreen.store(true, Ordering::Release);
+                self.state.is_fullscreen.store(false, Ordering::Release);
+                self.state
+                    .schedule_guard
+                    .is_fullscreen
+                    .store(false, Ordering::Release);
+                self.state.was_maximized.store(false, Ordering::Release);
+                self.state.schedule_guard.bump_generation();
+                if let Ok(mut ht) = self.state.hit_test.lock() {
+                    ht.is_fullscreen = false;
+                    ht.is_maximized = false;
+                }
+                mark_taskbar_fullscreen(self.hwnd, false);
+                let theme = self.state.theme.lock().map(|g| *g).unwrap_or_default();
+                let _ = apply_native_dwm_window_styles(self.hwnd, theme, false, false);
+                self.state
+                    .updating_fullscreen
+                    .store(false, Ordering::Release);
+                (fs_was_max, fs_bounds)
+            } else {
+                let zoomed = unsafe { IsZoomed(self.hwnd).as_bool() };
+                let bounds = if zoomed || was_iconic {
+                    get_normal_window_bounds(self.hwnd)
+                } else {
+                    get_window_bounds(self.hwnd).or_else(|| get_normal_window_bounds(self.hwnd))
+                };
+                (zoomed, bounds)
+            };
+
+            self.state
+                .pre_mini_maximized
+                .store(was_max, Ordering::Release);
+            if let Ok(mut b) = self.state.pre_mini_bounds.lock() {
+                *b = saved_bounds;
+            }
+
+            if was_iconic || (!was_fs && was_max) {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_RESTORE);
+                }
+            }
+
+            self.state.is_mini_player.store(true, Ordering::Release);
+
+            let dpi = dpi_for_window(self.hwnd);
+            let mon = monitor_info_for_window(self.hwnd);
+            let desired = self
+                .state
+                .last_mini_bounds
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .unwrap_or_else(|| {
+                    let w = dip_to_physical(MINI_PLAYER_DEFAULT_WIDTH_DIP, dpi);
+                    let h = dip_to_physical(MINI_PLAYER_DEFAULT_HEIGHT_DIP, dpi);
+                    let margin = dip_to_physical(MINI_PLAYER_MARGIN_DIP, dpi);
+                    if let Some(m) = mon {
+                        WindowBounds {
+                            x: m.work.right - w - margin,
+                            y: m.work.bottom - h - margin,
+                            width: w,
+                            height: h,
+                        }
+                    } else {
+                        WindowBounds {
+                            x: 100,
+                            y: 100,
+                            width: w,
+                            height: h,
+                        }
+                    }
+                });
+            let target = mon
+                .map(|m| clamp_bounds_to_work_area(desired, m.work))
+                .unwrap_or(desired);
+
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    target.x,
+                    target.y,
+                    target.width,
+                    target.height,
+                    SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                );
+            }
+            if was_fs {
+                self.state.emit(ShellWindowEvent::FullscreenChanged(false));
+                self.state.emit(ShellWindowEvent::MaximizedChanged(false));
+            }
+            Ok(true)
+        } else {
+            self.exit_mini_player_internal(false)
+        }
+    }
+
+    /// Exits Mini Player directly into borderless fullscreen without flashing windowed bounds,
+    /// preserving the pre-fullscreen maximized/windowed state.
+    pub fn exit_mini_player_to_fullscreen(&self) -> Result<bool> {
+        if !self.is_mini_player() {
+            return self.set_fullscreen(true);
+        }
+        self.exit_mini_player_internal(true)
+    }
+
+    fn exit_mini_player_internal(&self, force_fullscreen: bool) -> Result<bool> {
+        let was_iconic = unsafe { IsIconic(self.hwnd).as_bool() };
+        if let Some(cur) = get_window_bounds(self.hwnd) {
+            if let Ok(mut last) = self.state.last_mini_bounds.lock() {
+                *last = Some(cur);
+            }
+        }
+        self.state.is_mini_player.store(false, Ordering::Release);
+
+        let restore_fs = self.state.pre_mini_fullscreen.swap(false, Ordering::AcqRel);
+        let restore_max = self.state.pre_mini_maximized.swap(false, Ordering::AcqRel);
+        let restore_bounds = self
+            .state
+            .pre_mini_bounds
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+
+        if was_iconic {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            }
+        }
+
+        if force_fullscreen || restore_fs {
+            if !restore_fs {
+                // Entered Mini Player from windowed/maximized and explicitly pressed Fullscreen:
+                // seed pre-fullscreen state so exiting fullscreen returns to the original state.
+                self.state
+                    .pre_fullscreen_maximized
+                    .store(restore_max, Ordering::Release);
+                if let Ok(mut pfwp) = self.state.pre_fullscreen_wp.lock() {
+                    *pfwp = None;
+                }
+                if let Ok(mut pfb) = self.state.pre_fullscreen_bounds.lock() {
+                    *pfb = restore_bounds;
+                }
+                if let Some(valid) = restore_bounds {
+                    if let Ok(mut rb) = self.state.restore_bounds.lock() {
+                        *rb = Some(valid);
+                    }
+                }
+            }
+
+            // Clear WS_EX_TOPMOST without moving/resizing to windowed bounds first.
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+
+            self.state
+                .updating_fullscreen
+                .store(true, Ordering::Release);
+            self.state.is_fullscreen.store(true, Ordering::Release);
+            self.state.was_maximized.store(false, Ordering::Release);
+            self.state
+                .schedule_guard
+                .is_fullscreen
+                .store(true, Ordering::Release);
+            self.state.schedule_guard.bump_generation();
+            if let Ok(mut ht) = self.state.hit_test.lock() {
+                ht.is_fullscreen = true;
+                ht.is_maximized = false;
+            }
+            unsafe {
+                let style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
+                let borderless =
+                    style & !(windows::Win32::UI::WindowsAndMessaging::WS_CAPTION.0 as isize);
+                SetWindowLongPtrW(self.hwnd, GWL_STYLE, borderless);
+            }
+            let target_mon = restore_bounds
+                .and_then(|b| monitor_info_for_point(b.x + b.width / 2, b.y + b.height / 2))
+                .or_else(|| monitor_info_for_window(self.hwnd));
+            if let Some(mon) = target_mon {
+                let r = mon.monitor;
+                let h = (r.bottom - r.top).saturating_sub(1).max(1);
+                unsafe {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        Some(HWND_TOP),
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        h,
+                        SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                    );
+                }
+                mark_taskbar_fullscreen(self.hwnd, true);
+            }
+            self.state
+                .updating_fullscreen
+                .store(false, Ordering::Release);
+            self.state.emit(ShellWindowEvent::FullscreenChanged(true));
+            self.state.emit(ShellWindowEvent::MaximizedChanged(false));
+            return Ok(false);
+        }
+
+        let mon = monitor_info_for_window(self.hwnd);
+        let fallback = {
+            let dpi = dpi_for_window(self.hwnd);
+            let w = dip_to_physical(DEFAULT_WINDOWED_WIDTH, dpi);
+            let h = dip_to_physical(DEFAULT_WINDOWED_HEIGHT, dpi);
+            if let Some(m) = mon {
+                WindowBounds {
+                    x: m.work.left + ((m.work.right - m.work.left) - w) / 2,
+                    y: m.work.top + ((m.work.bottom - m.work.top) - h) / 2,
+                    width: w,
+                    height: h,
+                }
+            } else {
+                WindowBounds {
+                    x: 100,
+                    y: 100,
+                    width: w,
+                    height: h,
+                }
+            }
+        };
+        let target_mon = restore_bounds
+            .and_then(|b| monitor_info_for_point(b.x + b.width / 2, b.y + b.height / 2))
+            .or(mon);
+        let target = restore_bounds.unwrap_or(fallback);
+        let clamped = target_mon
+            .map(|m| clamp_bounds_to_work_area(target, m.work))
+            .unwrap_or(target);
+
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_NOTOPMOST),
+                clamped.x,
+                clamped.y,
+                clamped.width,
+                clamped.height,
+                SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            );
+        }
+        if restore_max {
+            self.maximize();
+        }
         Ok(false)
     }
 
@@ -1014,6 +1323,9 @@ fn clamp_window_to_work_area(hwnd: HWND, state: &SubclassState) {
 }
 
 fn get_window_bounds(hwnd: HWND) -> Option<WindowBounds> {
+    if unsafe { IsIconic(hwnd).as_bool() } {
+        return None;
+    }
     let mut rc = RECT::default();
     if unsafe { GetWindowRect(hwnd, &mut rc) }.is_ok() {
         Some(WindowBounds {
@@ -1177,7 +1489,21 @@ fn is_cursor_in_max_button(hwnd: HWND, state: &SubclassState) -> bool {
         .is_some_and(|r| r.contains(dip_x, dip_y))
 }
 
+fn mark_taskbar_fullscreen(hwnd: HWND, fullscreen: bool) {
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{ITaskbarList2, TaskbarList};
+    unsafe {
+        if let Ok(tb) =
+            CoCreateInstance::<_, ITaskbarList2>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
+        {
+            let _ = tb.HrInit();
+            let _ = tb.MarkFullscreenWindow(hwnd, fullscreen);
+        }
+    }
+}
+
 fn exit_fullscreen_internal(hwnd: HWND, state: &SubclassState, target: FullscreenExitTarget) {
+    mark_taskbar_fullscreen(hwnd, false);
     state.updating_fullscreen.store(true, Ordering::Release);
     state.is_fullscreen.store(false, Ordering::Release);
     state
@@ -1369,8 +1695,12 @@ unsafe extern "system" fn subclass_proc(
                 .schedule_guard
                 .is_resizing
                 .store(false, Ordering::Release);
-            clamp_window_to_work_area(hwnd, state);
-            if !state.is_fullscreen.load(Ordering::Acquire)
+            let is_mini = state.is_mini_player.load(Ordering::Acquire);
+            if !is_mini {
+                clamp_window_to_work_area(hwnd, state);
+            }
+            if !is_mini
+                && !state.is_fullscreen.load(Ordering::Acquire)
                 && !IsZoomed(hwnd).as_bool()
                 && !IsIconic(hwnd).as_bool()
             {
@@ -1489,6 +1819,10 @@ unsafe extern "system" fn subclass_proc(
                 state.max_button_pressed.store(true, Ordering::Release);
                 return LRESULT(0);
             }
+            if state.is_mini_player.load(Ordering::Acquire) && wparam.0 == HTCAPTION as usize {
+                state.emit(ShellWindowEvent::MiniPlayerDoubleClicked);
+                return LRESULT(0);
+            }
             DefSubclassProc(hwnd, umsg, wparam, lparam)
         }
         WM_CAPTURECHANGED => {
@@ -1505,6 +1839,9 @@ unsafe extern "system" fn subclass_proc(
         }
         WM_SYSCOMMAND => {
             let cmd = (wparam.0 & 0xFFF0) as u32;
+            if state.is_mini_player.load(Ordering::Acquire) && cmd == SC_MAXIMIZE {
+                return LRESULT(0);
+            }
             if state.is_fullscreen.load(Ordering::Acquire) {
                 if cmd == SC_RESTORE && !IsIconic(hwnd).as_bool() {
                     exit_fullscreen_internal(hwnd, state, FullscreenExitTarget::Windowed);
@@ -1560,7 +1897,14 @@ unsafe extern "system" fn subclass_proc(
                 && !state.is_resizing.load(Ordering::Acquire)
                 && !state.updating_fullscreen.load(Ordering::Acquire)
             {
-                let theme = ThemeMode::from_u8((lparam.0 & 0xFF) as u8);
+                // Prefer the current theme state so a delayed message can never revert a
+                // newer theme set after the message was posted.
+                let theme = state
+                    .theme
+                    .lock()
+                    .ok()
+                    .map(|t| *t)
+                    .unwrap_or_else(|| ThemeMode::from_u8((lparam.0 & 0xFF) as u8));
                 let _ = apply_native_dwm_window_styles(hwnd, theme, false, false);
             }
             LRESULT(0)
@@ -1568,8 +1912,13 @@ unsafe extern "system" fn subclass_proc(
         WM_GETMINMAXINFO => {
             let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
             let dpi = dpi_for_window(hwnd);
-            mmi.ptMinTrackSize.x = dip_to_physical(MIN_WINDOW_WIDTH_DIP, dpi);
-            mmi.ptMinTrackSize.y = dip_to_physical(MIN_WINDOW_HEIGHT_DIP, dpi);
+            let (min_w_dip, min_h_dip) = if state.is_mini_player.load(Ordering::Acquire) {
+                (MINI_PLAYER_MIN_WIDTH_DIP, MINI_PLAYER_MIN_HEIGHT_DIP)
+            } else {
+                (MIN_WINDOW_WIDTH_DIP, MIN_WINDOW_HEIGHT_DIP)
+            };
+            mmi.ptMinTrackSize.x = dip_to_physical(min_w_dip, dpi);
+            mmi.ptMinTrackSize.y = dip_to_physical(min_h_dip, dpi);
             if let Some(mon) = monitor_info_for_window(hwnd) {
                 let target = if state.is_fullscreen.load(Ordering::Acquire) {
                     mon.monitor

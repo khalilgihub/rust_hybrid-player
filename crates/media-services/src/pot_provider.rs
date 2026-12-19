@@ -59,7 +59,11 @@ pub async fn ping_pot_provider(port: u16) -> Option<PotProviderStatus> {
 /// Searches standard locations for the compiled bgutil-pot `main.js` server script.
 pub fn locate_pot_server_script(user_data_dir: &Path) -> Option<PathBuf> {
     let candidates = [
-        user_data_dir.join("bgutil-pot").join("server").join("build").join("main.js"),
+        user_data_dir
+            .join("bgutil-pot")
+            .join("server")
+            .join("build")
+            .join("main.js"),
         user_data_dir.join("server").join("build").join("main.js"),
     ];
     for c in &candidates {
@@ -167,7 +171,12 @@ pub fn locate_node_executable() -> Option<PathBuf> {
     {
         let mut deno_candidates = vec![PathBuf::from(r"C:\ProgramData\chocolatey\bin\deno.exe")];
         if let Ok(userprofile) = std::env::var("USERPROFILE") {
-            deno_candidates.push(PathBuf::from(userprofile).join(".deno").join("bin").join("deno.exe"));
+            deno_candidates.push(
+                PathBuf::from(userprofile)
+                    .join(".deno")
+                    .join("bin")
+                    .join("deno.exe"),
+            );
         }
         if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
             deno_candidates.push(

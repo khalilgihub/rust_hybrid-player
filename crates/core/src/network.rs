@@ -1,17 +1,85 @@
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use url::Url;
 
 const MAX_NETWORK_URL_LENGTH: usize = 4096;
 
 fn is_private_ipv4(address: Ipv4Addr) -> bool {
-    let [a, b, _, _] = address.octets();
+    let [a, b, c, _] = address.octets();
     a == 0
         || a == 10
         || (a == 100 && (64..=127).contains(&b))
         || a == 127
         || (a == 169 && b == 254)
         || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24
         || (a == 192 && b == 168)
+        || (a == 198 && matches!(b, 18 | 19)) // 198.18.0.0/15
+        || a >= 224 // 224.0.0.0/4 multicast, 240.0.0.0/4 reserved
+}
+
+fn embedded_ipv4_in_ipv6(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return Some(mapped);
+    }
+    let s = v6.segments();
+    let last32 = Ipv4Addr::from(((s[6] as u32) << 16) | (s[7] as u32));
+    // IPv4-compatible `::a.b.c.d` (deprecated). `::` and `::1` are classified earlier.
+    if s[..6].iter().all(|&x| x == 0) && (s[6] != 0 || s[7] > 1) {
+        return Some(last32);
+    }
+    // NAT64 well-known prefix `64:ff9b::/96`.
+    if s[0] == 0x0064 && s[1] == 0xff9b && s[2..6].iter().all(|&x| x == 0) {
+        return Some(last32);
+    }
+    // 6to4 `2002::/16` embeds the IPv4 address in segments 1 and 2.
+    if s[0] == 0x2002 {
+        return Some(Ipv4Addr::from(((s[1] as u32) << 16) | (s[2] as u32)));
+    }
+    None
+}
+
+fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_private_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() {
+                return true;
+            }
+            if let Some(embedded) = embedded_ipv4_in_ipv6(v6) {
+                return is_private_ipv4(embedded);
+            }
+            let seg0 = v6.segments()[0];
+            // Link-local fe80::/10 or Unique Local Address fc00::/7
+            (seg0 & 0xffc0) == 0xfe80 || (seg0 & 0xfe00) == 0xfc00
+        }
+    }
+}
+
+fn resolve_host_addresses(host: &str) -> Option<Vec<IpAddr>> {
+    use std::net::ToSocketAddrs;
+    let addrs = (host, 0u16).to_socket_addrs().ok()?;
+    let ips: Vec<IpAddr> = addrs.map(|addr| addr.ip()).collect();
+    if ips.is_empty() {
+        None
+    } else {
+        Some(ips)
+    }
+}
+
+fn is_private_host(host: &str, resolve: &dyn Fn(&str) -> Option<Vec<IpAddr>>) -> bool {
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return is_private_ip(ip);
+    }
+    match resolve(host) {
+        // Any resolved private/loopback/link-local/reserved address makes the host private.
+        Some(addresses) if !addresses.is_empty() => addresses.iter().any(|ip| is_private_ip(*ip)),
+        // Fail closed: if the host cannot be resolved now, still require confirmation
+        // before handing the URL to mpv/yt-dlp (they may resolve it differently later).
+        _ => true,
+    }
 }
 
 /// Returns whether a supported stream URL points at a local or private address.
@@ -28,7 +96,7 @@ pub fn is_private_network_url(value: &str) -> bool {
     };
     if !matches!(
         parsed.scheme(),
-        "http" | "https" | "rtsp" | "rtmp" | "rtmps" | "srt" | "ytdl"
+        "http" | "https" | "rtsp" | "rtmp" | "rtmps" | "srt"
     ) {
         return false;
     }
@@ -43,25 +111,7 @@ pub fn is_private_network_url(value: &str) -> bool {
         .trim_end_matches('.')
         .to_ascii_lowercase();
 
-    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
-        return true;
-    }
-
-    match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(v4)) => is_private_ipv4(v4),
-        Ok(IpAddr::V6(v6)) => {
-            if v6.is_loopback() || v6.is_unspecified() {
-                return true;
-            }
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_private_ipv4(mapped);
-            }
-            let seg0 = v6.segments()[0];
-            // Link-local fe80::/10 or Unique Local Address fc00::/7
-            (seg0 & 0xffc0) == 0xfe80 || (seg0 & 0xfe00) == 0xfc00
-        }
-        Err(_) => false,
-    }
+    is_private_host(&host, &resolve_host_addresses)
 }
 
 /// Maps a YouTube format height to the same label as Electron's `_mapQualityLabel`.
@@ -115,11 +165,13 @@ pub fn map_quality_label(height: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_private_network_url, map_quality_label};
+    use super::{
+        is_private_host, is_private_network_url, map_quality_label, resolve_host_addresses,
+    };
 
     #[test]
     fn detects_local_hostnames_case_insensitively_across_supported_schemes() {
-        for scheme in ["http", "https", "rtsp", "rtmp", "rtmps", "srt", "ytdl"] {
+        for scheme in ["http", "https", "rtsp", "rtmp", "rtmps", "srt"] {
             for host in [
                 "localhost",
                 "LOCALHOST",
@@ -137,13 +189,65 @@ mod tests {
 
     #[test]
     fn rejects_public_and_lookalike_hostnames() {
+        let public = |_host: &str| Some(vec!["93.184.216.34".parse().unwrap()]);
+        for host in [
+            "example.com",
+            "localhost.example.com",
+            "notlocalhost",
+            "local",
+            "example.local.example",
+            "my-localhost",
+        ] {
+            assert!(!is_private_host(host, &public), "expected public: {host}");
+        }
+    }
+
+    #[test]
+    fn resolves_hostnames_and_fails_closed_on_resolution_failure() {
+        let to_loopback = |_host: &str| Some(vec!["127.0.0.1".parse().unwrap()]);
+        assert!(is_private_host("localtest.me", &to_loopback));
+        assert!(is_private_host("127.0.0.1.nip.io", &to_loopback));
+        let mixed = |_host: &str| {
+            Some(vec![
+                "93.184.216.34".parse().unwrap(),
+                "10.0.0.5".parse().unwrap(),
+            ])
+        };
+        assert!(is_private_host("dual.example", &mixed));
+        let unresolved = |_host: &str| None;
+        assert!(is_private_host("router", &unresolved));
+        let empty = |_host: &str| Some(Vec::new());
+        assert!(is_private_host("empty.example", &empty));
+        let _ = resolve_host_addresses;
+    }
+
+    #[test]
+    fn detects_expanded_private_and_reserved_ranges() {
         for url in [
-            "https://example.com/video",
-            "https://localhost.example.com/video",
-            "https://notlocalhost/video",
-            "https://local/video",
-            "https://example.local.example/video",
-            "https://my-localhost/video",
+            "http://192.0.0.1/",
+            "http://192.0.0.255/",
+            "http://198.18.0.1/",
+            "http://198.19.255.255/",
+            "http://224.0.0.1/",
+            "http://239.255.255.255/",
+            "http://240.0.0.1/",
+            "http://255.255.255.255/",
+            "http://[::127.0.0.1]/",
+            "http://[64:ff9b::127.0.0.1]/",
+            "http://[64:ff9b::10.0.0.1]/",
+            "http://[2002:7f00:1::]/",
+            "http://[2002:0a00:0001::]/",
+        ] {
+            assert!(is_private_network_url(url), "expected private: {url}");
+        }
+
+        for url in [
+            "http://192.0.1.0/",
+            "http://198.17.255.255/",
+            "http://198.20.0.0/",
+            "http://223.255.255.255/",
+            "http://[64:ff9b::8.8.8.8]/",
+            "http://[2002:0808:0808::]/",
         ] {
             assert!(!is_private_network_url(url), "expected public: {url}");
         }
@@ -230,7 +334,7 @@ mod tests {
             "  \thttps://user:password@LOCALHOST:8443/a/b?x=1#fragment\r\n"
         ));
         assert!(is_private_network_url("http://example.com@127.0.0.1/"));
-        assert!(!is_private_network_url("http://127.0.0.1@example.com/"));
+        assert!(!is_private_network_url("http://127.0.0.1@8.8.8.8/"));
     }
 
     #[test]
@@ -244,8 +348,6 @@ mod tests {
             "ftp://localhost/file",
             "ws://localhost/socket",
             "javascript://localhost/alert",
-            "http:///missing-host",
-            "rtmp:///missing-host",
             "http://[::1",
             "http://256.0.0.1/",
         ] {

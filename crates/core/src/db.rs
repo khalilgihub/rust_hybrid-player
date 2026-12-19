@@ -404,7 +404,7 @@ pub fn is_hex_color(value: &str) -> bool {
 
 pub fn normalize_string(value: &str, max: usize, trim: bool) -> Option<String> {
     let text = if trim { value.trim() } else { value };
-    if text.is_empty() || text.chars().count() > max {
+    if text.is_empty() || text.encode_utf16().count() > max {
         return None;
     }
     Some(text.to_string())
@@ -504,19 +504,103 @@ fn value_as_bool(value: &Value) -> bool {
     }
 }
 
-fn value_as_f64(value: &Value) -> Option<f64> {
+/// Emulates JavaScript's `Number(value)` coercion used by the oracle's
+/// preference sanitizer (`ipc-handlers.js:75-79`).
+fn js_number(value: &Value) -> f64 {
     match value {
-        Value::Number(n) => n.as_f64().filter(|v| v.is_finite()),
-        Value::String(s) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                None
+        Value::Null => 0.0,
+        Value::Bool(b) => {
+            if *b {
+                1.0
             } else {
-                trimmed.parse::<f64>().ok().filter(|v| v.is_finite())
+                0.0
             }
         }
-        Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
-        _ => None,
+        Value::Number(n) => n.as_f64().unwrap_or(f64::NAN),
+        Value::String(s) => js_string_to_number(s),
+        Value::Array(items) => js_string_to_number(&js_array_to_string(items)),
+        Value::Object(_) => f64::NAN,
+    }
+}
+
+fn js_string_to_number(raw: &str) -> f64 {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return 0.0;
+    }
+    for (prefix, radix) in [
+        ("0x", 16),
+        ("0X", 16),
+        ("0b", 2),
+        ("0B", 2),
+        ("0o", 8),
+        ("0O", 8),
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            if rest.is_empty() || !rest.chars().all(|c| c.is_digit(radix)) {
+                return f64::NAN;
+            }
+            return u128::from_str_radix(rest, radix)
+                .map(|v| v as f64)
+                .unwrap_or(f64::INFINITY);
+        }
+    }
+    if matches!(trimmed, "Infinity" | "+Infinity") {
+        return f64::INFINITY;
+    }
+    if trimmed == "-Infinity" {
+        return f64::NEG_INFINITY;
+    }
+    // Rust accepts `inf`/`nan` spellings that JS `Number()` rejects, and does not
+    // accept leading/trailing whitespace (already trimmed above).
+    if trimmed.eq_ignore_ascii_case("inf")
+        || trimmed.eq_ignore_ascii_case("infinity")
+        || trimmed.eq_ignore_ascii_case("nan")
+        || trimmed.starts_with("inf")
+        || trimmed.starts_with("nan")
+    {
+        return f64::NAN;
+    }
+    if trimmed.starts_with('+') && trimmed[1..].to_ascii_lowercase().starts_with("inf") {
+        return f64::INFINITY;
+    }
+    trimmed.parse::<f64>().unwrap_or(f64::NAN)
+}
+
+fn js_array_to_string(items: &[Value]) -> String {
+    items
+        .iter()
+        .map(|item| match item {
+            Value::Null => String::new(),
+            Value::Bool(b) => b.to_string(),
+            Value::Number(n) => js_number_to_string(n),
+            Value::String(s) => s.clone(),
+            Value::Array(inner) => js_array_to_string(inner),
+            Value::Object(_) => "[object Object]".to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn js_number_to_string(n: &serde_json::Number) -> String {
+    if let Some(i) = n.as_i64() {
+        return i.to_string();
+    }
+    if let Some(u) = n.as_u64() {
+        return u.to_string();
+    }
+    n.to_string()
+}
+
+/// Emulates JavaScript's `String(value)` coercion.
+fn js_string_coerce(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => js_number_to_string(n),
+        Value::String(s) => s.clone(),
+        Value::Array(items) => js_array_to_string(items),
+        Value::Object(_) => "[object Object]".to_string(),
     }
 }
 
@@ -524,7 +608,7 @@ pub fn sanitize_equalizer_bands(value: &Value) -> Option<Vec<f64>> {
     let arr = value.as_array()?;
     let mut out = Vec::with_capacity(arr.len().min(10));
     for item in arr.iter().take(10) {
-        let num = value_as_f64(item).unwrap_or(0.0);
+        let num = js_number(item);
         out.push(clamp_number(num, -12.0, 12.0, 0.0));
     }
     Some(out)
@@ -538,7 +622,7 @@ pub fn sanitize_background_options(value: &Value, key: &str) -> Option<String> {
             } else {
                 8192
             };
-            if raw.len() > max_len {
+            if raw.encode_utf16().count() > max_len {
                 return None;
             }
             let parsed: Value = serde_json::from_str(raw).ok()?;
@@ -556,7 +640,7 @@ pub fn sanitize_custom_shortcuts(value: &Value) -> Option<BTreeMap<String, Strin
     let parsed_owned;
     let obj = match value {
         Value::String(raw) => {
-            if raw.len() > 16384 {
+            if raw.encode_utf16().count() > 16384 {
                 return None;
             }
             parsed_owned = serde_json::from_str::<Value>(raw).ok()?;
@@ -569,13 +653,13 @@ pub fn sanitize_custom_shortcuts(value: &Value) -> Option<BTreeMap<String, Strin
     let mut clean = BTreeMap::new();
     for (act_key, bind_val) in obj.iter().take(120) {
         let trimmed_key = act_key.trim();
-        if trimmed_key.is_empty() || trimmed_key.len() > 80 {
+        if trimmed_key.is_empty() || act_key.encode_utf16().count() > 80 {
             continue;
         }
         let Some(bind_str) = bind_val.as_str() else {
             continue;
         };
-        if bind_str.len() > 80 {
+        if bind_str.encode_utf16().count() > 80 {
             continue;
         }
         clean.insert(trimmed_key.to_string(), bind_str.trim().to_string());
@@ -607,10 +691,10 @@ pub fn sanitize_preference(key: &str, value: &Value) -> Option<Value> {
         | "showUnlockButton"
         | "volumeBoost" => Some(Value::Bool(value_as_bool(value))),
         "volume" => {
-            let numeric_vol = match value_as_f64(value) {
-                Some(v) => v,
-                None => return serde_json::to_value(1.0).ok(),
-            };
+            let numeric_vol = js_number(value);
+            if !numeric_vol.is_finite() {
+                return serde_json::to_value(1.0).ok();
+            }
             let normalized = if numeric_vol > 2.0 {
                 numeric_vol / 100.0
             } else {
@@ -619,13 +703,9 @@ pub fn sanitize_preference(key: &str, value: &Value) -> Option<Value> {
             serde_json::to_value(clamp_number(normalized, 0.0, 2.0, 1.0)).ok()
         }
         "subFontSize" => {
-            let num = value_as_f64(value).unwrap_or(f64::NAN);
-            serde_json::to_value(clamp_number(num, 12.0, 96.0, 28.0)).ok()
+            serde_json::to_value(clamp_number(js_number(value), 12.0, 96.0, 28.0)).ok()
         }
-        "subBgOpacity" => {
-            let num = value_as_f64(value).unwrap_or(f64::NAN);
-            serde_json::to_value(clamp_number(num, 0.0, 1.0, 0.6)).ok()
-        }
+        "subBgOpacity" => serde_json::to_value(clamp_number(js_number(value), 0.0, 1.0, 0.6)).ok(),
         "equalizerPreset" => value
             .as_str()
             .filter(|s| EQ_PRESETS.contains(s))
@@ -652,8 +732,7 @@ pub fn sanitize_preference(key: &str, value: &Value) -> Option<Value> {
             ))
         }
         "screenshotFormat" => {
-            let s = value.as_str()?;
-            let lower = s.to_lowercase();
+            let lower = js_string_coerce(value).to_lowercase();
             match lower.as_str() {
                 "jpg" | "jpeg" => Some(Value::String("jpg".to_string())),
                 "png" | "webp" => Some(Value::String(lower)),
@@ -661,7 +740,7 @@ pub fn sanitize_preference(key: &str, value: &Value) -> Option<Value> {
             }
         }
         "seekStep" => {
-            let num = value_as_f64(value)?;
+            let num = js_number(value);
             if num == 3.0 || num == 5.0 || num == 10.0 {
                 Some(Value::from(num as u32))
             } else {
@@ -672,7 +751,7 @@ pub fn sanitize_preference(key: &str, value: &Value) -> Option<Value> {
             sanitize_custom_shortcuts(value).and_then(|m| serde_json::to_value(m).ok())
         }
         "screenshotMouseButton" => {
-            let num = value_as_f64(value)?;
+            let num = js_number(value);
             if num == -1.0 || num == 1.0 || num == 3.0 || num == 4.0 {
                 Some(Value::from(num as i32))
             } else {
@@ -1070,10 +1149,8 @@ pub fn load_database(db_path: &Path) -> LoadDatabaseResult {
                                 .get("name")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("Untitled Playlist");
-                            let created = pl_obj
-                                .get("created")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0);
+                            let created =
+                                pl_obj.get("created").and_then(|v| v.as_u64()).unwrap_or(0);
                             let mut items = Vec::new();
                             if let Some(Value::Array(items_arr)) = pl_obj.get("items") {
                                 for it_val in items_arr {
@@ -1192,10 +1269,11 @@ pub fn save_database_atomic(db: &Database, db_path: &Path) -> std::io::Result<()
         match fs::rename(&tmp_path, db_path) {
             Ok(()) => return Ok(()),
             Err(err) => {
-                let is_windows_lock = matches!(
-                    err.kind(),
-                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ResourceBusy
-                ) || matches!(err.raw_os_error(), Some(5) | Some(32) | Some(33));
+                let is_windows_lock =
+                    matches!(
+                        err.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ResourceBusy
+                    ) || matches!(err.raw_os_error(), Some(5) | Some(32) | Some(33));
                 if !is_windows_lock || attempt == 4 {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(err);

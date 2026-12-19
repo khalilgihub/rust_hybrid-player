@@ -107,6 +107,7 @@ pub enum DropdownKind {
     SettingsMouseScreenshot,
     EqPreset,
     YoutubeQuality,
+    MiniPlayerSubtitles,
     BgGridmotionAspectRatio,
 }
 
@@ -623,6 +624,7 @@ pub struct UiState {
     pub dpr: f32,
     pub window_title: String,
     pub window_maximize_state: WindowMaximizeState,
+    pub mini_player: bool,
     pub theme: ThemeMode,
     pub accent_hex: String,
     pub font_config: FontConfig,
@@ -740,6 +742,9 @@ pub struct UiState {
     pub custom_shortcuts: BTreeMap<String, String>,
     pub youtube_signed_in: bool,
     pub youtube_pot_active: bool,
+    /// Opt-in gate for Rust-only YouTube extras (POT provider/badge and cookie-import
+    /// buttons). Disabled by default so the default UI matches the Electron oracle.
+    pub youtube_extras_enabled: bool,
     pub youtube_import_in_flight: bool,
     pub youtube_auth_in_flight: bool,
     pub ytdlp_status_text: String,
@@ -799,6 +804,7 @@ impl Default for UiState {
             dpr: 1.0,
             window_title: "Hybrid Player".to_string(),
             window_maximize_state: WindowMaximizeState::Restored,
+            mini_player: false,
             theme: ThemeMode::Dark,
             accent_hex: "#e50914".to_string(),
             font_config: FontConfig::default(),
@@ -927,6 +933,7 @@ impl Default for UiState {
             custom_shortcuts: BTreeMap::new(),
             youtube_signed_in: false,
             youtube_pot_active: false,
+            youtube_extras_enabled: false,
             youtube_import_in_flight: false,
             youtube_auth_in_flight: false,
             ytdlp_status_text: "Ready".to_string(),
@@ -1435,10 +1442,7 @@ impl UiState {
         self.anim.elapsed_secs += dt;
 
         // Recording pill entrance (`.recording-indicator` unhide -> recordingPillIn).
-        let rec_hidden = matches!(
-            self.recording_indicator,
-            RecordingIndicatorMode::Hidden
-        );
+        let rec_hidden = matches!(self.recording_indicator, RecordingIndicatorMode::Hidden);
         if self.anim.recording_was_hidden && !rec_hidden {
             self.anim.recording_pill_t = 0.0;
         }

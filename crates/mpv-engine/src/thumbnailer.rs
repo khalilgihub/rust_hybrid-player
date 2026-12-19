@@ -103,10 +103,8 @@ pub struct SeekThumbnailer {
 impl SeekThumbnailer {
     pub fn new(api: Arc<MpvApi>) -> Result<Self> {
         let seq = THUMB_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let preview_dir = std::env::temp_dir().join(format!(
-            "hybrid-player-thumbs-{}-{seq}",
-            std::process::id()
-        ));
+        let preview_dir =
+            std::env::temp_dir().join(format!("hybrid-player-thumbs-{}-{seq}", std::process::id()));
         fs::create_dir_all(&preview_dir)?;
 
         Ok(Self {
@@ -304,12 +302,11 @@ impl SeekThumbnailer {
         }
         let api = inner.api.clone();
         let preview_dir = inner.preview_dir.clone();
-        let client = tokio::task::spawn_blocking(move || {
-            MpvClient::new_headless(api, &preview_dir).ok()
-        })
-        .await
-        .ok()
-        .flatten()?;
+        let client =
+            tokio::task::spawn_blocking(move || MpvClient::new_headless(api, &preview_dir).ok())
+                .await
+                .ok()
+                .flatten()?;
         if inner.shutdown.load(Ordering::Acquire) {
             let _ = tokio::task::spawn_blocking(move || client.shutdown()).await;
             return None;
@@ -382,9 +379,7 @@ impl SeekThumbnailer {
         let needs_capture = {
             let p = thumb_path.clone();
             tokio::task::spawn_blocking(move || {
-                if p.exists()
-                    && fs::metadata(&p).map(|m| m.len() == 0).unwrap_or(true)
-                {
+                if p.exists() && fs::metadata(&p).map(|m| m.len() == 0).unwrap_or(true) {
                     let _ = fs::remove_file(&p);
                 }
                 !p.exists()

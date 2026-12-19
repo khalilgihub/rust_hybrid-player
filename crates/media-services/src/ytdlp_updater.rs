@@ -14,6 +14,9 @@ pub const YTDLP_VERSION_TIMEOUT_MS: u64 = 10_000;
 pub const YTDLP_SELF_UPDATE_TIMEOUT_MS: u64 = 90_000;
 pub const YTDLP_RELEASES_LATEST_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest";
 pub const YTDLP_API_LATEST_URL: &str = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
+/// Upper bound for a downloaded yt-dlp executable (~20 MB typical) so a hostile or
+/// misconfigured mirror cannot exhaust memory/disk.
+pub const YTDLP_MAX_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum UpdaterError {
@@ -349,19 +352,44 @@ pub async fn check_for_ytdlp_update(
 }
 
 /// Moves `temp_path` into `final_path` with up to 5 attempts and `150 * (attempt + 1)` ms backoff
-/// to handle transient Windows `EPERM`/`EBUSY` file locks, falling back from rename to copy+unlink.
+/// to handle transient Windows `EPERM`/`EBUSY` file locks. If rename fails, the fallback stages a
+/// sibling copy and renames that over the destination so the live binary is never overwritten in
+/// place (an interruption mid-copy would otherwise leave a truncated executable).
 pub async fn install_binary_with_retry(
     temp_path: &Path,
     final_path: &Path,
 ) -> Result<(), UpdaterError> {
     let mut last_err: Option<std::io::Error> = None;
+    let file_name = final_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("yt-dlp");
 
     for attempt in 0..5_usize {
         let attempt_res = match fs::rename(temp_path, final_path) {
             Ok(()) => Ok(()),
-            Err(_) => fs::copy(temp_path, final_path).map(|_| ()).map(|()| {
-                let _ = fs::remove_file(temp_path);
-            }),
+            Err(rename_err) => {
+                let staging_path = final_path.with_file_name(format!(
+                    ".{file_name}.staging-{}-{attempt}",
+                    std::process::id()
+                ));
+                match fs::copy(temp_path, &staging_path) {
+                    Ok(_) => match fs::rename(&staging_path, final_path) {
+                        Ok(()) => {
+                            let _ = fs::remove_file(temp_path);
+                            Ok(())
+                        }
+                        Err(err) => {
+                            let _ = fs::remove_file(&staging_path);
+                            Err(err)
+                        }
+                    },
+                    Err(_) => {
+                        let _ = fs::remove_file(&staging_path);
+                        Err(rename_err)
+                    }
+                }
+            }
         };
 
         match attempt_res {
@@ -442,7 +470,7 @@ async fn download_ytdlp_update_inner(
         .ok_or_else(|| UpdaterError::ChecksumUnavailable(binary_filename.to_string()))?;
 
     let bin_url = format!("{base_url}/{binary_filename}");
-    let bin_res = client
+    let mut bin_res = client
         .get(&bin_url)
         .timeout(Duration::from_secs(60))
         .send()
@@ -456,10 +484,27 @@ async fn download_ytdlp_update_inner(
         )));
     }
 
-    let bytes = bin_res
-        .bytes()
+    if let Some(len) = bin_res.content_length() {
+        if len > YTDLP_MAX_DOWNLOAD_BYTES as u64 {
+            return Err(UpdaterError::Http(format!(
+                "yt-dlp binary exceeds maximum download size ({len} > {YTDLP_MAX_DOWNLOAD_BYTES} bytes)"
+            )));
+        }
+    }
+
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = bin_res
+        .chunk()
         .await
-        .map_err(|e| UpdaterError::Http(e.to_string()))?;
+        .map_err(|e| UpdaterError::Http(e.to_string()))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > YTDLP_MAX_DOWNLOAD_BYTES {
+            return Err(UpdaterError::Http(format!(
+                "yt-dlp binary exceeds maximum download size ({YTDLP_MAX_DOWNLOAD_BYTES} bytes)"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
 
     if bytes.len() <= 1024 {
         return Err(UpdaterError::BinaryTooSmall);
@@ -470,7 +515,10 @@ async fn download_ytdlp_update_inner(
         return Err(UpdaterError::ChecksumMismatch { expected, actual });
     }
 
-    fs::write(&temp_path, &bytes).map_err(|e| UpdaterError::InstallFailed(e.to_string()))?;
+    if let Err(err) = fs::write(&temp_path, &bytes) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(UpdaterError::InstallFailed(err.to_string()));
+    }
 
     #[cfg(unix)]
     {

@@ -107,7 +107,6 @@ pub fn create_clip_output_path(source_path: &Path, output_dir: Option<&Path>) ->
     let dest_dir = output_dir
         .or_else(|| source_path.parent())
         .unwrap_or_else(|| Path::new("."));
-    let _ = fs::create_dir_all(dest_dir);
 
     let mut candidate = dest_dir.join(format!("{stem}-clip-{stamp}{ext}"));
     let mut counter = 1u32;
@@ -157,6 +156,8 @@ pub fn build_ffmpeg_clip_args(
         "-hide_banner".to_string(),
         "-loglevel".to_string(),
         "error".to_string(),
+        "-abort_on".to_string(),
+        "empty_output".to_string(),
         "-protocol_whitelist".to_string(),
         "file,crypto,data".to_string(),
         "-ss".to_string(),
@@ -311,6 +312,17 @@ pub async fn clip_media_segment(request: ClipRequest) -> Result<ClipResult, Clip
 
     let safe_start = request.start_time.max(0.0);
     let safe_duration = request.duration.max(0.0);
+    let dest_dir = request
+        .output_dir
+        .as_deref()
+        .or_else(|| target_path.parent())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dest_dir).map_err(|e| {
+        ClipError::SpawnFailed(format!(
+            "failed to create clip output directory {}: {e}",
+            dest_dir.display()
+        ))
+    })?;
     let output_path = create_clip_output_path(&target_path, request.output_dir.as_deref());
     let args = build_ffmpeg_clip_args(&target_path, &output_path, safe_start, safe_duration);
 
@@ -378,11 +390,27 @@ pub async fn clip_media_segment(request: ClipRequest) -> Result<ClipResult, Clip
         Ok(Ok(status)) => {
             let stderr_msg = stderr_task.await.unwrap_or_default();
             if status.success() {
-                Ok(ClipResult {
-                    output_path,
-                    start_time: safe_start,
-                    duration: safe_duration,
-                })
+                // FFmpeg can exit 0 while producing an empty/header-only file (for example a
+                // seek past EOF with `-c copy`). Treat that as a failure, not "Clip saved".
+                let valid = fs::metadata(&output_path)
+                    .map(|meta| meta.is_file() && meta.len() > 0)
+                    .unwrap_or(false);
+                if valid {
+                    Ok(ClipResult {
+                        output_path,
+                        start_time: safe_start,
+                        duration: safe_duration,
+                    })
+                } else {
+                    let _ = fs::remove_file(&output_path);
+                    let msg = stderr_msg.trim();
+                    let detail = if msg.is_empty() {
+                        "ffmpeg produced an empty output file".to_string()
+                    } else {
+                        msg.to_string()
+                    };
+                    Err(ClipError::FfmpegFailed(detail))
+                }
             } else {
                 let _ = fs::remove_file(&output_path);
                 let msg = stderr_msg.trim();

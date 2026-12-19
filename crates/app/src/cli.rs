@@ -301,7 +301,11 @@ impl AppCliArgs {
                         .parse()
                         .map_err(|_| format!("invalid --screenshot-anim value: {v}"))?;
                     let mut opts = snapshot.take().unwrap_or_default();
-                    opts.screenshot_anim_t = if t.is_finite() { Some(t.clamp(0.0, 1.0)) } else { None };
+                    opts.screenshot_anim_t = if t.is_finite() {
+                        Some(t.clamp(0.0, 1.0))
+                    } else {
+                        None
+                    };
                     snapshot = Some(opts);
                 }
                 "--app-data-dir" => {
@@ -399,7 +403,7 @@ pub fn parse_overlay_arg(raw: &str) -> Result<SnapshotOverlayKind, String> {
     }
 }
 
-/// Validates a positional CLI input (HTTP/HTTPS/RTSP/RTMP/RTMPS/SRT/ytdl URL, existing path, or media extension).
+/// Validates a positional CLI input (HTTP/HTTPS/RTSP/RTMP/RTMPS/SRT URL, existing path, or media extension).
 pub fn is_supported_cli_input(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -412,7 +416,6 @@ pub fn is_supported_cli_input(raw: &str) -> bool {
         || lower.starts_with("rtmp://")
         || lower.starts_with("rtmps://")
         || lower.starts_with("srt://")
-        || lower.starts_with("ytdl://")
     {
         return true;
     }
@@ -429,7 +432,6 @@ fn normalize_cli_input(raw: &str) -> String {
         || lower.starts_with("rtmp://")
         || lower.starts_with("rtmps://")
         || lower.starts_with("srt://")
-        || lower.starts_with("ytdl://")
     {
         return trimmed.to_string();
     }
@@ -468,11 +470,16 @@ pub enum SingleInstanceBootstrap {
 /// Acquires the single-instance mutex or forwards args to the running primary window.
 pub fn acquire_single_instance(args: &AppCliArgs) -> Result<SingleInstanceBootstrap, String> {
     let payload = args.forward_payload();
-    match SingleInstanceServer::acquire(
-        SINGLE_INSTANCE_MUTEX_NAME,
-        SINGLE_INSTANCE_PIPE_NAME,
-        &payload,
-    ) {
+    // TEMP probe bypass so diagnostics can run beside the user's active instance.
+    let (mutex_name, pipe_name) = if std::env::var_os("HYBRID_PERF_PROBE").is_some() {
+        (
+            "Local\\com.hybridplayer.app.perf-probe",
+            "\\\\.\\pipe\\hybrid-player-perf-probe",
+        )
+    } else {
+        (SINGLE_INSTANCE_MUTEX_NAME, SINGLE_INSTANCE_PIPE_NAME)
+    };
+    match SingleInstanceServer::acquire(mutex_name, pipe_name, &payload) {
         Ok(SingleInstanceOutcome::Primary(server)) => Ok(SingleInstanceBootstrap::Primary(server)),
         Ok(SingleInstanceOutcome::SecondaryForwarded) => {
             Ok(SingleInstanceBootstrap::SecondaryForwarded)
@@ -564,7 +571,11 @@ fn locate_asset_icon(file_name: &str) -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
             for candidate in [
-                parent.join("resources").join("assets").join("icons").join(file_name),
+                parent
+                    .join("resources")
+                    .join("assets")
+                    .join("icons")
+                    .join(file_name),
                 parent.join("resources").join("assets").join(file_name),
                 parent.join("assets").join("icons").join(file_name),
                 parent.join("assets").join(file_name),

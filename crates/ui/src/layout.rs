@@ -441,10 +441,42 @@ impl FrameBuilder {
             color,
             align,
             allow_wrap: false,
+            italic: false,
             clip_rect,
             rotation_deg: 0.0,
             brightness: 1.0,
         });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_text_italic(
+        &mut self,
+        id: impl Into<String>,
+        z_index: i32,
+        rect: RectPx,
+        text: impl Into<String>,
+        font_role: FontRole,
+        font_size_px: f32,
+        weight: u16,
+        color: [f32; 4],
+        align: TextAlign,
+        clip_rect: Option<RectPx>,
+    ) {
+        self.push_text(
+            id,
+            z_index,
+            rect,
+            text,
+            font_role,
+            font_size_px,
+            weight,
+            color,
+            align,
+            clip_rect,
+        );
+        if let Some(run) = self.text_runs.last_mut() {
+            run.italic = true;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -474,6 +506,7 @@ impl FrameBuilder {
             color,
             align,
             allow_wrap: true,
+            italic: false,
             clip_rect,
             rotation_deg: 0.0,
             brightness: 1.0,
@@ -750,7 +783,7 @@ pub fn build_ui_frame(state: &UiState) -> UiFrameOutput {
     // 2. Titlebar (`height: 36px`, `right: playlist_w` when playlist open, `z: 1400`)
     // Matches `main.css:180-183, 264-269, 434-455, 1095-1100`: hidden when locked, always visible
     // when playlist open, and synced with `auto_hide_controls` + fullscreen/maximized slide-up.
-    if !state.locked {
+    if !state.locked && !(state.mini_player && !state.welcome_active) {
         let tb_hidden = state.auto_hide_controls && !state.playlist.open;
         if !tb_hidden || state.anim.controls_t > 0.005 {
             let tb_cp = b.checkpoint();
@@ -852,17 +885,21 @@ pub fn build_ui_frame(state: &UiState) -> UiFrameOutput {
             rgba_f32_to_u8(theme.accent),
             None,
         );
-        let title_text = if state.window_title.trim().is_empty()
-            || state.window_title == "Hybrid Player"
-        {
-            "Audio Playback"
-        } else {
-            state.window_title.as_str()
-        };
+        let title_text =
+            if state.window_title.trim().is_empty() || state.window_title == "Hybrid Player" {
+                "Audio Playback"
+            } else {
+                state.window_title.as_str()
+            };
         b.push_text(
             "audio-mode-title",
             ZIndex::VIDEO_OVERLAY_BASE,
-            RectPx::new(card_rect.x + 20.0, card_rect.y + 98.0, card_rect.width - 40.0, 24.0),
+            RectPx::new(
+                card_rect.x + 20.0,
+                card_rect.y + 98.0,
+                card_rect.width - 40.0,
+                24.0,
+            ),
             title_text,
             FontRole::Display,
             16.0,
@@ -874,7 +911,12 @@ pub fn build_ui_frame(state: &UiState) -> UiFrameOutput {
         b.push_text(
             "audio-mode-badge",
             ZIndex::VIDEO_OVERLAY_BASE,
-            RectPx::new(card_rect.x + 20.0, card_rect.y + 130.0, card_rect.width - 40.0, 18.0),
+            RectPx::new(
+                card_rect.x + 20.0,
+                card_rect.y + 130.0,
+                card_rect.width - 40.0,
+                18.0,
+            ),
             "AUDIO ONLY",
             FontRole::Mono,
             11.0,
@@ -890,14 +932,8 @@ pub fn build_ui_frame(state: &UiState) -> UiFrameOutput {
     if state.locked {
         if state.show_unlock_button && state.anim.unlock_t > 0.001 {
             let unlock_cp = b.checkpoint();
-            let label_w = measure_text_width(
-                "Unlock",
-                FontRole::Ui,
-                13.0,
-                500,
-                0.0,
-                state.font_config,
-            );
+            let label_w =
+                measure_text_width("Unlock", FontRole::Ui, 13.0, 500, 0.0, state.font_config);
             let pill_w = 28.0 + 18.0 + 8.0 + label_w;
             let rect = RectPx::new(main_w - 18.0 - pill_w, 54.0, pill_w, 38.0);
             b.push_solid(
@@ -950,6 +986,29 @@ pub fn build_ui_frame(state: &UiState) -> UiFrameOutput {
                 false,
             );
         }
+    } else if state.mini_player && !state.welcome_active {
+        if !state.auto_hide_controls || state.anim.controls_t > 0.005 {
+            let pip_cp = b.checkpoint();
+            build_mini_player_overlay(&mut b, state, &theme, w, h);
+            if state.auto_hide_controls && state.anim.controls_t >= 0.999 {
+                // Before fade-out starts (or when unanimated), keep overlay rendered at full opacity.
+            } else if state.anim.controls_t < 0.999 {
+                let alpha = state.anim.controls_t.clamp(0.0, 1.0);
+                b.apply_subtree_anim(
+                    pip_cp,
+                    w * 0.5,
+                    h * 0.5,
+                    KeyframeSample {
+                        opacity: alpha,
+                        ..Default::default()
+                    },
+                    false,
+                );
+                if state.auto_hide_controls {
+                    b.hit_regions.truncate(pip_cp.hit);
+                }
+            }
+        }
     } else if !state.auto_hide_controls || state.anim.controls_t > 0.005 {
         let ctrl_cp = b.checkpoint();
         build_controls_bar(&mut b, state, &bp, &theme, main_w, h);
@@ -975,8 +1034,9 @@ pub fn build_ui_frame(state: &UiState) -> UiFrameOutput {
     }
 
     // 5. Playlist Sidebar (`z: 1800`, width `320px` or `min(320, w)`, `40px` stride, `>80` virtualization)
-    let playlist_slice =
-        if state.playlist.open || (state.anim.playlist_closing && state.anim.playlist_t < 1.0) {
+    let playlist_slice = if !state.mini_player
+        && (state.playlist.open || (state.anim.playlist_closing && state.anim.playlist_t < 1.0))
+    {
             let pl_cp = b.checkpoint();
             let slice = build_playlist_sidebar(&mut b, state, &bp, &theme, w, h);
             let slide_x = if state.playlist.open {
@@ -1008,16 +1068,18 @@ pub fn build_ui_frame(state: &UiState) -> UiFrameOutput {
     build_overlays(&mut b, state, &bp, &theme, w, h, playlist_w);
 
     // 7. All 7 Modals + `#bgAccordionPopover` (`z: 2000` / `2100`)
-    if let Some(modal) =
-        state
-            .active_modal
-            .or(if state.anim.modal_closing && state.anim.modal_t < 1.0 {
-                state.closing_modal
-            } else {
-                None
-            })
-    {
-        build_modal(&mut b, state, &bp, &theme, w, h, playlist_w, modal);
+    if !state.mini_player {
+        if let Some(modal) =
+            state
+                .active_modal
+                .or(if state.anim.modal_closing && state.anim.modal_t < 1.0 {
+                    state.closing_modal
+                } else {
+                    None
+                })
+        {
+            build_modal(&mut b, state, &bp, &theme, w, h, playlist_w, modal);
+        }
     }
 
     // 7b. Floating select dropdowns & interactive color picker popovers
@@ -1862,6 +1924,412 @@ fn control_svg_dimensions(svg: SvgId, btn_size: f32, max_w_1000: bool) -> (f32, 
     }
 }
 
+/// Picture-in-Picture (Mini Player) compact floating overlay inspired by Chrome PiP:
+/// - Draggable top bar with title + Minimize, Back-to-Full-Player, Close buttons
+/// - Centered Rewind 10s, circular Play/Pause, Forward 10s controls
+/// - Bottom slim seek bar with vertical pill thumb, timestamp, Mute, and Subtitles buttons
+fn build_mini_player_overlay(
+    b: &mut FrameBuilder,
+    state: &UiState,
+    theme: &ThemeTokens,
+    w: f32,
+    h: f32,
+) {
+    // 1. Draggable top strip (no dark gradient scrim)
+    let win_btn_w = 28.0_f32;
+    let win_btn_h = 26.0_f32;
+    let win_btn_gap = 4.0_f32;
+    let win_btns_total_w = win_btn_w * 3.0 + win_btn_gap * 2.0 + 8.0;
+    let drag_w = (w - win_btns_total_w).max(40.0);
+    b.push_hit(
+        HitTarget::TitlebarDrag,
+        ZIndex::TITLEBAR,
+        RectPx::new(0.0, 0.0, drag_w, 34.0),
+        CursorHint::Default,
+    );
+
+    b.push_svg(
+        "pip-brand-mark",
+        ZIndex::TITLEBAR,
+        SvgId::BrandMarkTitlebar,
+        SvgVariant::Default,
+        RectPx::new(12.0, 9.0, 16.0, 16.0),
+        [255, 255, 255, 235],
+        None,
+    );
+
+    let raw_title = state
+        .window_title
+        .strip_suffix(" — Hybrid Player")
+        .unwrap_or(state.window_title.as_str())
+        .trim();
+    let display_title = if raw_title.is_empty() {
+        "Hybrid Player"
+    } else {
+        raw_title
+    };
+    let title_max_w = (drag_w - 40.0).max(24.0);
+    b.push_text(
+        "pip-title",
+        ZIndex::TITLEBAR,
+        RectPx::new(34.0, 7.0, title_max_w, 20.0),
+        display_title.to_string(),
+        FontRole::Ui,
+        12.0,
+        500,
+        [1.0, 1.0, 1.0, 0.94],
+        TextAlign::Left,
+        Some(RectPx::new(34.0, 4.0, title_max_w, 26.0)),
+    );
+
+    let top_buttons = [
+        (
+            "pip-btn-minimize",
+            SvgId::TitlebarMinimize,
+            HitTarget::TitlebarMinimize,
+            11.0_f32,
+            false,
+        ),
+        (
+            "pip-btn-exit",
+            SvgId::CtrlMiniPlayerExit,
+            HitTarget::MiniPlayerToggle,
+            14.0_f32,
+            false,
+        ),
+        (
+            "pip-btn-close",
+            SvgId::TitlebarClose,
+            HitTarget::TitlebarClose,
+            11.0_f32,
+            true,
+        ),
+    ];
+    let mut bx = w - 8.0 - (win_btn_w * 3.0 + win_btn_gap * 2.0);
+    for (id, svg, target, icon_sz, is_close) in top_buttons {
+        let rect = RectPx::new(bx, 4.0, win_btn_w, win_btn_h);
+        let hovered = b.is_hovered(target.clone());
+        if hovered {
+            let bg = if is_close {
+                rgba(232, 17, 35, 0.90)
+            } else {
+                rgba(255, 255, 255, 0.16)
+            };
+            b.push_solid(
+                format!("{id}-bg"),
+                ZIndex::TITLEBAR,
+                rect,
+                bg,
+                [6.0; 4],
+                0.0,
+                [0.0; 4],
+                None,
+            );
+        }
+        b.push_svg(
+            id,
+            ZIndex::TITLEBAR,
+            svg,
+            SvgVariant::Default,
+            RectPx::new(
+                rect.x + (rect.width - icon_sz) * 0.5,
+                rect.y + (rect.height - icon_sz) * 0.5,
+                icon_sz,
+                icon_sz,
+            ),
+            [255, 255, 255, if hovered { 255 } else { 230 }],
+            None,
+        );
+        b.push_hit(target, ZIndex::TITLEBAR, rect, CursorHint::Pointer);
+        bx += win_btn_w + win_btn_gap;
+    }
+
+    // 2. Center playback cluster: Rewind 10s, circular Play/Pause, Forward 10s
+    let cx = w * 0.5;
+    let cy = (h * 0.5).clamp(56.0, (h - 76.0).max(56.0));
+
+    let play_sz = 52.0_f32;
+    let play_rect = RectPx::new(cx - play_sz * 0.5, cy - play_sz * 0.5, play_sz, play_sz);
+    let play_hovered = b.is_hovered(HitTarget::PlayPause);
+    let play_bg = if play_hovered {
+        [
+            (theme.accent[0] * 1.12).min(1.0),
+            (theme.accent[1] * 1.12).min(1.0),
+            (theme.accent[2] * 1.12).min(1.0),
+            0.96,
+        ]
+    } else {
+        [theme.accent[0], theme.accent[1], theme.accent[2], 0.88]
+    };
+    b.push_solid(
+        "pip-play-circle",
+        ZIndex::CONTROLS_BAR,
+        play_rect,
+        play_bg,
+        [play_sz * 0.5; 4],
+        1.0,
+        rgba(255, 255, 255, 0.18),
+        None,
+    );
+    let play_icon_sz = 22.0_f32;
+    let play_icon_x = play_rect.x + (play_sz - play_icon_sz) * 0.5 + if state.playing { 0.0 } else { 1.5 };
+    b.push_svg(
+        "pip-play-icon",
+        ZIndex::CONTROLS_BAR,
+        if state.playing {
+            SvgId::CtrlPause
+        } else {
+            SvgId::CtrlPlay
+        },
+        SvgVariant::Default,
+        RectPx::new(
+            play_icon_x,
+            play_rect.y + (play_sz - play_icon_sz) * 0.5,
+            play_icon_sz,
+            play_icon_sz,
+        ),
+        [255, 255, 255, 255],
+        None,
+    );
+    b.push_hit(
+        HitTarget::PlayPause,
+        ZIndex::CONTROLS_BAR,
+        play_rect,
+        CursorHint::Pointer,
+    );
+
+    let skip_sz = 36.0_f32;
+    let skip_offset = 56.0_f32.min((w * 0.28).max(46.0));
+    for (id, svg, target, sx) in [
+        (
+            "pip-rewind-10",
+            SvgId::MiniPlayerRewind10,
+            HitTarget::MiniPlayerRewind10,
+            cx - skip_offset - skip_sz * 0.5,
+        ),
+        (
+            "pip-forward-10",
+            SvgId::MiniPlayerForward10,
+            HitTarget::MiniPlayerForward10,
+            cx + skip_offset - skip_sz * 0.5,
+        ),
+    ] {
+        let srect = RectPx::new(sx, cy - skip_sz * 0.5, skip_sz, skip_sz);
+        let hovered = b.is_hovered(target.clone());
+        if hovered {
+            b.push_solid(
+                format!("{id}-bg"),
+                ZIndex::CONTROLS_BAR,
+                srect,
+                rgba(255, 255, 255, 0.16),
+                [skip_sz * 0.5; 4],
+                0.0,
+                [0.0; 4],
+                None,
+            );
+        }
+        let isz = 22.0_f32;
+        b.push_svg(
+            id,
+            ZIndex::CONTROLS_BAR,
+            svg,
+            SvgVariant::Default,
+            RectPx::new(
+                srect.x + (skip_sz - isz) * 0.5,
+                srect.y + (skip_sz - isz) * 0.5,
+                isz,
+                isz,
+            ),
+            [255, 255, 255, if hovered { 255 } else { 235 }],
+            None,
+        );
+        b.push_hit(target, ZIndex::CONTROLS_BAR, srect, CursorHint::Pointer);
+    }
+
+    // 3. Bottom slim progress bar + time / mute / subtitles row (no dark gradient scrim)
+    let pad_x = 14.0_f32;
+    let bar_w = (w - pad_x * 2.0).max(40.0);
+    let track_h = 3.0_f32;
+    let track_y = h - 38.0;
+    let track_rect = RectPx::new(pad_x, track_y, bar_w, track_h);
+    let hit_rect = RectPx::new(pad_x, track_y - 7.0, bar_w, 17.0);
+    let prog_hovered = b.is_hovered(HitTarget::ProgressSeek) || state.is_dragging_progress;
+
+    let ratio = if state.is_live_stream {
+        1.0_f32
+    } else if state.duration_secs > 0.0 {
+        (state.current_secs / state.duration_secs).clamp(0.0, 1.0) as f32
+    } else {
+        0.0_f32
+    };
+    let buf_ratio = if state.is_live_stream {
+        1.0_f32
+    } else if state.duration_secs > 0.0 {
+        (state.buffered_secs / state.duration_secs).clamp(0.0, 1.0) as f32
+    } else {
+        0.0_f32
+    };
+
+    b.push_solid(
+        "pip-progress-track",
+        ZIndex::CONTROLS_BAR,
+        track_rect,
+        rgba(255, 255, 255, 0.25),
+        [track_h * 0.5; 4],
+        0.0,
+        [0.0; 4],
+        None,
+    );
+    if buf_ratio > 0.001 {
+        b.push_solid(
+            "pip-progress-buf",
+            ZIndex::CONTROLS_BAR,
+            RectPx::new(pad_x, track_y, bar_w * buf_ratio, track_h),
+            rgba(255, 255, 255, 0.42),
+            [track_h * 0.5; 4],
+            0.0,
+            [0.0; 4],
+            None,
+        );
+    }
+    if ratio > 0.001 {
+        b.push_solid(
+            "pip-progress-fill",
+            ZIndex::CONTROLS_BAR,
+            RectPx::new(pad_x, track_y, bar_w * ratio, track_h),
+            if state.is_live_stream {
+                rgba(239, 68, 68, 0.95)
+            } else {
+                theme.accent
+            },
+            [track_h * 0.5; 4],
+            0.0,
+            [0.0; 4],
+            None,
+        );
+    }
+    let thumb_w = if prog_hovered { 5.0_f32 } else { 4.0_f32 };
+    let thumb_h = if prog_hovered { 16.0_f32 } else { 14.0_f32 };
+    let thumb_x = (pad_x + bar_w * ratio - thumb_w * 0.5).clamp(pad_x, pad_x + bar_w - thumb_w);
+    b.push_solid(
+        "pip-progress-thumb",
+        ZIndex::CONTROLS_BAR,
+        RectPx::new(
+            thumb_x,
+            track_y + (track_h - thumb_h) * 0.5,
+            thumb_w,
+            thumb_h,
+        ),
+        rgba(255, 255, 255, 0.92),
+        [thumb_w * 0.5; 4],
+        0.0,
+        [0.0; 4],
+        None,
+    );
+    if !state.is_live_stream {
+        b.push_hit(
+            HitTarget::ProgressSeek,
+            ZIndex::CONTROLS_BAR,
+            hit_rect,
+            CursorHint::Pointer,
+        );
+    }
+
+    // Bottom row: time on left, Mute + Subtitles on right
+    let row_y = h - 26.0;
+    let time_text = if state.is_live_stream {
+        "LIVE".to_string()
+    } else if state.time_remaining_mode && state.duration_secs > 0.0 {
+        format!(
+            "{} / -{}",
+            UiState::format_time(state.current_secs),
+            UiState::format_time((state.duration_secs - state.current_secs).max(0.0))
+        )
+    } else {
+        format!(
+            "{} / {}",
+            UiState::format_time(state.current_secs),
+            UiState::format_time(state.duration_secs)
+        )
+    };
+    b.push_text(
+        "pip-time-text",
+        ZIndex::CONTROLS_BAR,
+        RectPx::new(pad_x, row_y + 2.0, (bar_w - 64.0).max(60.0), 18.0),
+        time_text,
+        FontRole::Ui,
+        11.5,
+        500,
+        if state.is_live_stream {
+            rgba(248, 113, 113, 1.0)
+        } else {
+            rgba(255, 255, 255, 0.92)
+        },
+        TextAlign::Left,
+        None,
+    );
+
+    let vol_svg = if state.muted || state.volume_pct == 0 {
+        SvgId::CtrlVolumeMute
+    } else if state.volume_pct < 50 {
+        SvgId::CtrlVolumeLow
+    } else {
+        SvgId::CtrlVolumeHigh
+    };
+    let sub_btn_rect = RectPx::new(w - pad_x - 26.0, row_y, 26.0, 22.0);
+    let mute_btn_rect = RectPx::new(sub_btn_rect.x - 30.0, row_y, 26.0, 22.0);
+    for (id, svg, target, rect, active) in [
+        ("pip-btn-mute", vol_svg, HitTarget::MuteToggle, mute_btn_rect, state.muted),
+        (
+            "pip-btn-subtitles",
+            SvgId::CtrlSubtitles,
+            HitTarget::SubtitlesButton,
+            sub_btn_rect,
+            state.subtitle_tracks.iter().any(|t| t.selected),
+        ),
+    ] {
+        let hovered = b.is_hovered(target.clone());
+        if hovered {
+            b.push_solid(
+                format!("{id}-bg"),
+                ZIndex::CONTROLS_BAR,
+                rect,
+                rgba(255, 255, 255, 0.14),
+                [5.0; 4],
+                0.0,
+                [0.0; 4],
+                None,
+            );
+        }
+        let isz = 16.0_f32;
+        let tint = if active {
+            [
+                (theme.accent[0] * 255.0).round() as u8,
+                (theme.accent[1] * 255.0).round() as u8,
+                (theme.accent[2] * 255.0).round() as u8,
+                255,
+            ]
+        } else {
+            [255, 255, 255, if hovered { 255 } else { 230 }]
+        };
+        b.push_svg(
+            id,
+            ZIndex::CONTROLS_BAR,
+            svg,
+            SvgVariant::Default,
+            RectPx::new(
+                rect.x + (rect.width - isz) * 0.5,
+                rect.y + (rect.height - isz) * 0.5,
+                isz,
+                isz,
+            ),
+            tint,
+            None,
+        );
+        b.push_hit(target, ZIndex::CONTROLS_BAR, rect, CursorHint::Pointer);
+    }
+}
+
 fn build_controls_bar(
     b: &mut FrameBuilder,
     state: &UiState,
@@ -2351,6 +2819,16 @@ fn build_controls_bar(
         size: btn_sz,
         active: false,
     });
+    if !state.welcome_active {
+        right_items.push(BtnItem {
+            id: "btnMiniPlayer",
+            svg: SvgId::CtrlMiniPlayerEnter,
+            variant: SvgVariant::Default,
+            target: HitTarget::MiniPlayerToggle,
+            size: btn_sz,
+            active: state.mini_player,
+        });
+    }
     right_items.push(BtnItem {
         id: "btnFullscreen",
         svg: if state.window_maximize_state == WindowMaximizeState::Fullscreen {
@@ -3757,7 +4235,7 @@ fn build_overlays(
     }
 
     // Skip Indicator (`main.css:519-560`: centered pill `rgba(14,17,24,0.94)` + 34x34 badge + `+{N}s`/`-{N}s`)
-    if state.skip_indicator.visible {
+    if state.skip_indicator.visible && !state.mini_player {
         let skip_cp = b.checkpoint();
         let secs = state.skip_indicator.accumulated_secs.abs();
         let label = if state.skip_indicator.forward {
@@ -3855,7 +4333,7 @@ fn build_overlays(
     }
 
     // Stats Overlay (`top: 50, left: 15, z: 50`, 7 telemetry rows)
-    if state.stats_overlay.visible {
+    if state.stats_overlay.visible && !state.mini_player {
         let fallback = |s: &str| {
             if s.trim().is_empty() {
                 "-".to_string()
@@ -3873,7 +4351,9 @@ fn build_overlays(
                     .trim_end_matches('.')
             )
         };
-        let mut stats_rows = vec![
+        // Oracle renders exactly 7 telemetry rows (`index.html:342-350`); hwdec and
+        // YouTube quality are not shown in the overlay.
+        let stats_rows = vec![
             ("Resolution:", fallback(&state.stats_overlay.resolution)),
             ("Bitrate:", fallback(&state.stats_overlay.bitrate)),
             (
@@ -3882,13 +4362,9 @@ fn build_overlays(
             ),
             ("FPS:", fallback(&state.stats_overlay.fps)),
             ("Codec:", fallback(&state.stats_overlay.codec)),
-            ("HWDec:", fallback(&state.stats_overlay.hwdec)),
             ("Speed:", speed_str),
             ("Buffer:", format!("{:.1}s", state.stats_overlay.cache_secs)),
         ];
-        if state.is_youtube {
-            stats_rows.push(("YT Quality:", fallback(&state.youtube_quality_label)));
-        }
         let max_val_w = stats_rows
             .iter()
             .map(|(_, v)| measure_text_width(v, FontRole::Mono, 12.0, 600, 0.0, state.font_config))
@@ -4042,7 +4518,8 @@ fn build_overlays(
                 measure_text_width(unit, FontRole::Ui, 11.0, 600, 0.0, state.font_config).max(32.0);
             let chip_w = 8.0 + count_w + 4.0 + unit_w + 11.0;
             let title_txt = "Burst Capturing";
-            let title_w = measure_text_width(title_txt, FontRole::Ui, 12.0, 600, 0.0, state.font_config);
+            let title_w =
+                measure_text_width(title_txt, FontRole::Ui, 12.0, 600, 0.0, state.font_config);
             let (pts_txt, pts_w) = if let Some(ref p) = state.recording_pts {
                 let t = format!("({p})");
                 let w = measure_text_width(&t, FontRole::Ui, 11.0, 500, 0.0, state.font_config);
@@ -4112,7 +4589,12 @@ fn build_overlays(
                     None,
                 );
             }
-            let badge_r = RectPx::new(rect.x + rect.width - chip_w - 12.0, rect.y + 5.0, chip_w, 20.0);
+            let badge_r = RectPx::new(
+                rect.x + rect.width - chip_w - 12.0,
+                rect.y + 5.0,
+                chip_w,
+                20.0,
+            );
             b.push_solid(
                 "recording-burst-badge-bg",
                 ZIndex::RECORDING_BURST_PILL,
@@ -4271,11 +4753,7 @@ fn build_overlays(
             // Electron `.recording-stop-btn.btn-pop` spring (recordingBtnPop).
             if state.anim.clip_stop_pop_t > 0.0 {
                 let t = 1.0 - (state.anim.clip_stop_pop_t / 0.4).clamp(0.0, 1.0);
-                let kf = evaluate_keyframe(
-                    KeyframeId::RecordingBtnPop,
-                    t,
-                    state.motion_profile,
-                );
+                let kf = evaluate_keyframe(KeyframeId::RecordingBtnPop, t, state.motion_profile);
                 b.apply_subtree_anim(
                     stop_cp,
                     stop_rect.x + stop_rect.width * 0.5,
@@ -4539,7 +5017,11 @@ fn build_overlays(
     let preview_img_w = 252.0_f32;
     let preview_img_h = (preview_img_w / preview_aspect).clamp(90.0, 260.0);
     let preview_card_h = preview_img_h + 8.0;
-    match state.carousel_mode {
+    match if state.mini_player {
+        CarouselMode::Hidden
+    } else {
+        state.carousel_mode
+    } {
         CarouselMode::Hidden => {}
         CarouselMode::SinglePreview => {
             let preview_cp = b.checkpoint();
@@ -4654,10 +5136,15 @@ fn build_overlays(
                     TextAlign::Center,
                     Some(rect),
                 );
-                let parent_dur = if state.anim.screenshot_deleting { 0.45 } else { 0.40 };
+                let parent_dur = if state.anim.screenshot_deleting {
+                    0.45
+                } else {
+                    0.40
+                };
                 let badge_t = (state.anim.screenshot_t * parent_dur / 0.20).min(1.0);
                 if badge_t < 0.999 {
-                    let badge_kf = evaluate_keyframe(KeyframeId::BadgePopIn, badge_t, state.motion_profile);
+                    let badge_kf =
+                        evaluate_keyframe(KeyframeId::BadgePopIn, badge_t, state.motion_profile);
                     b.apply_subtree_anim(
                         badge_cp,
                         badge_r.x + badge_r.width * 0.5,
@@ -4794,7 +5281,10 @@ fn build_overlays(
             let rect = RectPx::new(24.0, top, cw, ch);
             notice_anchor_y = Some(rect.y + ch + 10.0);
             let is_restoring_carousel = state.carousel_mode == CarouselMode::RestoreCarousel
-                && state.screenshot_badge.as_ref().is_some_and(|(_, del)| !*del);
+                && state
+                    .screenshot_badge
+                    .as_ref()
+                    .is_some_and(|(_, del)| !*del);
             let is_action_animating = state.anim.screenshot_deleting
                 || is_restoring_carousel
                 || state.anim.screenshot_hiding;
@@ -4808,7 +5298,11 @@ fn build_overlays(
                             | HitTarget::CarouselClose
                     )
                 );
-            let carousel_opacity = if carousel_hovered || is_action_animating { 1.0 } else { 0.82 };
+            let carousel_opacity = if carousel_hovered || is_action_animating {
+                1.0
+            } else {
+                0.82
+            };
             b.push_glass(
                 "screenshot-carousel",
                 ZIndex::SCREENSHOT_CAROUSEL,
@@ -4838,7 +5332,12 @@ fn build_overlays(
                     last.glass.outer_ring_color = [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 1.0];
                     last.glass.shadow_blur = 36.0;
                     last.glass.shadow_offset = [0.0, 12.0];
-                    last.glass.shadow_color = [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 0.40 * carousel_opacity];
+                    last.glass.shadow_color = [
+                        52.0 / 255.0,
+                        211.0 / 255.0,
+                        153.0 / 255.0,
+                        0.40 * carousel_opacity,
+                    ];
                 }
             }
             b.image_slots.push(UiImageSlot {
@@ -5271,13 +5770,7 @@ fn build_overlays(
                 (state.anim.elapsed_secs / 2.0).fract(),
                 state.motion_profile,
             );
-            b.apply_subtree_anim(
-                dot_cp,
-                dot_r.x + 3.0,
-                dot_r.y + 3.0,
-                dot_kf,
-                false,
-            );
+            b.apply_subtree_anim(dot_cp, dot_r.x + 3.0, dot_r.y + 3.0, dot_kf, false);
             let close_r = RectPx::new(rect.x + rect.width - 28.0, rect.y + 9.0, 22.0, 22.0);
             let act_r = RectPx::new(close_r.x - 6.0 - action_w, rect.y + 7.0, action_w, 26.0);
             let msg_max_w = (act_r.x - (badge_r.x + badge_r.width + 8.0) - ver_w - 6.0).max(40.0);
@@ -5472,12 +5965,7 @@ fn build_overlays(
                 CursorHint::Pointer,
             );
             let mut cur_act_x = close_r.x - 6.0;
-            for (idx, (act, aw)) in toast
-                .actions
-                .iter()
-                .zip(action_widths.iter())
-                .enumerate()
-            {
+            for (idx, (act, aw)) in toast.actions.iter().zip(action_widths.iter()).enumerate() {
                 let aw = *aw;
                 cur_act_x -= aw;
                 let act_r = RectPx::new(cur_act_x, rect.y + 7.0, aw, 26.0);
@@ -6128,7 +6616,8 @@ fn build_modal(
                 );
             }
 
-            let footer_y = (tracks_top + track_h + 28.0).max(panel_rect.y + panel_rect.height - 62.0);
+            let footer_y =
+                (tracks_top + track_h + 28.0).max(panel_rect.y + panel_rect.height - 62.0);
             b.push_solid(
                 "eq-footer-divider",
                 z,
@@ -7339,7 +7828,7 @@ fn build_modal(
                 Some(panel_rect),
             );
             if state.audio_tracks.is_empty() {
-                b.push_text(
+                b.push_text_italic(
                     "audio-trk-msg",
                     z,
                     RectPx::new(c2.x + 14.0, c2.y + 38.0, cw - 28.0, 18.0),
@@ -7657,11 +8146,7 @@ fn build_modal(
                                        disabled: bool| {
                 let hovered = !disabled && b.is_hovered(target.clone());
                 let (bg, br, fg) = if disabled {
-                    (
-                        pill_idle_bg,
-                        pill_idle_border,
-                        theme.text_tertiary,
-                    )
+                    (pill_idle_bg, pill_idle_border, theme.text_tertiary)
                 } else if danger {
                     (
                         if hovered {
@@ -8661,7 +9146,12 @@ fn build_modal(
             {
                 // 5. STREAMING ENGINE (yt-dlp) & YOUTUBE ACCOUNT
                 let st_card_y = cursor_y;
-                let st_card_h = 346.0;
+                let yt_card_h = if state.youtube_extras_enabled {
+                    188.0
+                } else {
+                    153.0
+                };
+                let st_card_h = 144.0 + yt_card_h + 14.0;
                 if is_visible(st_card_y, st_card_h) {
                     b.push_solid(
                         "settings-streaming-card",
@@ -8685,60 +9175,62 @@ fn build_modal(
                         TextAlign::Left,
                         Some(body_clip),
                     );
-                    let pot_txt = if state.youtube_pot_active {
-                        "POT: Active"
-                    } else {
-                        "POT: Inactive"
-                    };
-                    let pot_w = (measure_text_width(
-                        pot_txt,
-                        FontRole::Ui,
-                        10.5,
-                        600,
-                        0.0,
-                        state.font_config,
-                    ) + 18.0)
-                        .clamp(82.0, 130.0);
-                    let pot_r = RectPx::new(
-                        content_x + content_w - 16.0 - pot_w,
-                        st_card_y + 11.0,
-                        pot_w,
-                        20.0,
-                    );
-                    b.push_solid(
-                        "ytdlp-pot-badge",
-                        z,
-                        pot_r,
-                        if state.youtube_pot_active {
-                            rgba(34, 197, 94, 0.12)
+                    if state.youtube_extras_enabled {
+                        let pot_txt = if state.youtube_pot_active {
+                            "POT: Active"
                         } else {
-                            pill_idle_bg
-                        },
-                        [10.0; 4],
-                        1.0,
-                        if state.youtube_pot_active {
-                            rgba(34, 197, 94, 0.30)
-                        } else {
-                            pill_idle_border
-                        },
-                        Some(body_clip),
-                    );
-                    b.push_text(
-                        "ytdlp-pot-lbl",
-                        z,
-                        RectPx::new(pot_r.x + 6.0, pot_r.y + 3.0, pot_r.width - 12.0, 14.0),
-                        pot_txt,
-                        FontRole::Ui,
-                        10.5,
-                        600,
-                        if state.youtube_pot_active {
-                            rgba8(0x4a, 0xde, 0x80, 255)
-                        } else {
-                            theme.text_tertiary
-                        },
-                        TextAlign::Center,
-                        Some(body_clip),
-                    );
+                            "POT: Inactive"
+                        };
+                        let pot_w = (measure_text_width(
+                            pot_txt,
+                            FontRole::Ui,
+                            10.5,
+                            600,
+                            0.0,
+                            state.font_config,
+                        ) + 18.0)
+                            .clamp(82.0, 130.0);
+                        let pot_r = RectPx::new(
+                            content_x + content_w - 16.0 - pot_w,
+                            st_card_y + 11.0,
+                            pot_w,
+                            20.0,
+                        );
+                        b.push_solid(
+                            "ytdlp-pot-badge",
+                            z,
+                            pot_r,
+                            if state.youtube_pot_active {
+                                rgba(34, 197, 94, 0.12)
+                            } else {
+                                pill_idle_bg
+                            },
+                            [10.0; 4],
+                            1.0,
+                            if state.youtube_pot_active {
+                                rgba(34, 197, 94, 0.30)
+                            } else {
+                                pill_idle_border
+                            },
+                            Some(body_clip),
+                        );
+                        b.push_text(
+                            "ytdlp-pot-lbl",
+                            z,
+                            RectPx::new(pot_r.x + 6.0, pot_r.y + 3.0, pot_r.width - 12.0, 14.0),
+                            pot_txt,
+                            FontRole::Ui,
+                            10.5,
+                            600,
+                            if state.youtube_pot_active {
+                                rgba8(0x4a, 0xde, 0x80, 255)
+                            } else {
+                                theme.text_tertiary
+                            },
+                            TextAlign::Center,
+                            Some(body_clip),
+                        );
+                    }
                     // Row 1: Engine Version
                     let r_ver_y = st_card_y + 42.0;
                     b.push_text(
@@ -8911,8 +9403,12 @@ fn build_modal(
                     }
 
                     // Dedicated YouTube Obsidian Card (`.yt-cookies-card`)
-                    let yt_card =
-                        RectPx::new(content_x + 14.0, st_card_y + 144.0, content_w - 28.0, 188.0);
+                    let yt_card = RectPx::new(
+                        content_x + 14.0,
+                        st_card_y + 144.0,
+                        content_w - 28.0,
+                        yt_card_h,
+                    );
                     let yt_bg = match state.theme {
                         ThemeMode::Oled => [0.0, 0.0, 0.0, 1.0],
                         ThemeMode::Light => rgba(0, 0, 0, 0.02),
@@ -9149,29 +9645,32 @@ fn build_modal(
                             b.push_hit(HitTarget::YoutubeSignIn, z, signin_r, CursorHint::Pointer);
                         }
                     }
-                    let optb_w = (yt_card.width - 38.0) * 0.5;
-                    let import_r = RectPx::new(yt_card.x + 15.0, yt_card.y + 146.0, optb_w, 27.0);
-                    draw_action_btn_opt(
-                        b,
-                        "yt-import-browser-btn",
-                        import_r,
-                        if state.youtube_import_in_flight {
-                            "Importing..."
-                        } else {
-                            "Import Browser Cookies"
-                        },
-                        HitTarget::YoutubeImportBrowserCookies,
-                        false,
-                        state.youtube_import_in_flight,
-                    );
-                    draw_action_btn(
-                        b,
-                        "yt-import-file-btn",
-                        RectPx::new(yt_card.x + 23.0 + optb_w, yt_card.y + 146.0, optb_w, 27.0),
-                        "Import cookies.txt",
-                        HitTarget::YoutubeImportCookiesFile,
-                        false,
-                    );
+                    if state.youtube_extras_enabled {
+                        let optb_w = (yt_card.width - 38.0) * 0.5;
+                        let import_r =
+                            RectPx::new(yt_card.x + 15.0, yt_card.y + 146.0, optb_w, 27.0);
+                        draw_action_btn_opt(
+                            b,
+                            "yt-import-browser-btn",
+                            import_r,
+                            if state.youtube_import_in_flight {
+                                "Importing..."
+                            } else {
+                                "Import Browser Cookies"
+                            },
+                            HitTarget::YoutubeImportBrowserCookies,
+                            false,
+                            state.youtube_import_in_flight,
+                        );
+                        draw_action_btn(
+                            b,
+                            "yt-import-file-btn",
+                            RectPx::new(yt_card.x + 23.0 + optb_w, yt_card.y + 146.0, optb_w, 27.0),
+                            "Import cookies.txt",
+                            HitTarget::YoutubeImportCookiesFile,
+                            false,
+                        );
+                    }
                 }
                 cursor_y = st_card_y + st_card_h + 14.0;
 
@@ -9441,7 +9940,12 @@ fn build_modal(
                 TextAlign::Center,
                 Some(panel_rect),
             );
-            b.push_hit(HitTarget::NetworkConfirmCancel, z, cancel_r, CursorHint::Pointer);
+            b.push_hit(
+                HitTarget::NetworkConfirmCancel,
+                z,
+                cancel_r,
+                CursorHint::Pointer,
+            );
 
             let play_r = RectPx::new(cx + cw - 88.0, panel_rect.y + 161.6, 88.0, 43.0);
             b.push_solid(
@@ -9466,7 +9970,12 @@ fn build_modal(
                 TextAlign::Center,
                 Some(panel_rect),
             );
-            b.push_hit(HitTarget::NetworkConfirmOpen, z, play_r, CursorHint::Pointer);
+            b.push_hit(
+                HitTarget::NetworkConfirmOpen,
+                z,
+                play_r,
+                CursorHint::Pointer,
+            );
         }
         ModalId::BgSettings => {
             bg_section_cp = Some(b.checkpoint());
@@ -10913,7 +11422,10 @@ fn build_floating_popovers(
         return;
     }
 
-    let z = if state.active_dropdown == Some(DropdownKind::YoutubeQuality) {
+    let z = if matches!(
+        state.active_dropdown,
+        Some(DropdownKind::YoutubeQuality | DropdownKind::MiniPlayerSubtitles)
+    ) {
         ZIndex::CONTROLS_WRAPPER + ZIndex::QUALITY_DROPDOWN
     } else {
         ZIndex::BG_ACCORDION_POPOVER + 50
@@ -11067,6 +11579,18 @@ fn build_floating_popovers(
                     .unwrap_or(0);
                 (HitTarget::YoutubeQualityButton, labels, sel)
             }
+            DropdownKind::MiniPlayerSubtitles => {
+                let mut labels = Vec::with_capacity(state.subtitle_tracks.len() + 1);
+                labels.push("Off".to_string());
+                let mut sel = 0usize;
+                for (i, trk) in state.subtitle_tracks.iter().enumerate() {
+                    labels.push(trk.label.clone());
+                    if trk.selected {
+                        sel = i + 1;
+                    }
+                }
+                (HitTarget::SubtitlesButton, labels, sel)
+            }
             DropdownKind::BgGridmotionAspectRatio => (
                 HitTarget::BgControlInput("bgGridmotionAspectRatio".to_string()),
                 vec![
@@ -11114,13 +11638,12 @@ fn build_floating_popovers(
                 .min((w - 16.0).max(160.0));
             let row_h = 30.0_f32;
             let full_h = 12.0 + (items.len() as f32) * row_h;
-            let menu_h = full_h.min(240.0);
+            let menu_h = full_h.min(240.0).min((h - 48.0).max(96.0));
             let max_scroll = (full_h - menu_h).max(0.0);
             let scroll_y = state.dropdown_scroll_y.clamp(0.0, max_scroll);
             // Electron anchors the menu to the trigger's right edge and opens
             // above it (`right:0; bottom:calc(100% + 8px)`).
-            let mx = (trig.x + trig.width - menu_w)
-                .clamp(8.0, (w - menu_w - 8.0).max(8.0));
+            let mx = (trig.x + trig.width - menu_w).clamp(8.0, (w - menu_w - 8.0).max(8.0));
             let above_y = trig.y - menu_h - 8.0;
             let below_y = trig.y + trig.height + 8.0;
             let my = if above_y >= 8.0 {
@@ -11166,8 +11689,8 @@ fn build_floating_popovers(
                 if r.y + r.height <= inner_clip.y || r.y >= inner_clip.y + inner_clip.height {
                     continue;
                 }
-                let is_dummy_loading = lbl.eq_ignore_ascii_case("loading...")
-                    || lbl.eq_ignore_ascii_case("loading");
+                let is_dummy_loading =
+                    lbl.eq_ignore_ascii_case("loading...") || lbl.eq_ignore_ascii_case("loading");
                 let is_sel = !is_dummy_loading && idx == selected_idx;
                 let is_hov = !is_dummy_loading && b.is_hovered(HitTarget::DropdownOption(idx));
                 let is_foc = !is_dummy_loading
@@ -11255,13 +11778,7 @@ fn build_floating_popovers(
                 state.anim.dropdown_t,
                 state.motion_profile,
             );
-            b.apply_subtree_anim(
-                dropdown_cp,
-                dropdown_origin.0,
-                dropdown_origin.1,
-                kf,
-                false,
-            );
+            b.apply_subtree_anim(dropdown_cp, dropdown_origin.0, dropdown_origin.1, kf, false);
         }
     }
 
@@ -12022,6 +12539,17 @@ fn tooltip_text_for_target(state: &UiState, target: &HitTarget) -> Option<String
             "Settings{}",
             shortcut_suffix(state, "toggle-settings")
         )),
+        HitTarget::MiniPlayerToggle => Some(format!(
+            "{}{}",
+            if state.mini_player {
+                "Back to Full Player"
+            } else {
+                "Picture-in-Picture"
+            },
+            shortcut_suffix(state, "toggle-mini-player")
+        )),
+        HitTarget::MiniPlayerRewind10 => Some("Rewind 10s".to_string()),
+        HitTarget::MiniPlayerForward10 => Some("Forward 10s".to_string()),
         HitTarget::FullscreenToggle => Some(format!(
             "Fullscreen{}",
             shortcut_suffix(state, "toggle-fullscreen")
@@ -12129,8 +12657,9 @@ fn build_focus_ring_and_tooltip(
                     };
                     let viewport_clip = RectPx::new(0.0, 0.0, w, h);
                     let ring_clip = match reg.clip_rect {
-                        Some(hc) => FrameBuilder::intersect_rect(hc, viewport_clip)
-                            .unwrap_or(viewport_clip),
+                        Some(hc) => {
+                            FrameBuilder::intersect_rect(hc, viewport_clip).unwrap_or(viewport_clip)
+                        }
                         None => viewport_clip,
                     };
                     b.push_solid(

@@ -7,12 +7,11 @@ Complete 1:1 mapping from `hybrid-player/tests/*.spec.js` (`.rust-migration/toke
 | Golden Capture | Viewport | Verification Target | Notes |
 |---|---|---|---|
 | `welcome-{1280x720,900x600,640x360}-{dark,oled,light}.png` (9) | `1280x720`, `900x600`, `640x360` | `pixel_diff` (`ui_parity`) + `hybrid-app --headless-snapshot` | Breakpoint layout, themes, light-mode context flips |
-| `shader-{dither,faulty,gridmotion,none}-1280x720.png` (4) | `1280x720` | `pixel_diff` (`default`) + `hybrid-shaders` + `--headless-snapshot` | WebGL -> WGSL `Pass 0` visual parity |
-| `shader-particles-1280x720.png` (1) | `1280x720` | `hybrid-shaders` (`all_four_welcome_effects_compile_render_and_determinism`) | Electron capture recorded `nonZeroPixels: 0` (`particles.js:260` TDZ `ReferenceError` on `resumeLoop` during `resize(true)`); flagged via `GoldenCaptureManifest::is_known_blank_capture`; QA verifies Rust renders > `shader-none` pixels |
+| `shader-{dither,faulty,gridmotion,particles,none}-1280x720.png` (5) | `1280x720` | `pixel_diff` (`default`) + `hybrid-shaders` + `--headless-snapshot` | WebGL -> WGSL `Pass 0` visual parity; `particles` golden recaptured after fixing the oracle `resumeLoop` TDZ bootstrap bug, and QA asserts the particles canvas differs from the `none` baseline |
 | `modal-{equalizer,speed,subtitle,audio,settings,networkStream,bgSettings}Modal-1280x720.png` (7) | `1280x720` | `pixel_diff` (`ui_parity`) + `UiaSession` + `--headless-snapshot` | SDF glass blur + modal layout parity |
 | `modal-bgAccordionPopover-1280x720.png` (1) | `1280x720` | `pixel_diff` (`ui_parity`) + `hybrid-shaders` (`400x240 @ 30fps`) | `--modal bg --bg-accordion`; 5-card accordion gallery + preview shaders |
 | `playlist-open-1280x720.png` (1) | `1280x720` | `pixel_diff` (`ui_parity`) + `hybrid-ui` | `320px` right drawer + welcome resize transition |
-| `overlay-{clip-bezel-tab,burst-pill,screenshot-carousel}-1280x720.png` (3) | `1280x720` / `1536x816` | `pixel_diff` (`ui_parity`) + `UiaSession` + `SendInput` | `clip-bezel` (`00:00.0`), `burst-pill` (`1 frame`), `screenshot-carousel` (golden captured at `1920x1020` = `1536x816` @ `1.25x` DPI, matched at `1536x816` to avoid aspect distortion) |
+| `overlay-{clip-bezel-tab,burst-pill,screenshot-carousel}-1280x720.png` (3) | `1280x720` / `1536x816` | `pixel_diff` (`ui_parity`) + `UiaSession` + `SendInput` | `clip-bezel` (`00:00.0`), `burst-pill` (`12 frames`), `screenshot-carousel` (golden captured at `1920x1020` = `1536x816` @ `1.25x` DPI, matched at `1536x816` to avoid aspect distortion) |
 | `playback-sample-1280x720.png` (1) | `1280x720` | `pixel_diff` (`ui_parity`) + `hybrid-mpv-engine` | `DxBridge` DX12/WGL video frame (`hybrid-player/test-sample.mp4` @ `t=0.0s`) + control bar |
 
 ---

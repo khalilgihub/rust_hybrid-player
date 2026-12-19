@@ -195,10 +195,7 @@ impl PlaylistState {
         self.items
             .iter()
             .enumerate()
-            .filter(|(_, item)| {
-                item.title.to_ascii_lowercase().contains(&q)
-                    || item.path.to_ascii_lowercase().contains(&q)
-            })
+            .filter(|(_, item)| item.title.to_ascii_lowercase().contains(&q))
             .map(|(idx, _)| idx)
             .collect()
     }
@@ -209,61 +206,67 @@ impl PlaylistState {
             return NavigationAction::None;
         }
 
-        if self.repeat == RepeatMode::One
-            && auto_advance
+        if auto_advance
+            && self.repeat == RepeatMode::One
             && self.current_index >= 0
             && (self.current_index as usize) < len
         {
             return NavigationAction::PlayIndex(self.current_index as usize);
         }
 
-        if self.shuffle && len > 1 {
+        let next_idx;
+        if self.shuffle {
             if self.current_index >= 0 && (self.current_index as usize) < len {
                 self.played_shuffle_indices
                     .insert(self.current_index as usize);
             }
             if self.played_shuffle_indices.len() >= len {
-                if self.repeat == RepeatMode::None {
+                if self.repeat == RepeatMode::All {
+                    self.played_shuffle_indices.clear();
+                } else {
+                    self.played_shuffle_indices.clear();
                     return NavigationAction::None;
                 }
-                self.played_shuffle_indices.clear();
-                if self.current_index >= 0 && (self.current_index as usize) < len {
-                    self.played_shuffle_indices
-                        .insert(self.current_index as usize);
+            }
+            if len == 1 {
+                next_idx = 0;
+            } else {
+                let unplayed: Vec<usize> = (0..len)
+                    .filter(|idx| !self.played_shuffle_indices.contains(idx))
+                    .collect();
+                if unplayed.is_empty() {
+                    if self.repeat == RepeatMode::All {
+                        self.played_shuffle_indices.clear();
+                        next_idx = rand::rng().random_range(0..len);
+                    } else {
+                        return NavigationAction::None;
+                    }
+                } else {
+                    let pick = rand::rng().random_range(0..unplayed.len());
+                    next_idx = unplayed[pick];
                 }
             }
-
-            let unplayed: Vec<usize> = (0..len)
-                .filter(|idx| !self.played_shuffle_indices.contains(idx))
-                .collect();
-            let next_idx = if unplayed.is_empty() {
-                0
-            } else {
-                let pick = rand::rng().random_range(0..unplayed.len());
-                unplayed[pick]
-            };
             self.current_index = next_idx as isize;
             self.played_shuffle_indices.insert(next_idx);
-            return NavigationAction::PlayIndex(next_idx);
-        }
-
-        let current = if self.current_index < 0 {
-            0
         } else {
-            (self.current_index as usize) + 1
-        };
-
-        if current >= len {
-            if self.repeat == RepeatMode::All {
-                self.current_index = 0;
-                NavigationAction::PlayIndex(0)
+            let next = if self.current_index < 0 {
+                0
             } else {
-                NavigationAction::None
+                (self.current_index as usize) + 1
+            };
+            if next >= len {
+                if self.repeat == RepeatMode::All {
+                    next_idx = 0;
+                } else {
+                    return NavigationAction::None;
+                }
+            } else {
+                next_idx = next;
             }
-        } else {
-            self.current_index = current as isize;
-            NavigationAction::PlayIndex(current)
+            self.current_index = next_idx as isize;
         }
+
+        NavigationAction::PlayIndex(next_idx)
     }
 
     pub fn play_previous(&mut self, current_time_seconds: f64) -> NavigationAction {

@@ -12,7 +12,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use rand::RngExt;
 use serde_json::Value;
@@ -89,6 +89,32 @@ impl Drop for MpvProcessJob {
     }
 }
 
+/// Owns a spawned `mpv.exe` child plus its job object until the client takes ownership.
+/// If any setup step fails (pipe clone, event-thread spawn, etc.), Drop kills and waits
+/// the child so a failed startup never leaves an orphaned mpv process behind.
+struct SubprocessSpawnGuard {
+    child: Option<Child>,
+    job: Option<MpvProcessJob>,
+}
+
+impl SubprocessSpawnGuard {
+    fn kill_and_wait(&mut self) {
+        if let Some(ref job) = self.job {
+            job.terminate_tree();
+        }
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for SubprocessSpawnGuard {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
+}
+
 struct PendingReplyGuard<'a, T> {
     map: &'a Mutex<HashMap<u64, T>>,
     id: u64,
@@ -124,8 +150,7 @@ use crate::error::{MpvError, Result};
 use crate::ffi::{
     mpv_event_client_message, mpv_event_command, mpv_event_end_file, mpv_event_log_message,
     mpv_event_property, mpv_event_start_file, mpv_handle, mpv_node, mpv_node_to_json, to_cstring,
-    MpvApi,
-    MPV_END_FILE_REASON_EOF, MPV_END_FILE_REASON_ERROR, MPV_END_FILE_REASON_QUIT,
+    MpvApi, MPV_END_FILE_REASON_EOF, MPV_END_FILE_REASON_ERROR, MPV_END_FILE_REASON_QUIT,
     MPV_END_FILE_REASON_REDIRECT, MPV_END_FILE_REASON_STOP, MPV_EVENT_CLIENT_MESSAGE,
     MPV_EVENT_COMMAND_REPLY, MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED,
     MPV_EVENT_GET_PROPERTY_REPLY, MPV_EVENT_LOG_MESSAGE, MPV_EVENT_NONE,
@@ -694,32 +719,41 @@ impl MpvClient {
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW);
 
-        let mut child = cmd.spawn().map_err(|e| {
+        let child = cmd.spawn().map_err(|e| {
             MpvError::LibraryLoad(format!("failed to spawn {}: {e}", mpv_exe.display()))
         })?;
         let job = MpvProcessJob::new();
         if let Some(ref j) = job {
-            unsafe {
-                let _ = j.assign_process(child.as_raw_handle() as SysHandle);
+            let assigned = unsafe { j.assign_process(child.as_raw_handle() as SysHandle) };
+            if !assigned {
+                eprintln!(
+                    "[mpv-engine] warning: failed to assign mpv.exe (pid {}) to job object",
+                    child.id()
+                );
             }
         }
+        let mut spawn_guard = SubprocessSpawnGuard {
+            child: Some(child),
+            job,
+        };
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let pipe_file = loop {
             match OpenOptions::new().read(true).write(true).open(&pipe_name) {
                 Ok(f) => break f,
                 Err(err) => {
+                    let child = spawn_guard
+                        .child
+                        .as_mut()
+                        .expect("spawn guard holds child until success");
                     if let Ok(Some(status)) = child.try_wait() {
+                        spawn_guard.kill_and_wait();
                         return Err(MpvError::LibraryLoad(format!(
                             "mpv.exe exited early ({status}) before creating IPC pipe"
                         )));
                     }
                     if Instant::now() >= deadline {
-                        if let Some(ref j) = job {
-                            j.terminate_tree();
-                        }
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        spawn_guard.kill_and_wait();
                         return Err(MpvError::Timeout(format!(
                             "timed out waiting for mpv IPC pipe {pipe_name}: {err}"
                         )));
@@ -729,11 +763,22 @@ impl MpvClient {
             }
         };
 
-        let mut pipe_reader = pipe_file.try_clone()?;
+        let mut pipe_reader = match pipe_file.try_clone() {
+            Ok(reader) => reader,
+            Err(err) => {
+                spawn_guard.kill_and_wait();
+                return Err(err.into());
+            }
+        };
         let (events_tx, _) = broadcast::channel(512);
         let sub_inner = Arc::new(SubprocessIpcInner {
-            child: Mutex::new(Some(child)),
-            job: Mutex::new(job),
+            child: Mutex::new(Some(
+                spawn_guard
+                    .child
+                    .take()
+                    .expect("spawn guard holds child until success"),
+            )),
+            job: Mutex::new(spawn_guard.job.take()),
             pipe_writer: Mutex::new(Some(pipe_file)),
             events_tx,
             pending_sync: Mutex::new(HashMap::new()),
@@ -743,15 +788,26 @@ impl MpvClient {
         });
 
         let thread_sub = Arc::clone(&sub_inner);
-        let event_thread = thread::Builder::new()
+        let event_thread = match thread::Builder::new()
             .name("mpv-ipc-event-loop".to_owned())
             .spawn(move || {
                 Self::run_subprocess_ipc_loop(thread_sub, &mut pipe_reader);
-            })
-            .map_err(|e| MpvError::Api {
-                code: -1,
-                message: format!("failed to spawn mpv IPC event thread: {e}"),
-            })?;
+            }) {
+            Ok(handle) => handle,
+            Err(e) => {
+                // Restore ownership of the child/job on the guard so they are killed; the
+                // already-built Arc will be dropped once this error path returns.
+                let child = lock_unpoisoned(&sub_inner.child).take();
+                let job = lock_unpoisoned(&sub_inner.job).take();
+                spawn_guard.child = child;
+                spawn_guard.job = job;
+                spawn_guard.kill_and_wait();
+                return Err(MpvError::Api {
+                    code: -1,
+                    message: format!("failed to spawn mpv IPC event thread: {e}"),
+                });
+            }
+        };
 
         let client = Arc::new(Self {
             backend: MpvClientBackend::Subprocess(sub_inner),
@@ -781,6 +837,7 @@ impl MpvClient {
         let mut buf = Vec::with_capacity(4096);
         let mut chunk = [0u8; 4096];
         let raw_handle = HANDLE(reader.as_raw_handle() as *mut c_void);
+        let mut sent_shutdown = false;
 
         while !inner.stopping.load(Ordering::Acquire) {
             let mut avail = 0u32;
@@ -822,7 +879,8 @@ impl MpvClient {
                                     let is_shutdown = matches!(ev, MpvEvent::Shutdown);
                                     let _ = inner.events_tx.send(ev);
                                     if is_shutdown {
-                                        return;
+                                        sent_shutdown = true;
+                                        break;
                                     }
                                 }
                             }
@@ -831,6 +889,32 @@ impl MpvClient {
                 }
                 Err(_) => break,
             }
+        }
+
+        // The reader loop is the only consumer of the IPC pipe. Whether it stopped
+        // because mpv exited, the pipe broke, or a shutdown event arrived, fail all
+        // outstanding requests and notify subscribers instead of leaving them to hit
+        // their timeouts (or waiting forever for a `Closed` signal the broadcast
+        // sender cannot deliver while the client holds it).
+        inner.stopping.store(true, Ordering::Release);
+        let mut pending_sync = lock_unpoisoned(&inner.pending_sync);
+        for (_, tx) in pending_sync.drain() {
+            let _ = tx.send(Err(MpvError::Api {
+                code: -1,
+                message: "mpv IPC connection closed".to_string(),
+            }));
+        }
+        drop(pending_sync);
+        let mut pending_async = lock_unpoisoned(&inner.pending_async);
+        for (_, tx) in pending_async.drain() {
+            let _ = tx.send(Err(MpvError::Api {
+                code: -1,
+                message: "mpv IPC connection closed".to_string(),
+            }));
+        }
+        drop(pending_async);
+        if !sent_shutdown {
+            let _ = inner.events_tx.send(MpvEvent::Shutdown);
         }
     }
 
@@ -1057,7 +1141,11 @@ impl MpvClient {
                     } else {
                         None
                     };
-                    (EndFileReason::from_raw(ef.reason), err, ef.playlist_entry_id)
+                    (
+                        EndFileReason::from_raw(ef.reason),
+                        err,
+                        ef.playlist_entry_id,
+                    )
                 } else {
                     (EndFileReason::Eof, None, 0)
                 };
@@ -1171,6 +1259,7 @@ impl MpvClient {
     pub fn observe_property(&self, name: &str) -> Result<u64> {
         match &self.backend {
             MpvClientBackend::LibMpv(inner) => {
+                let _sync = crate::dx_bridge::perf::SyncCall::start("observe_property", name);
                 let id = inner.next_userdata.fetch_add(1, Ordering::Relaxed);
                 let c_name = to_cstring(name)?;
                 let code = unsafe {
@@ -1193,6 +1282,7 @@ impl MpvClient {
     pub fn unobserve_property(&self, id: u64) -> Result<()> {
         match &self.backend {
             MpvClientBackend::LibMpv(inner) => {
+                let _sync = crate::dx_bridge::perf::SyncCall::start("unobserve_property", "");
                 let code = unsafe { (inner.api.unobserve_property)(inner.handle, id) };
                 inner.api.check(code)
             }
@@ -1207,6 +1297,10 @@ impl MpvClient {
     pub fn command(&self, args: &[&str]) -> Result<()> {
         match &self.backend {
             MpvClientBackend::LibMpv(inner) => {
+                let _sync = crate::dx_bridge::perf::SyncCall::start(
+                    "command",
+                    args.first().copied().unwrap_or(""),
+                );
                 let c_args: Vec<CString> = args
                     .iter()
                     .map(|a| to_cstring(a))
@@ -1300,6 +1394,7 @@ impl MpvClient {
     pub fn set_property_string(&self, name: &str, value: &str) -> Result<()> {
         match &self.backend {
             MpvClientBackend::LibMpv(inner) => {
+                let _sync = crate::dx_bridge::perf::SyncCall::start("set_property_string", name);
                 let c_name = to_cstring(name)?;
                 let c_val = to_cstring(value)?;
                 let code = unsafe {
@@ -1361,6 +1456,7 @@ impl MpvClient {
     pub fn get_property_json(&self, name: &str) -> Result<Value> {
         match &self.backend {
             MpvClientBackend::LibMpv(inner) => {
+                let _sync = crate::dx_bridge::perf::SyncCall::start("get_property_json", name);
                 let c_name = to_cstring(name)?;
                 let mut node = mpv_node {
                     u: crate::ffi::mpv_node_union { int64: 0 },
@@ -1388,6 +1484,7 @@ impl MpvClient {
     pub fn get_property_string(&self, name: &str) -> Result<Option<String>> {
         match &self.backend {
             MpvClientBackend::LibMpv(inner) => {
+                let _sync = crate::dx_bridge::perf::SyncCall::start("get_property_string", name);
                 let c_name = to_cstring(name)?;
                 let ptr = unsafe { (inner.api.get_property_string)(inner.handle, c_name.as_ptr()) };
                 if ptr.is_null() {
@@ -1419,7 +1516,9 @@ impl MpvClient {
     }
 
     pub async fn load_file_at(&self, file_path: &str, start_secs: Option<f64>) -> Result<()> {
-        let _ = self.load_file_at_with_entry_id(file_path, start_secs).await?;
+        let _ = self
+            .load_file_at_with_entry_id(file_path, start_secs)
+            .await?;
         Ok(())
     }
 
@@ -1431,7 +1530,6 @@ impl MpvClient {
         // Serialize `options/start` + `loadfile` so concurrent opens / quality switches
         // cannot interleave `options/start` or execute out of order.
         let _load_guard = self.load_mutex.lock().await;
-        *lock_unpoisoned(&self.current_file) = Some(file_path.to_owned());
         let start_val = match start_secs {
             Some(s) if s.is_finite() && s > 0.0 => format!("{s:.3}"),
             _ => "0".to_string(),
@@ -1443,6 +1541,7 @@ impl MpvClient {
                 Self::LOADFILE_REPLY_TIMEOUT,
             )
             .await?;
+        *lock_unpoisoned(&self.current_file) = Some(file_path.to_owned());
         let entry_id = reply
             .get("playlist_entry_id")
             .and_then(|v| v.as_i64())
@@ -1455,13 +1554,24 @@ impl MpvClient {
     }
 
     pub fn load_file_sync_at(&self, file_path: &str, start_secs: Option<f64>) -> Result<()> {
-        *lock_unpoisoned(&self.current_file) = Some(file_path.to_owned());
+        // Serialize with the async load path through the same mutex. Spinning on
+        // `try_lock` avoids `blocking_lock` panicking if called from a runtime thread.
+        let _load_guard = loop {
+            match self.load_mutex.try_lock() {
+                Ok(guard) => break guard,
+                Err(_) => thread::sleep(Duration::from_millis(1)),
+            }
+        };
         let start_val = match start_secs {
             Some(s) if s.is_finite() && s > 0.0 => format!("{s:.3}"),
             _ => "0".to_string(),
         };
         let _ = self.set_property_string("options/start", &start_val);
-        self.command(&["loadfile", file_path, "replace"])
+        let result = self.command(&["loadfile", file_path, "replace"]);
+        if result.is_ok() {
+            *lock_unpoisoned(&self.current_file) = Some(file_path.to_owned());
+        }
+        result
     }
 
     pub fn play(&self) -> Result<()> {
@@ -1597,10 +1707,7 @@ impl MpvClient {
 
     pub fn set_ytdl_path(&self, ytdl_path: Option<&Path>) -> Result<()> {
         if let Some(p) = ytdl_path {
-            let normalized = p
-                .to_string_lossy()
-                .replace('\\', "/")
-                .replace(',', "\\,");
+            let normalized = p.to_string_lossy().replace('\\', "/").replace(',', "\\,");
             self.set_property_string("script-opts", &format!("ytdl_hook-ytdl_path={normalized}"))
         } else {
             self.set_property_string("script-opts", "")
@@ -1660,11 +1767,8 @@ impl MpvClient {
         let subfolder =
             hybrid_core::media_scanner::resolve_screenshot_subfolder(&current_path, &media_title);
         if !subfolder.as_os_str().is_empty() {
-            let full_dir = base.join(subfolder);
-            let _ = fs::create_dir_all(&full_dir);
-            return full_dir;
+            return base.join(subfolder);
         }
-        let _ = fs::create_dir_all(&base);
         base
     }
 
@@ -1675,8 +1779,12 @@ impl MpvClient {
             fs::create_dir_all(parent)?;
         }
         let path_str = path.to_string_lossy().into_owned();
-        self.command_async(&["screenshot-to-file", &path_str, ScreenshotMode::Subtitles.as_str()])
-            .await?;
+        self.command_async(&[
+            "screenshot-to-file",
+            &path_str,
+            ScreenshotMode::Subtitles.as_str(),
+        ])
+        .await?;
         Ok(path.to_path_buf())
     }
 
@@ -1937,19 +2045,69 @@ fn list_dir_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+fn format_screenshot_filename(
+    year: u16,
+    month: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    millis: u16,
+    nonce: u32,
+    fmt: ScreenshotFormat,
+) -> String {
+    format!(
+        "hybrid-player-{year:04}-{month:02}-{day:02}-{hour:02}-{minute:02}-{second:02}-{millis:03}-{:06x}.{}",
+        nonce & 0x00ff_ffff,
+        fmt.as_str()
+    )
+}
+
 fn generate_screenshot_filename(fmt: ScreenshotFormat) -> String {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
+    let mut local = windows_sys::Win32::Foundation::SYSTEMTIME::default();
+    unsafe {
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut local);
+    }
     let nonce: u32 = rand::rng().random();
-    format!("hybrid-player-{millis}-{nonce:06x}.{}", fmt.as_str())
+    format_screenshot_filename(
+        local.wYear,
+        local.wMonth,
+        local.wDay,
+        local.wHour,
+        local.wMinute,
+        local.wSecond,
+        local.wMilliseconds,
+        nonce,
+        fmt,
+    )
 }
 
 #[cfg(test)]
 mod workstream_d_tests {
     use super::*;
     use crate::config::MpvStartupConfig;
+
+    #[test]
+    fn screenshot_filename_matches_electron_datetime_format() {
+        assert_eq!(
+            format_screenshot_filename(
+                2026,
+                12,
+                16,
+                9,
+                5,
+                7,
+                42,
+                0x00ab_cdef,
+                ScreenshotFormat::Png
+            ),
+            "hybrid-player-2026-12-16-09-05-07-042-abcdef.png"
+        );
+        assert_eq!(
+            format_screenshot_filename(2025, 1, 2, 3, 4, 5, 6, 0x1234, ScreenshotFormat::Jpg),
+            "hybrid-player-2025-01-02-03-04-05-006-001234.jpg"
+        );
+    }
 
     #[test]
     fn subprocess_args_and_ipc_line_parsing_work() {
@@ -1971,12 +2129,22 @@ mod workstream_d_tests {
         assert!(wid_args.contains(&"--no-config".to_string()));
         assert!(wid_args.contains(&"--vo=gpu".to_string()));
         assert!(wid_args.contains(&"--hwdec=d3d11va".to_string()));
-        assert!(wid_args.contains(&"--scale=spline36".to_string()));
-        assert!(wid_args.contains(&"--dscale=mitchell".to_string()));
-        assert!(wid_args.contains(&"--cscale=spline36".to_string()));
-        assert!(wid_args.contains(&"--tone-mapping=bt.2446a".to_string()));
-        assert!(wid_args.contains(&"--dither-depth=8".to_string()));
-        assert!(wid_args.contains(&"--dither=fruit".to_string()));
+        // Electron oracle does not pass extra scaling/tone-mapping/dithering options.
+        for opt in [
+            "--scale=",
+            "--dscale=",
+            "--cscale=",
+            "--tone-mapping=",
+            "--hdr-compute-peak=",
+            "--gamut-mapping-mode=",
+            "--dither-depth=",
+            "--dither=",
+        ] {
+            assert!(
+                !wid_args.iter().any(|a| a.starts_with(opt)),
+                "unexpected oracle-divergent option {opt}"
+            );
+        }
         assert!(wid_args.contains(&"--wid=4660".to_string()));
 
         let null_args = cfg.build_subprocess_args_with_input_conf(
@@ -2059,7 +2227,10 @@ mod workstream_d_tests {
             ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
         };
 
-        let pipe_name = format!(r"\\.\pipe\hybrid-mpv-load-serial-test-{}", std::process::id());
+        let pipe_name = format!(
+            r"\\.\pipe\hybrid-mpv-load-serial-test-{}",
+            std::process::id()
+        );
         let wide: Vec<u16> = OsStr::new(&pipe_name)
             .encode_wide()
             .chain(std::iter::once(0))
@@ -2175,7 +2346,11 @@ mod workstream_d_tests {
 
         let mut cmds = lock_unpoisoned(&recorded_cmds).clone();
         cmds.retain(|c| !c.starts_with("quit:"));
-        assert_eq!(cmds.len(), 4, "expected 2 pairs of set_property + loadfile: {cmds:?}");
+        assert_eq!(
+            cmds.len(),
+            4,
+            "expected 2 pairs of set_property + loadfile: {cmds:?}"
+        );
         let pair1_ok = cmds
             == vec![
                 "set_property:options/start:12.500",

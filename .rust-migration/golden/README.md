@@ -21,8 +21,8 @@ Captured from the live Electron `hybrid-player` application (`v12.6.0`, Electron
 | File | Background | Bytes | Notes |
 | --- | --- | --- | --- |
 | `shader-dither-1280x720.png` | `dither` | `39036` | Full 8x8 Bayer Perlin wave render verified visually |
-| `shader-particles-1280x720.png` | `particles` | `21502` | See **Known Capture Limitation** below (`nonZeroPixels: 0`) |
-| `shader-faulty-1280x720.png` | `faulty` | `241501` | CRT dot-matrix + scanlines + curvature render verified visually |
+| `shader-particles-1280x720.png` | `particles` | `26339` | Recaptured after fixing the `particles.js` TDZ bootstrap bug; `nonZeroPixels: 420` |
+| `shader-faulty-1280x720.png` | `faulty` | `610785` | CRT dot-matrix + scanlines + curvature render verified visually |
 | `shader-gridmotion-1280x720.png` | `gridmotion` | `817146` | `-12deg` tilted gradient/text lattice render verified visually |
 | `shader-none-1280x720.png` | `none` | `21502` | Pure `#000000` welcome background |
 
@@ -35,8 +35,8 @@ Captured from the live Electron `hybrid-player` application (`v12.6.0`, Electron
 | `modal-audioModal-1280x720.png` | `#audioModal` | `60977` |
 | `modal-settingsModal-1280x720.png` | `#settingsModal` | `74720` |
 | `modal-networkStreamModal-1280x720.png` | `#networkStreamModal` | `46510` |
-| `modal-bgSettingsModal-1280x720.png` | `#bgSettingsModal` | `43794` |
-| `modal-bgAccordionPopover-1280x720.png` | `#bgSettingsModal` + `#bgAccordionPopover` | `93246` |
+| `modal-bgSettingsModal-1280x720.png` | `#bgSettingsModal` | `86514` |
+| `modal-bgAccordionPopover-1280x720.png` | `#bgSettingsModal` + `#bgAccordionPopover` | `132888` |
 
 ### 4. Drawer, Overlays & Sample Playback (`1280x720`, `dark`, `bg=dither`)
 | File | State / Overlay | Bytes |
@@ -47,6 +47,6 @@ Captured from the live Electron `hybrid-player` application (`v12.6.0`, Electron
 | `overlay-screenshot-carousel-1280x720.png` | `#screenshotPreview.carousel-mode` (`2 / 2` synthetic SMPTE-style test PNG) | `63045` |
 | `playback-sample-1280x720.png` | Active `libmpv` video playback (`hybrid-player/test-sample.mp4`) + full player control bar | `292064` |
 
-## Known Capture Limitation (`shader-particles-1280x720.png`)
+## Particles Golden Recapture (`shader-particles-1280x720.png`)
 
-When switching to `particles` inside Electron in this environment, even with `win.show(); win.focus()`, `document.hasFocus() === true`, `#particlesMount` computed `opacity === "1"` and `zIndex === "1"`, and the WebGL canvas mounted at `1536x816` (DPR `1.2` scaled or `1.0` at `1280x680` body), `gl.readPixels(...)` across the entire `particlesMount` canvas returned `nonZeroPixels: 0` (solid `#000000`, matching `shader-none-1280x720.png` at `21502` bytes). No capture script error was thrown (`errors: []` in `capture-manifest.json`). Therefore, `crates/shaders` (`particles.wgsl`) must follow the authoritative WebGL vertex/fragment specification in `hybrid-player/src/renderer/modules/particles.js` (documented in [tokens-and-metrics.md](file:///c:/Users/abdul/OneDrive/Documents/rust%20vidplayer/.rust-migration/tokens-and-metrics.md)) rather than visually sampling `shader-particles-1280x720.png`.
+The original Phase-0 particles capture was blank (`nonZeroPixels: 0`, byte-identical to `shader-none-1280x720.png`) because `hybrid-player/src/renderer/modules/particles.js` declared `const resumeLoop` after the initial `resize(true)` call and threw a temporal-dead-zone `ReferenceError` before scheduling its render loop. The oracle declaration order was fixed (moving `resize(true)` below `resumeLoop`), and the golden was recaptured on `2026-12-16` at `1280x720` logical (`1600x900` physical @ `1.25x` DPR) with `welcomeBackground = particles` and `welcomeQuality = medium`. The recaptured canvas renders non-zero RGB pixels (`nonZeroPixels: 420`; `canvasInfo` in `capture-manifest.json`), and the QA suite now compares both the particles golden and the shader-none background baseline (asserting the particles frame actually differs from `none`).

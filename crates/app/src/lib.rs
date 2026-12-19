@@ -8,4 +8,5 @@ pub mod cli;
 pub mod input;
 pub mod media_bridge;
 pub mod network_monitor;
+pub mod perf_probe;
 pub mod renderer;

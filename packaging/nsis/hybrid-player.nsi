@@ -13,6 +13,8 @@ RequestExecutionLevel highest
 !define MULTIUSER_INSTALLMODE_INSTDIR "Hybrid Player"
 !define MULTIUSER_INSTALLMODE_INSTDIR_REGISTRY_KEY "Software\Hybrid Player"
 !define MULTIUSER_INSTALLMODE_INSTDIR_REGISTRY_VALUENAME "InstallDir"
+!define MULTIUSER_INSTALLMODE_DEFAULT_REGISTRY_KEY "Software\Hybrid Player"
+!define MULTIUSER_INSTALLMODE_DEFAULT_REGISTRY_VALUENAME "InstallMode"
 !include "MUI2.nsh"
 !include "MultiUser.nsh"
 !include "FileFunc.nsh"
@@ -76,6 +78,7 @@ Section "Install" SEC01
   ${If} $MultiUser.InstallMode == "CurrentUser"
     SetShellVarContext current
   ${EndIf}
+  WriteRegStr SHCTX "Software\Hybrid Player" "InstallMode" "$MultiUser.InstallMode"
   SetOutPath "$INSTDIR"
   File /r "${HYBRID_STAGE_DIR}\*"
 
@@ -86,8 +89,8 @@ Section "Install" SEC01
   WriteRegStr SHCTX "Software\Microsoft\Windows\CurrentVersion\Uninstall\${HYBRID_APP_ID}" "Publisher" "Hybrid Player Team"
   WriteRegStr SHCTX "Software\Microsoft\Windows\CurrentVersion\Uninstall\${HYBRID_APP_ID}" "DisplayIcon" "$INSTDIR\${HYBRID_PRODUCT_NAME}.exe,0"
   WriteRegStr SHCTX "Software\Microsoft\Windows\CurrentVersion\Uninstall\${HYBRID_APP_ID}" "InstallLocation" "$INSTDIR"
-  WriteRegStr SHCTX "Software\Microsoft\Windows\CurrentVersion\Uninstall\${HYBRID_APP_ID}" "UninstallString" '"$INSTDIR\Uninstall Hybrid Player.exe"'
-  WriteRegStr SHCTX "Software\Microsoft\Windows\CurrentVersion\Uninstall\${HYBRID_APP_ID}" "QuietUninstallString" '"$INSTDIR\Uninstall Hybrid Player.exe" /S'
+  WriteRegStr SHCTX "Software\Microsoft\Windows\CurrentVersion\Uninstall\${HYBRID_APP_ID}" "UninstallString" '"$INSTDIR\Uninstall Hybrid Player.exe" /$MultiUser.InstallMode'
+  WriteRegStr SHCTX "Software\Microsoft\Windows\CurrentVersion\Uninstall\${HYBRID_APP_ID}" "QuietUninstallString" '"$INSTDIR\Uninstall Hybrid Player.exe" /S /$MultiUser.InstallMode'
   WriteRegDWORD SHCTX "Software\Microsoft\Windows\CurrentVersion\Uninstall\${HYBRID_APP_ID}" "NoModify" 1
   WriteRegDWORD SHCTX "Software\Microsoft\Windows\CurrentVersion\Uninstall\${HYBRID_APP_ID}" "NoRepair" 1
   ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2

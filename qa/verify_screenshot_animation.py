@@ -135,9 +135,16 @@ def main() -> int:
     samples, applied, rc, raw = collect_rust_samples()
     log(f"Rust sample extraction exit code: {rc}  samples={len(samples)}  applied={len(applied)}")
     if rc != 0:
-        log("WARNING: cargo test exited non-zero; see tail below")
+        log(f"ERROR: cargo test exited non-zero (rc={rc}); treating run as failure")
+        tail = raw.splitlines()[-40:]
+        if tail:
+            log("--- cargo test output tail ---")
+            for line in tail:
+                log(line)
+        LOG.write_text("\n".join(lines), encoding="utf-8")
+        return rc if rc > 0 else 1
     if not samples:
-        log("ERROR: no KFSAMPLE lines found — cannot compare")
+        log("ERROR: no KFSAMPLE lines found - cannot compare")
         LOG.write_text("\n".join(lines), encoding="utf-8")
         return 2
 

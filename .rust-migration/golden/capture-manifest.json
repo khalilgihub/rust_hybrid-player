@@ -83,7 +83,7 @@
     },
     {
       "file": "shader-particles-1280x720.png",
-      "bytes": 21502,
+      "bytes": 26339,
       "innerWidth": 1280,
       "innerHeight": 720,
       "theme": "dark",
@@ -91,7 +91,7 @@
     },
     {
       "file": "shader-faulty-1280x720.png",
-      "bytes": 241501,
+      "bytes": 610785,
       "innerWidth": 1280,
       "innerHeight": 720,
       "theme": "dark",
@@ -163,7 +163,7 @@
     },
     {
       "file": "modal-bgSettingsModal-1280x720.png",
-      "bytes": 43794,
+      "bytes": 86514,
       "innerWidth": 1280,
       "innerHeight": 720,
       "theme": "dark",
@@ -171,7 +171,7 @@
     },
     {
       "file": "modal-bgAccordionPopover-1280x720.png",
-      "bytes": 93246,
+      "bytes": 132888,
       "innerWidth": 1280,
       "innerHeight": 720,
       "theme": "dark",
@@ -228,11 +228,11 @@
     },
     "canvasInfo": {
       "exists": true,
-      "width": 1536,
-      "height": 816,
+      "width": 1280,
+      "height": 720,
       "opacity": "1",
-      "zIndex": "1",
-      "nonZeroPixels": 0
+      "zIndex": "auto",
+      "nonZeroPixels": 420
     }
   }
 }

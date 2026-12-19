@@ -73,8 +73,7 @@ pub fn has_online_network_adapter() -> bool {
                         let addr = &*(socket.lpSockaddr
                             as *const windows::Win32::Networking::WinSock::SOCKADDR_IN6);
                         let bytes = addr.sin6_addr.u.Byte;
-                        let is_loopback =
-                            bytes == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+                        let is_loopback = bytes == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
                         let is_unspecified = bytes == [0; 16];
                         // Exclude fe80::/10 link-local addresses
                         let is_link_local = bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80;

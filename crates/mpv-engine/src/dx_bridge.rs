@@ -11,7 +11,7 @@ use std::os::raw::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::core::{Interface, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{
@@ -53,10 +53,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::client::MpvClient;
 use crate::error::{MpvError, Result};
 use crate::ffi::{
-    mpv_opengl_fbo, mpv_opengl_init_params, mpv_render_context, mpv_render_param,
-    MPV_RENDER_API_TYPE_OPENGL, MPV_RENDER_PARAM_ADVANCED_CONTROL, MPV_RENDER_PARAM_API_TYPE,
-    MPV_RENDER_PARAM_FLIP_Y, MPV_RENDER_PARAM_INVALID, MPV_RENDER_PARAM_OPENGL_FBO,
-    MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, MPV_RENDER_UPDATE_FRAME,
+    mpv_opengl_fbo, mpv_opengl_init_params, mpv_render_context, mpv_render_frame_info,
+    mpv_render_param, MPV_RENDER_API_TYPE_OPENGL, MPV_RENDER_PARAM_ADVANCED_CONTROL,
+    MPV_RENDER_PARAM_API_TYPE, MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+    MPV_RENDER_PARAM_FLIP_Y, MPV_RENDER_PARAM_INVALID, MPV_RENDER_PARAM_NEXT_FRAME_INFO,
+    MPV_RENDER_PARAM_OPENGL_FBO, MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
+    MPV_RENDER_UPDATE_FRAME,
 };
 
 pub const NUM_BUFFERS: usize = 3;
@@ -83,6 +85,967 @@ const WGL_CONTEXT_MINOR_VERSION_ARB: c_int = 0x2092;
 const WGL_CONTEXT_PROFILE_MASK_ARB: c_int = 0x9126;
 const WGL_CONTEXT_CORE_PROFILE_BIT_ARB: c_int = 0x00000001;
 const WGL_ACCESS_READ_WRITE_NV: u32 = 0x00000001;
+
+// TEMP playback-stall probes (remove after diagnosis). Enabled when HYBRID_PERF_PROBE
+// names an app perf log path; this writes to `<path>.dx`.
+pub(crate) mod perf {
+    use std::collections::VecDeque;
+    use std::ffi::CStr;
+    use std::fs::{File, OpenOptions};
+    use std::os::raw::c_void;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
+    use windows::Win32::System::Diagnostics::Debug::{
+        AddrModeFlat, GetThreadContext, StackWalk64, SymCleanup, SymFromAddrW,
+        SymFunctionTableAccess64, SymGetLineFromAddr64, SymGetModuleBase64, SymGetModuleInfo64,
+        SymInitializeW, SymSetOptions, CONTEXT, CONTEXT_FULL_AMD64, IMAGEHLP_LINE64,
+        IMAGEHLP_MODULE64, STACKFRAME64, SYMBOL_INFOW, SYMOPT_DEFERRED_LOADS,
+        SYMOPT_FAIL_CRITICAL_ERRORS, SYMOPT_LOAD_LINES, SYMOPT_NO_PROMPTS, SYMOPT_UNDNAME,
+    };
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription,
+        OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT,
+        THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
+    };
+
+    const IMAGE_FILE_MACHINE_AMD64: u32 = 0x8664;
+
+    pub fn enabled() -> bool {
+        static EN: OnceLock<bool> = OnceLock::new();
+        *EN.get_or_init(|| {
+            std::env::var_os("HYBRID_PERF_PROBE").is_some_and(|v| !v.is_empty())
+        })
+    }
+
+    fn file() -> Option<&'static Mutex<File>> {
+        static F: OnceLock<Option<Mutex<File>>> = OnceLock::new();
+        F.get_or_init(|| {
+            let raw = std::env::var_os("HYBRID_PERF_PROBE")?;
+            let mut path = std::path::PathBuf::from(raw);
+            if path.as_os_str().is_empty() {
+                return None;
+            }
+            let mut ext = path
+                .extension()
+                .map(|e| e.to_os_string())
+                .unwrap_or_default();
+            ext.push(".dx");
+            path.set_extension(ext);
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .ok()
+                .map(Mutex::new)
+        })
+        .as_ref()
+    }
+
+    pub fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64
+    }
+
+    pub fn now_wall_us() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64
+    }
+
+    pub fn mono_now_us() -> u64 {
+        static ANCHOR: OnceLock<Instant> = OnceLock::new();
+        let anchor = ANCHOR.get_or_init(Instant::now);
+        anchor.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
+    }
+
+    pub fn elapsed_us(started: Instant) -> u64 {
+        started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
+    }
+
+    pub fn log(tag: &str, detail: &str) {
+        let Some(f) = file() else { return };
+        let ms = now_ms();
+        if let Ok(mut f) = f.lock() {
+            let _ = writeln!(f, "{ms} {tag} {detail}");
+        }
+    }
+
+    pub fn phase(tag: &str, started: Instant, threshold_us: u64) {
+        if !enabled() {
+            return;
+        }
+        let us = elapsed_us(started);
+        if us >= threshold_us {
+            log(tag, &format!("{us}us"));
+        }
+    }
+
+    static LAST_PUB_MS: AtomicU64 = AtomicU64::new(0);
+
+    pub fn note_publish(ok: bool) {
+        if !enabled() {
+            return;
+        }
+        let now = now_ms();
+        let prev = LAST_PUB_MS.swap(now, Ordering::Relaxed);
+        if !ok {
+            log("dx.published_none", "");
+            return;
+        }
+        if prev != 0 && now > prev {
+            let gap = now - prev;
+            if gap >= 80 {
+                log("dx.publish.gap", &format!("{gap}ms"));
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct CallbackEvent {
+        seq: u64,
+        wall_us: u64,
+        mono_us: u64,
+        gap_us: u64,
+        signal_us: u64,
+        in_flight_us: u64,
+    }
+
+    struct CallbackState {
+        recent: VecDeque<CallbackEvent>,
+        last_wall_us: u64,
+        last_mono_us: u64,
+        seq: u64,
+        max_gap_us: u64,
+        max_signal_us: u64,
+    }
+
+    static CB_RING: OnceLock<Mutex<CallbackState>> = OnceLock::new();
+    static CB_COUNT: AtomicU64 = AtomicU64::new(0);
+    static RENDER_IN_FLIGHT_START_MONO_US: AtomicU64 = AtomicU64::new(0);
+    static RENDER_GEN: AtomicU64 = AtomicU64::new(0);
+    static LAST_CB_MONO_US: AtomicU64 = AtomicU64::new(0);
+    static LAST_RENDER_END_MONO_US: AtomicU64 = AtomicU64::new(0);
+    static WATCHDOG_STOP: AtomicBool = AtomicBool::new(false);
+    static WATCHDOG_HANDLE: OnceLock<Mutex<Option<std::thread::JoinHandle<()>>>> = OnceLock::new();
+
+    fn cb_state() -> &'static Mutex<CallbackState> {
+        CB_RING.get_or_init(|| {
+            Mutex::new(CallbackState {
+                recent: VecDeque::with_capacity(128),
+                last_wall_us: 0,
+                last_mono_us: 0,
+                seq: 0,
+                max_gap_us: 0,
+                max_signal_us: 0,
+            })
+        })
+    }
+
+    pub fn note_callback(wall_us: u64, mono_us: u64, signal_us: u64) {
+        if !enabled() {
+            return;
+        }
+        LAST_CB_MONO_US.store(mono_us, Ordering::Relaxed);
+        let inflight_start = RENDER_IN_FLIGHT_START_MONO_US.load(Ordering::Relaxed);
+        let in_flight_us = if inflight_start != 0 {
+            mono_us.saturating_sub(inflight_start)
+        } else {
+            0
+        };
+        let seq = CB_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut abnormal = None;
+        if let Ok(mut st) = cb_state().lock() {
+            let gap_us = if st.seq != 0 {
+                mono_us.saturating_sub(st.last_mono_us)
+            } else {
+                0
+            };
+            st.seq = seq;
+            st.last_wall_us = wall_us;
+            st.last_mono_us = mono_us;
+            st.max_gap_us = st.max_gap_us.max(gap_us);
+            st.max_signal_us = st.max_signal_us.max(signal_us);
+            let ev = CallbackEvent {
+                seq,
+                wall_us,
+                mono_us,
+                gap_us,
+                signal_us,
+                in_flight_us,
+            };
+            if st.recent.len() >= 128 {
+                st.recent.pop_front();
+            }
+            st.recent.push_back(ev);
+            if gap_us >= 60_000 || signal_us >= 3_000 {
+                abnormal = Some(ev);
+            }
+        }
+        if let Some(ev) = abnormal {
+            log(
+                "dx.update_cb",
+                &format!(
+                    "seq={} wall_us={} mono_us={} gap_us={} signal_us={} in_flight_us={}",
+                    ev.seq, ev.wall_us, ev.mono_us, ev.gap_us, ev.signal_us, ev.in_flight_us
+                ),
+            );
+        }
+    }
+
+    pub fn mark_render_start() {
+        RENDER_GEN.fetch_add(1, Ordering::Relaxed);
+        RENDER_IN_FLIGHT_START_MONO_US
+            .store(mono_now_us().max(1), Ordering::Relaxed);
+    }
+
+    pub fn mark_render_end() {
+        RENDER_IN_FLIGHT_START_MONO_US.store(0, Ordering::Relaxed);
+        LAST_RENDER_END_MONO_US.store(mono_now_us().max(1), Ordering::Relaxed);
+    }
+
+    pub fn cb_count() -> u64 {
+        CB_COUNT.load(Ordering::Relaxed)
+    }
+
+    pub fn last_callback_snapshot() -> (u64, u64) {
+        let count = CB_COUNT.load(Ordering::Relaxed);
+        let mut mono = 0u64;
+        let mut wall = 0u64;
+        if let Ok(st) = cb_state().lock() {
+            mono = st.last_mono_us;
+            wall = st.last_wall_us;
+        }
+        (mono, wall)
+    }
+
+    #[derive(Clone)]
+    pub struct RenderSample {
+        pub seq: u64,
+        pub wake_wall_us: u64,
+        pub wake_mono_us: u64,
+        pub wait_us: u64,
+        pub update_wall_us: u64,
+        pub update_us: u64,
+        pub update_flags: u64,
+        pub slot_wait_us: u64,
+        pub info_wall_us: u64,
+        pub info_us: u64,
+        pub info_flags: u64,
+        pub target_time_us: i64,
+        pub render_start_wall_us: u64,
+        pub render_start_mono_us: u64,
+        pub render_us: u64,
+        pub unlock_us: u64,
+        pub total_us: u64,
+        pub end_wall_us: u64,
+        pub end_mono_us: u64,
+        pub mpv_t0_us: i64,
+        pub mpv_t1_us: i64,
+        pub target_delta_start_us: i64,
+        pub target_delta_end_us: i64,
+        pub no_block: bool,
+        pub info_rc: i32,
+        pub unlock_rc: i32,
+        pub render_rc: i32,
+        pub cb_count_start: u64,
+        pub cb_count_end: u64,
+        pub last_cb_mono_us: u64,
+        pub last_cb_wall_us: u64,
+        pub cb_to_wake_us: u64,
+        pub cb_to_start_us: u64,
+    }
+
+    struct RenderState {
+        recent: VecDeque<RenderSample>,
+        frames: u64,
+        slow: u64,
+        max_total_us: u64,
+        max_render_us: u64,
+        max_unlock_us: u64,
+        max_update_us: u64,
+        max_info_us: u64,
+        max_slot_wait_us: u64,
+        max_target_delta_start_us: i64,
+        max_target_delta_end_us: i64,
+    }
+
+    static RENDER_RING: OnceLock<Mutex<RenderState>> = OnceLock::new();
+
+    fn render_state() -> &'static Mutex<RenderState> {
+        RENDER_RING.get_or_init(|| {
+            Mutex::new(RenderState {
+                recent: VecDeque::with_capacity(32),
+                frames: 0,
+                slow: 0,
+                max_total_us: 0,
+                max_render_us: 0,
+                max_unlock_us: 0,
+                max_update_us: 0,
+                max_info_us: 0,
+                max_slot_wait_us: 0,
+                max_target_delta_start_us: i64::MIN,
+                max_target_delta_end_us: i64::MIN,
+            })
+        })
+    }
+
+    pub fn record_render(mut s: RenderSample) {
+        if !enabled() {
+            return;
+        }
+        let slow = s.total_us >= 80_000
+            || s.render_us >= 80_000
+            || s.unlock_us >= 8_000
+            || s.update_us >= 5_000
+            || s.info_us >= 5_000
+            || s.slot_wait_us >= 8_000
+            || s.target_delta_end_us >= 50_000
+            || s.target_delta_start_us >= 120_000;
+        let mut hist_frames: Vec<RenderSample> = Vec::new();
+        let mut summary: Option<String> = None;
+        {
+            if let Ok(mut st) = render_state().lock() {
+                st.frames += 1;
+                s.seq = st.frames;
+                if slow {
+                    st.slow += 1;
+                }
+                st.max_total_us = st.max_total_us.max(s.total_us);
+                st.max_render_us = st.max_render_us.max(s.render_us);
+                st.max_unlock_us = st.max_unlock_us.max(s.unlock_us);
+                st.max_update_us = st.max_update_us.max(s.update_us);
+                st.max_info_us = st.max_info_us.max(s.info_us);
+                st.max_slot_wait_us = st.max_slot_wait_us.max(s.slot_wait_us);
+                st.max_target_delta_start_us =
+                    st.max_target_delta_start_us.max(s.target_delta_start_us);
+                st.max_target_delta_end_us =
+                    st.max_target_delta_end_us.max(s.target_delta_end_us);
+                if st.recent.len() >= 32 {
+                    st.recent.pop_front();
+                }
+                st.recent.push_back(s.clone());
+                if st.frames % 600 == 0 {
+                    summary = Some(format!(
+                        "frames={} slow={} max_total_us={} max_render_us={} max_unlock_us={} max_update_us={} max_info_us={} max_slot_wait_us={} max_target_delta_start_us={} max_target_delta_end_us={}",
+                        st.frames,
+                        st.slow,
+                        st.max_total_us,
+                        st.max_render_us,
+                        st.max_unlock_us,
+                        st.max_update_us,
+                        st.max_info_us,
+                        st.max_slot_wait_us,
+                        st.max_target_delta_start_us,
+                        st.max_target_delta_end_us,
+                    ));
+                }
+                if slow {
+                    hist_frames = st.recent.iter().rev().take(8).cloned().collect();
+                    hist_frames.reverse();
+                }
+            }
+        }
+        if let Some(line) = summary {
+            log("dx.render.summary", &line);
+        }
+        if !slow {
+            return;
+        }
+        let mut hist_cbs: Vec<CallbackEvent> = Vec::new();
+        {
+            if let Ok(st) = cb_state().lock() {
+                hist_cbs = st.recent.iter().rev().take(16).copied().collect();
+                hist_cbs.reverse();
+            }
+        }
+        let mpv_elapsed_us = s.mpv_t1_us.saturating_sub(s.mpv_t0_us);
+        log(
+            "dx.render.split",
+            &format!(
+                "seq={} total_us={} render_us={} unlock_us={} flags=0x{:x} no_block={} target_time_us={} target_delta_start_us={} target_delta_end_us={} mpv_t0_us={} mpv_t1_us={} mpv_elapsed_us={} info_rc={} unlock_rc={} render_rc={} wait_us={} update_wall_us={} update_us={} update_flags=0x{:x} info_wall_us={} info_us={} info_flags=0x{:x} slot_wait_us={} wake_wall_us={} wake_mono_us={} render_start_wall_us={} render_start_mono_us={} end_wall_us={} end_mono_us={} cb_count_start={} cb_count_end={} last_cb_mono_us={} last_cb_wall_us={} cb_to_wake_us={} cb_to_start_us={}",
+                s.seq,
+                s.total_us,
+                s.render_us,
+                s.unlock_us,
+                s.info_flags,
+                u8::from(s.no_block),
+                s.target_time_us,
+                s.target_delta_start_us,
+                s.target_delta_end_us,
+                s.mpv_t0_us,
+                s.mpv_t1_us,
+                mpv_elapsed_us,
+                s.info_rc,
+                s.unlock_rc,
+                s.render_rc,
+                s.wait_us,
+                s.update_wall_us,
+                s.update_us,
+                s.update_flags,
+                s.info_wall_us,
+                s.info_us,
+                s.info_flags,
+                s.slot_wait_us,
+                s.wake_wall_us,
+                s.wake_mono_us,
+                s.render_start_wall_us,
+                s.render_start_mono_us,
+                s.end_wall_us,
+                s.end_mono_us,
+                s.cb_count_start,
+                s.cb_count_end,
+                s.last_cb_mono_us,
+                s.last_cb_wall_us,
+                s.cb_to_wake_us,
+                s.cb_to_start_us,
+            ),
+        );
+        for f in &hist_frames {
+            log(
+                "dx.hist.frame",
+                &format!(
+                    "seq={} wake_wall_us={} wake_mono_us={} wait_us={} update_wall_us={} update_us={} update_flags=0x{:x} slot_wait_us={} info_wall_us={} info_us={} info_flags=0x{:x} target_us={} total_us={} render_us={} unlock_us={} render_start_mono_us={} end_mono_us={} end_wall_us={} target_delta_start_us={} target_delta_end_us={} cb_start={} cb_end={} cb_to_wake_us={} cb_to_start_us={}",
+                    f.seq,
+                    f.wake_wall_us,
+                    f.wake_mono_us,
+                    f.wait_us,
+                    f.update_wall_us,
+                    f.update_us,
+                    f.update_flags,
+                    f.slot_wait_us,
+                    f.info_wall_us,
+                    f.info_us,
+                    f.info_flags,
+                    f.target_time_us,
+                    f.total_us,
+                    f.render_us,
+                    f.unlock_us,
+                    f.render_start_mono_us,
+                    f.end_mono_us,
+                    f.end_wall_us,
+                    f.target_delta_start_us,
+                    f.target_delta_end_us,
+                    f.cb_count_start,
+                    f.cb_count_end,
+                    f.cb_to_wake_us,
+                    f.cb_to_start_us,
+                ),
+            );
+        }
+        for c in &hist_cbs {
+            log(
+                "dx.hist.cb",
+                &format!(
+                    "seq={} wall_us={} mono_us={} gap_us={} signal_us={} in_flight_us={}",
+                    c.seq, c.wall_us, c.mono_us, c.gap_us, c.signal_us, c.in_flight_us
+                ),
+            );
+        }
+    }
+
+    // ---- Sync-call timing guard (used by client.rs) ----
+
+    pub struct SyncCall {
+        started: Option<Instant>,
+        op: &'static str,
+        name: String,
+    }
+
+    impl SyncCall {
+        pub fn start(op: &'static str, name: &str) -> Self {
+            if enabled() {
+                Self {
+                    started: Some(Instant::now()),
+                    op,
+                    name: name.to_owned(),
+                }
+            } else {
+                Self {
+                    started: None,
+                    op,
+                    name: String::new(),
+                }
+            }
+        }
+    }
+
+    impl Drop for SyncCall {
+        fn drop(&mut self) {
+            let Some(started) = self.started else {
+                return;
+            };
+            let us = elapsed_us(started);
+            if us >= 10_000 {
+                let thread_name = std::thread::current()
+                    .name()
+                    .unwrap_or("<unnamed>")
+                    .to_owned();
+                let tid = unsafe { GetCurrentThreadId() };
+                log(
+                    "mpv.sync.slow",
+                    &format!(
+                        "op={} name={} us={} thread={} tid={}",
+                        self.op, self.name, us, thread_name, tid
+                    ),
+                );
+            }
+        }
+    }
+
+    // ---- Stack-capture watchdog ----
+
+    struct ThreadStack {
+        tid: u32,
+        name: String,
+        note: String,
+        frames: Vec<u64>,
+    }
+
+    fn sym_search_path() -> Vec<u16> {
+        let mut buf = vec![0u16; 4096];
+        let len = unsafe { GetModuleFileNameW(None, &mut buf) } as usize;
+        let mut out = Vec::new();
+        if len > 0 && len < buf.len() {
+            let path = String::from_utf16_lossy(&buf[..len]);
+            if let Some(dir) = std::path::Path::new(&path).parent() {
+                out = dir.to_string_lossy().encode_utf16().collect();
+            }
+        }
+        out.push(0);
+        out
+    }
+
+    fn init_symbols() -> bool {
+        unsafe {
+            SymSetOptions(
+                SYMOPT_DEFERRED_LOADS
+                    | SYMOPT_UNDNAME
+                    | SYMOPT_FAIL_CRITICAL_ERRORS
+                    | SYMOPT_NO_PROMPTS
+                    | SYMOPT_LOAD_LINES,
+            );
+            let path = sym_search_path();
+            SymInitializeW(GetCurrentProcess(), PCWSTR(path.as_ptr()), true).is_ok()
+        }
+    }
+
+    fn format_frame(addr: u64) -> String {
+        let process = unsafe { GetCurrentProcess() };
+        let mut module = String::from("?");
+        let mut offset = addr;
+        let mut mi = IMAGEHLP_MODULE64::default();
+        mi.SizeOfStruct = std::mem::size_of::<IMAGEHLP_MODULE64>() as u32;
+        unsafe {
+            if SymGetModuleInfo64(process, addr, &mut mi).is_ok() {
+                let raw: Vec<u8> = mi
+                    .ModuleName
+                    .iter()
+                    .take_while(|&&b| b != 0)
+                    .map(|&b| b as u8)
+                    .collect();
+                if !raw.is_empty() {
+                    module = String::from_utf8_lossy(&raw).into_owned();
+                }
+                offset = addr.wrapping_sub(mi.BaseOfImage);
+            }
+        }
+        let mut sym = String::new();
+        unsafe {
+            const MAX_SYM_NAME: usize = 256;
+            let size = std::mem::size_of::<SYMBOL_INFOW>();
+            let mut buf = vec![0u8; size + MAX_SYM_NAME * 2];
+            let info = buf.as_mut_ptr() as *mut SYMBOL_INFOW;
+            (*info).SizeOfStruct = size as u32;
+            (*info).MaxNameLen = MAX_SYM_NAME as u32;
+            let mut disp = 0u64;
+            if SymFromAddrW(process, addr, Some(&mut disp), info).is_ok() {
+                let len = (*info).NameLen as usize;
+                if len > 0 && len <= MAX_SYM_NAME {
+                    let name_ptr = std::ptr::addr_of!((*info).Name) as *const u16;
+                    let name = String::from_utf16_lossy(std::slice::from_raw_parts(name_ptr, len));
+                    sym = if disp != 0 {
+                        format!("{name}+{disp:#x}")
+                    } else {
+                        name
+                    };
+                }
+            }
+        }
+        let mut line = String::new();
+        unsafe {
+            let mut l = IMAGEHLP_LINE64::default();
+            l.SizeOfStruct = std::mem::size_of::<IMAGEHLP_LINE64>() as u32;
+            let mut disp = 0u32;
+            if SymGetLineFromAddr64(process, addr, &mut disp, &mut l).is_ok()
+                && !l.FileName.is_null()
+            {
+                let file = CStr::from_ptr(l.FileName.0 as *const i8).to_string_lossy();
+                if let Some(name) = std::path::Path::new(file.as_ref()).file_name() {
+                    line = format!("{}:{}", name.to_string_lossy(), l.LineNumber);
+                }
+            }
+        }
+        if sym.is_empty() {
+            format!("{module}+0x{offset:x} at=0x{addr:x} {line}")
+        } else {
+            format!("{module}+0x{offset:x} {sym} {line}")
+        }
+    }
+
+    fn thread_ids() -> Vec<u32> {
+        let mut tids = Vec::new();
+        let pid = unsafe { GetCurrentProcessId() };
+        let self_tid = unsafe { GetCurrentThreadId() };
+        unsafe {
+            if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) {
+                let mut te = THREADENTRY32::default();
+                te.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+                if Thread32First(snap, &mut te).is_ok() {
+                    loop {
+                        if te.th32OwnerProcessID == pid && te.th32ThreadID != self_tid {
+                            tids.push(te.th32ThreadID);
+                        }
+                        te.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+                        if Thread32Next(snap, &mut te).is_err() {
+                            break;
+                        }
+                    }
+                }
+                let _ = CloseHandle(snap);
+            }
+        }
+        tids
+    }
+
+    unsafe extern "system" fn sym_function_table_access(
+        hprocess: HANDLE,
+        addrbase: u64,
+    ) -> *mut c_void {
+        unsafe { SymFunctionTableAccess64(hprocess, addrbase) }
+    }
+
+    unsafe extern "system" fn sym_get_module_base(hprocess: HANDLE, address: u64) -> u64 {
+        unsafe { SymGetModuleBase64(hprocess, address) }
+    }
+
+    struct CapturedThread {
+        tid: u32,
+        name: String,
+        note: String,
+        handle: HANDLE,
+        open_ok: bool,
+        have_ctx: bool,
+        ctx: CONTEXT,
+    }
+
+    fn capture_thread_stacks() -> Vec<ThreadStack> {
+        let process = unsafe { GetCurrentProcess() };
+        let tids = thread_ids();
+        let mut captured: Vec<CapturedThread> = Vec::with_capacity(tids.len());
+        for tid in tids {
+            let mut name = String::new();
+            let mut note = String::new();
+            let mut handle = HANDLE::default();
+            let mut open_ok = false;
+            let mut have_ctx = false;
+            let mut ctx = CONTEXT::default();
+            unsafe {
+                match OpenThread(
+                    THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION,
+                    false,
+                    tid,
+                ) {
+                    Ok(h) => {
+                        handle = h;
+                        open_ok = true;
+                        if let Ok(p) = GetThreadDescription(h) {
+                            if !p.is_null() {
+                                if let Ok(s) = p.to_string() {
+                                    name = s;
+                                }
+                                let _ = LocalFree(Some(HLOCAL(p.0 as *mut c_void)));
+                            }
+                        }
+                        if SuspendThread(h) == u32::MAX {
+                            note = "suspend_failed".to_owned();
+                        } else {
+                            ctx.ContextFlags = CONTEXT_FULL_AMD64;
+                            if GetThreadContext(h, &mut ctx).is_ok() {
+                                have_ctx = true;
+                            } else {
+                                note = "context_failed".to_owned();
+                            }
+                            let _ = ResumeThread(h);
+                        }
+                    }
+                    Err(_) => {
+                        note = "open_failed".to_owned();
+                    }
+                }
+            }
+            captured.push(CapturedThread {
+                tid,
+                name,
+                note,
+                handle,
+                open_ok,
+                have_ctx,
+                ctx,
+            });
+        }
+        let mut out = Vec::with_capacity(captured.len());
+        for c in captured {
+            let mut stack = ThreadStack {
+                tid: c.tid,
+                name: c.name,
+                note: c.note,
+                frames: Vec::new(),
+            };
+            unsafe {
+                if c.open_ok && c.have_ctx {
+                    let mut ctx = c.ctx;
+                    stack.frames.push(ctx.Rip);
+                    let mut frame = STACKFRAME64::default();
+                    frame.AddrPC.Offset = ctx.Rip;
+                    frame.AddrPC.Mode = AddrModeFlat;
+                    frame.AddrFrame.Offset = ctx.Rbp;
+                    frame.AddrFrame.Mode = AddrModeFlat;
+                    frame.AddrStack.Offset = ctx.Rsp;
+                    frame.AddrStack.Mode = AddrModeFlat;
+                    for _ in 0..24 {
+                        let ok = StackWalk64(
+                            IMAGE_FILE_MACHINE_AMD64,
+                            process,
+                            c.handle,
+                            &mut frame,
+                            (&mut ctx as *mut CONTEXT).cast(),
+                            None,
+                            Some(sym_function_table_access),
+                            Some(sym_get_module_base),
+                            None,
+                        )
+                        .as_bool();
+                        if !ok {
+                            break;
+                        }
+                        let pc = frame.AddrPC.Offset;
+                        if pc == 0 {
+                            break;
+                        }
+                        if stack.frames.last().copied() == Some(pc) {
+                            if frame.AddrReturn.Offset == 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        stack.frames.push(pc);
+                        if frame.AddrReturn.Offset == 0 {
+                            break;
+                        }
+                        if stack.frames.len() >= 28 {
+                            break;
+                        }
+                    }
+                }
+                if c.open_ok {
+                    let _ = CloseHandle(c.handle);
+                }
+            }
+            out.push(stack);
+        }
+        out
+    }
+
+    fn write_stacks(reason: &str, detail: &str, stacks: &[ThreadStack]) {
+        log(
+            "dx.stacks",
+            &format!("reason={reason} {detail} threads={}", stacks.len()),
+        );
+        for th in stacks {
+            log(
+                "dx.stack",
+                &format!(
+                    "tid={} name={} frames={} note={}",
+                    th.tid,
+                    if th.name.is_empty() { "-" } else { &th.name },
+                    th.frames.len(),
+                    th.note
+                ),
+            );
+            for (idx, &addr) in th.frames.iter().enumerate() {
+                log(
+                    "dx.stack.frame",
+                    &format!("tid={} idx={} {}", th.tid, idx, format_frame(addr)),
+                );
+            }
+        }
+    }
+
+    fn log_ring_snapshot() {
+        let mut hist_frames: Vec<RenderSample> = Vec::new();
+        if let Ok(st) = render_state().lock() {
+            hist_frames = st.recent.iter().rev().take(3).cloned().collect();
+            hist_frames.reverse();
+        }
+        for f in &hist_frames {
+            log(
+                "dx.stacks.frame",
+                &format!(
+                    "seq={} wait_us={} update_us={} update_flags=0x{:x} slot_wait_us={} info_us={} info_flags=0x{:x} target_us={} total_us={} render_us={} unlock_us={} render_start_mono_us={} end_mono_us={} target_delta_start_us={} target_delta_end_us={} cb_start={} cb_end={}",
+                    f.seq, f.wait_us, f.update_us, f.update_flags, f.slot_wait_us, f.info_us,
+                    f.info_flags, f.target_time_us, f.total_us, f.render_us, f.unlock_us,
+                    f.render_start_mono_us, f.end_mono_us, f.target_delta_start_us,
+                    f.target_delta_end_us, f.cb_count_start, f.cb_count_end,
+                ),
+            );
+        }
+        let mut cbs: Vec<CallbackEvent> = Vec::new();
+        if let Ok(st) = cb_state().lock() {
+            cbs = st.recent.iter().rev().take(4).copied().collect();
+            cbs.reverse();
+        }
+        for c in &cbs {
+            log(
+                "dx.stacks.cb",
+                &format!(
+                    "seq={} wall_us={} mono_us={} gap_us={} signal_us={} in_flight_us={}",
+                    c.seq, c.wall_us, c.mono_us, c.gap_us, c.signal_us, c.in_flight_us
+                ),
+            );
+        }
+    }
+
+    fn watchdog_main() {
+        if !init_symbols() {
+            log("dx.stacks.init", "sym_init_failed");
+        }
+        let selftest = std::env::var_os("HYBRID_PERF_PROBE_STACKS_TEST").is_some();
+        let mut selftest_done = false;
+        let start_mono = mono_now_us();
+        let mut last_dump_mono = 0u64;
+        let mut dumps = 0u32;
+        let warmup_s: f64 = std::env::var("HYBRID_PERF_PROBE_WARMUP_S")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10.0);
+        let warmup_us: u64 = (warmup_s.clamp(0.0, 600.0) * 1_000_000.0) as u64;
+        const MIN_SPACING_US: u64 = 250_000;
+        const MAX_DUMPS: u32 = 12;
+        while !WATCHDOG_STOP.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+            let now = mono_now_us();
+            let uptime = now.saturating_sub(start_mono);
+            if uptime < warmup_us {
+                continue;
+            }
+            if selftest && !selftest_done {
+                selftest_done = true;
+                dumps += 1;
+                last_dump_mono = now;
+                let stacks = capture_thread_stacks();
+                write_stacks("selftest", &format!("uptime_us={uptime}"), &stacks);
+                log_ring_snapshot();
+                continue;
+            }
+            if dumps >= MAX_DUMPS {
+                break;
+            }
+            if now.saturating_sub(last_dump_mono) < MIN_SPACING_US {
+                continue;
+            }
+            let inflight_start = RENDER_IN_FLIGHT_START_MONO_US.load(Ordering::Relaxed);
+            let last_cb = LAST_CB_MONO_US.load(Ordering::Relaxed);
+            let last_render_end = LAST_RENDER_END_MONO_US.load(Ordering::Relaxed);
+            let mut trigger: Option<(&'static str, String)> = None;
+            if inflight_start != 0 {
+                let inflight = now.saturating_sub(inflight_start);
+                if inflight >= 100_000 {
+                    let gen = RENDER_GEN.load(Ordering::Relaxed);
+                    let cb_gap = if last_cb != 0 {
+                        now.saturating_sub(last_cb)
+                    } else {
+                        0
+                    };
+                    trigger = Some((
+                        "render_inflight",
+                        format!(
+                            "inflight_us={inflight} gen={gen} cb_gap_us={cb_gap} last_cb_mono_us={last_cb}"
+                        ),
+                    ));
+                }
+            }
+            if trigger.is_none() && last_cb != 0 && last_render_end != 0 {
+                let since_render = now.saturating_sub(last_render_end);
+                let cb_gap = now.saturating_sub(last_cb);
+                if since_render <= 2_000_000 && cb_gap >= 120_000 {
+                    trigger = Some((
+                        "cb_gap",
+                        format!(
+                            "cb_gap_us={cb_gap} since_render_end_us={since_render} last_cb_mono_us={last_cb} last_render_end_mono_us={last_render_end}"
+                        ),
+                    ));
+                }
+            }
+            if let Some((reason, detail)) = trigger {
+                dumps += 1;
+                last_dump_mono = now;
+                let stacks = capture_thread_stacks();
+                write_stacks(reason, &detail, &stacks);
+                log_ring_snapshot();
+            }
+        }
+        unsafe {
+            let _ = SymCleanup(GetCurrentProcess());
+        }
+    }
+
+    pub fn start_watchdog() {
+        if !enabled() {
+            return;
+        }
+        let slot = WATCHDOG_HANDLE.get_or_init(|| Mutex::new(None));
+        let mut guard = match slot.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if guard.is_some() {
+            return;
+        }
+        WATCHDOG_STOP.store(false, Ordering::Release);
+        if let Ok(h) = std::thread::Builder::new()
+            .name("perf-stacks".to_owned())
+            .spawn(watchdog_main)
+        {
+            *guard = Some(h);
+        }
+    }
+
+    pub fn stop_watchdog() {
+        WATCHDOG_STOP.store(true, Ordering::Release);
+        if let Some(slot) = WATCHDOG_HANDLE.get() {
+            let mut guard = match slot.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            if let Some(h) = guard.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
 
 type FnWglCreateContextAttribsArb =
     unsafe extern "system" fn(hdc: HDC, share: HGLRC, attrib_list: *const c_int) -> HGLRC;
@@ -305,8 +1268,18 @@ unsafe extern "C" fn on_mpv_render_update(ctx: *mut c_void) {
     if ctx.is_null() {
         return;
     }
-    let ev = &*(ctx as *const BridgeWakeEvent);
-    ev.signal();
+    if perf::enabled() {
+        let wall_us = perf::now_wall_us();
+        let mono_us = perf::mono_now_us();
+        let started = Instant::now();
+        let ev = &*(ctx as *const BridgeWakeEvent);
+        ev.signal();
+        let signal_us = perf::elapsed_us(started);
+        perf::note_callback(wall_us, mono_us, signal_us);
+    } else {
+        let ev = &*(ctx as *const BridgeWakeEvent);
+        ev.signal();
+    }
 }
 
 struct SharedState {
@@ -370,6 +1343,8 @@ pub struct DxBridge {
     flip_y: Arc<AtomicBool>,
     shared: Arc<(Mutex<SharedState>, Condvar)>,
     render_thread: Mutex<Option<JoinHandle<()>>>,
+    canary_stop: Arc<AtomicBool>,
+    canary_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 struct RenderThreadContext {
@@ -424,6 +1399,13 @@ impl DxBridge {
             ));
         }
         let adapter_info = adapter.get_info();
+        perf::log(
+            "dx.init",
+            &format!(
+                "adapter={:?} backend={:?} type={:?}",
+                adapter_info.name, adapter_info.backend, adapter_info.device_type
+            ),
+        );
         let d3d12_device = unsafe {
             wgpu_device
                 .as_hal::<wgpu_hal::api::Dx12>()
@@ -515,6 +1497,33 @@ impl DxBridge {
             }
         }
 
+        perf::start_watchdog();
+        let canary_stop = Arc::new(AtomicBool::new(true));
+        let canary_thread = if perf::enabled() {
+            canary_stop.store(false, Ordering::Release);
+            let stop = canary_stop.clone();
+            let client = mpv_client.clone();
+            match thread::Builder::new()
+                .name("perf-canary".to_owned())
+                .spawn(move || {
+                    while !stop.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(150));
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let _ = client.get_property_json("time-pos");
+                    }
+                }) {
+                Ok(h) => Some(h),
+                Err(_) => {
+                    canary_stop.store(true, Ordering::Release);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         Ok(Self {
             _mpv_client: mpv_client,
             wgpu_device,
@@ -527,6 +1536,8 @@ impl DxBridge {
             flip_y: flip_y_atom,
             shared,
             render_thread: Mutex::new(Some(handle)),
+            canary_stop,
+            canary_thread: Mutex::new(canary_thread),
         })
     }
 
@@ -591,10 +1602,13 @@ impl DxBridge {
             if let Some(prev) = st.retained_frame.take() {
                 if prev.generation == st.generation && prev.buffer_index != new_frame.buffer_index {
                     st.slots[prev.buffer_index].in_use = false;
-                    cvar.notify_all();
                 }
             }
             st.retained_frame = Some(new_frame.clone());
+            // Always wake waiters (`allocate_buffers`, `recover_device`, render loop) when
+            // `latest_frame` is promoted into `retained_frame`, even if `prev` was `None` or
+            // referenced the same slot index.
+            cvar.notify_all();
             drain_completed_retired(&mut st);
             (new_frame, true)
         } else {
@@ -677,6 +1691,12 @@ impl DxBridge {
 
 impl Drop for DxBridge {
     fn drop(&mut self) {
+        perf::stop_watchdog();
+        self.canary_stop.store(true, Ordering::Release);
+        let ch = lock_unpoisoned(&self.canary_thread).take();
+        if let Some(ch) = ch {
+            let _ = ch.join();
+        }
         self.running.store(false, Ordering::Release);
         self.wake_event.signal();
         {
@@ -969,9 +1989,8 @@ impl RenderThreadContext {
                         .CreateFence(0, D3D11_FENCE_FLAG_SHARED, &mut fence_opt)
                         .ok()
                         .and(fence_opt)?;
-                    let fence_nt_handle = fence
-                        .CreateSharedHandle(None, GENERIC_ALL.0, None)
-                        .ok()?;
+                    let fence_nt_handle =
+                        fence.CreateSharedHandle(None, GENERIC_ALL.0, None).ok()?;
                     let mut d3d12_fence_opt: Option<ID3D12Fence> = None;
                     let d3d12_fence_res = this
                         .d3d12_device
@@ -1041,23 +2060,16 @@ impl RenderThreadContext {
         let target_w = width.max(1);
         let target_h = height.max(1);
 
-        // Wait briefly for any non-retained in-flight buffers before retiring/reallocating.
-        // The currently retained VRAM frame stays `in_use = true` across playback/pause and
-        // is safely deferred into `st.retired` by `cleanup_slot(..., defer_if_in_use = true)`,
-        // so waiting on it would unconditionally stall every resize for 500ms.
+        // Wait briefly for any non-pinned in-flight buffers before retiring/reallocating.
+        // The retained VRAM frame and any unconsumed `latest_frame` stay `in_use = true`
+        // across playback/pause and are safely deferred into `st.retired` by
+        // `cleanup_slot(..., defer_if_in_use = true)`, so waiting on them would stall
+        // startup/resize for 500ms.
         {
             let (lock, cvar) = &*self.shared;
             let guard = lock_unpoisoned(lock);
             let _ = cvar.wait_timeout_while(guard, Duration::from_millis(500), |st| {
-                let retained_idx = st
-                    .retained_frame
-                    .as_ref()
-                    .filter(|f| f.generation == st.generation)
-                    .map(|f| f.buffer_index);
-                st.slots
-                    .iter()
-                    .enumerate()
-                    .any(|(i, s)| s.in_use && Some(i) != retained_idx)
+                has_non_pinned_in_use_slot(st)
             });
         }
 
@@ -1089,9 +2101,9 @@ impl RenderThreadContext {
                     self.hglrc,
                 );
             }
+            st.latest_frame = None;
             drain_completed_retired(&mut st);
             st.buffers_allocated = false;
-            st.latest_frame = None;
             st.generation = st.generation.wrapping_add(1);
             (old_gen, self.d3d12_device.clone())
         };
@@ -1566,15 +2578,7 @@ impl RenderThreadContext {
             let (lock, cvar) = &*self.shared;
             let guard = lock_unpoisoned(lock);
             let guard = match cvar.wait_timeout_while(guard, Duration::from_millis(500), |st| {
-                let retained_idx = st
-                    .retained_frame
-                    .as_ref()
-                    .filter(|f| f.generation == st.generation)
-                    .map(|f| f.buffer_index);
-                st.slots
-                    .iter()
-                    .enumerate()
-                    .any(|(i, s)| s.in_use && Some(i) != retained_idx)
+                has_non_pinned_in_use_slot(st)
             }) {
                 Ok((g, _)) => g,
                 Err(e) => e.into_inner().0,
@@ -1641,6 +2645,7 @@ impl RenderThreadContext {
                 self.mpv_client.raw_handle(),
                 params.as_mut_ptr(),
             );
+            let advanced_control_accepted = err >= 0;
             if err < 0 {
                 let mut fallback = [
                     mpv_render_param {
@@ -1679,6 +2684,10 @@ impl RenderThreadContext {
                 Some(on_mpv_render_update),
                 self.wake_raw as *mut c_void,
             );
+            perf::log(
+                "dx.render_ctx",
+                &format!("advanced_control_created={advanced_control_accepted}"),
+            );
             let _ = wglMakeCurrent(HDC::default(), HGLRC::default());
             self.mpv_gl_ctx = ctx;
             Ok(())
@@ -1705,12 +2714,24 @@ impl RenderThreadContext {
             } else {
                 INFINITE
             };
+            let wait_started = Instant::now();
             unsafe {
                 let _ = WaitForSingleObject(self.wake_event.handle(), timeout);
             }
+            let wait_us = perf::elapsed_us(wait_started);
+            let wake_wall_us = perf::now_wall_us();
+            let wake_mono_us = perf::mono_now_us();
+            perf::phase("dx.wait", wait_started, 100_000);
             if !self.running.load(Ordering::Acquire) {
                 break;
             }
+
+            let mut update_wall_us = 0u64;
+            let mut update_us = 0u64;
+            let mut update_flags = 0u64;
+            let mut slot_wait_us = 0u64;
+            let mut info_wall_us = 0u64;
+            let mut info_us = 0u64;
 
             // 1. Check DXGI_ERROR_DEVICE_REMOVED / TDR or explicit recreate request
             let device_removed = match &self.d3d11_device {
@@ -1730,7 +2751,10 @@ impl RenderThreadContext {
                         consecutive_recover_failures + 1
                     );
                 }
-                if !self.recover_device() {
+                let recover_started = Instant::now();
+                let recovered = self.recover_device();
+                perf::phase("dx.recover", recover_started, 50_000);
+                if !recovered {
                     consecutive_recover_failures += 1;
                     if consecutive_recover_failures >= MAX_RECOVERY_ATTEMPTS {
                         eprintln!(
@@ -1762,7 +2786,10 @@ impl RenderThreadContext {
                             || !st.buffers_allocated)
                 };
                 if needs_alloc {
-                    if self.allocate_buffers(req_w, req_h) {
+                    let alloc_started = Instant::now();
+                    let allocated_ok = self.allocate_buffers(req_w, req_h);
+                    perf::phase("dx.allocate", alloc_started, 50_000);
+                    if allocated_ok {
                         // Force an immediate re-render of the current frame (even while paused)
                         // into the newly allocated generation so stale old-generation retained
                         // frames are replaced and retired slots drain promptly.
@@ -1783,8 +2810,11 @@ impl RenderThreadContext {
                 continue;
             }
 
-            let update_flags =
+            let update_started = Instant::now();
+            update_wall_us = perf::now_wall_us();
+            update_flags =
                 unsafe { (self.mpv_client.api().render_context_update)(self.mpv_gl_ctx) };
+            update_us = perf::elapsed_us(update_started);
             if (update_flags & MPV_RENDER_UPDATE_FRAME) != 0 {
                 pending_frame = true;
             }
@@ -1816,6 +2846,7 @@ impl RenderThreadContext {
             }
 
             if buf_idx.is_none() {
+                let slot_wait_started = Instant::now();
                 let (lock, cvar) = &*self.shared;
                 let guard = lock_unpoisoned(lock);
                 let (guard, _) =
@@ -1834,6 +2865,7 @@ impl RenderThreadContext {
                         Ok(v) => v,
                         Err(e) => e.into_inner(),
                     };
+                slot_wait_us = perf::elapsed_us(slot_wait_started);
                 let completed = self
                     .d3d11_consume_fence
                     .as_ref()
@@ -1850,11 +2882,21 @@ impl RenderThreadContext {
             }
 
             let Some(idx) = buf_idx else {
+                perf::log("dx.no_slot", "after_wait=true");
                 continue;
             };
             pending_frame = false;
 
-            let (reg_obj, gl_fbo, width, height, gl_internal_format, generation, render_tex, shared_tex) = {
+            let (
+                reg_obj,
+                gl_fbo,
+                width,
+                height,
+                gl_internal_format,
+                generation,
+                render_tex,
+                shared_tex,
+            ) = {
                 let (lock, _) = &*self.shared;
                 let st = lock_unpoisoned(lock);
                 let s = &st.slots[idx];
@@ -1879,6 +2921,7 @@ impl RenderThreadContext {
             };
 
             let mut reg_arr = [reg_obj];
+            let lock_started = Instant::now();
             let locked = unsafe {
                 (procs.wgl_dx_lock_objects)(
                     HANDLE(self.gl_hdevice as *mut c_void),
@@ -1886,6 +2929,7 @@ impl RenderThreadContext {
                     reg_arr.as_mut_ptr(),
                 )
             };
+            perf::phase("dx.gl_lock", lock_started, 8_000);
             if locked == 0 {
                 if self
                     .d3d11_device
@@ -1910,6 +2954,13 @@ impl RenderThreadContext {
             } else {
                 0
             };
+            let probe_enabled = perf::enabled();
+            let no_block = false;
+            // Keep target-time blocking enabled by default so frames present on
+            // mpv's exact cadence (prevents uneven 24 fps -> 144 Hz fullscreen pacing).
+            // The historical `NtSetTimerResolution` stalls are handled by
+            // `MPV_HRT=never` in `ffi.rs`.
+            let mut block_time: c_int = 1;
             let mut render_params = [
                 mpv_render_param {
                     type_: MPV_RENDER_PARAM_OPENGL_FBO,
@@ -1920,23 +2971,127 @@ impl RenderThreadContext {
                     data: (&mut flip as *mut c_int).cast(),
                 },
                 mpv_render_param {
+                    type_: MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                    data: (&mut block_time as *mut c_int).cast(),
+                },
+                mpv_render_param {
                     type_: MPV_RENDER_PARAM_INVALID,
                     data: std::ptr::null_mut(),
                 },
             ];
 
+            let mut frame_info = mpv_render_frame_info::default();
+            let mut info_rc = 0;
+            let mut mpv_t0_us = 0i64;
+            if probe_enabled {
+                info_wall_us = perf::now_wall_us();
+                let info_started = Instant::now();
+                let api = self.mpv_client.api();
+                let info_param = mpv_render_param {
+                    type_: MPV_RENDER_PARAM_NEXT_FRAME_INFO,
+                    data: (&mut frame_info as *mut mpv_render_frame_info).cast(),
+                };
+                info_rc = unsafe {
+                    (api.render_context_get_info)(self.mpv_gl_ctx, info_param)
+                };
+                info_us = perf::elapsed_us(info_started);
+                mpv_t0_us = unsafe { (api.get_time_us)(self.mpv_client.raw_handle()) };
+            }
+
+            let render_start_wall_us = perf::now_wall_us();
+            let render_start_mono_us = perf::mono_now_us();
+            let cb_count_start = perf::cb_count();
+            let (last_cb_mono_us, last_cb_wall_us) = perf::last_callback_snapshot();
+            if probe_enabled {
+                perf::mark_render_start();
+            }
+            let render_started = Instant::now();
             let render_rc = unsafe {
-                let rc = (self.mpv_client.api().render_context_render)(
+                (self.mpv_client.api().render_context_render)(
                     self.mpv_gl_ctx,
                     render_params.as_mut_ptr(),
-                );
-                let _ = (procs.wgl_dx_unlock_objects)(
+                )
+            };
+            let render_call_done = Instant::now();
+            if probe_enabled {
+                perf::mark_render_end();
+            }
+            let cb_count_end = perf::cb_count();
+            let unlock_started = Instant::now();
+            let unlock_rc = unsafe {
+                (procs.wgl_dx_unlock_objects)(
                     HANDLE(self.gl_hdevice as *mut c_void),
                     1,
                     reg_arr.as_mut_ptr(),
-                );
-                rc
+                )
             };
+            let unlock_us = unlock_started
+                .elapsed()
+                .as_micros()
+                .min(u128::from(u64::MAX)) as u64;
+            let total_us = render_started
+                .elapsed()
+                .as_micros()
+                .min(u128::from(u64::MAX)) as u64;
+            let render_us = render_call_done
+                .duration_since(render_started)
+                .as_micros()
+                .min(u128::from(u64::MAX)) as u64;
+            let end_mono_us = perf::mono_now_us();
+            let end_wall_us = perf::now_wall_us();
+            perf::phase("dx.render", render_started, 80_000);
+            if probe_enabled {
+                let mpv_t1_us =
+                    unsafe { (self.mpv_client.api().get_time_us)(self.mpv_client.raw_handle()) };
+                let target_time_us = target_time_to_us(frame_info.target_time, mpv_t0_us);
+                let target_delta_start_us = target_time_us - mpv_t0_us;
+                let target_delta_end_us = target_time_us - mpv_t1_us;
+                let cb_to_wake_us = if last_cb_mono_us != 0 {
+                    wake_mono_us.saturating_sub(last_cb_mono_us)
+                } else {
+                    0
+                };
+                let cb_to_start_us = if last_cb_mono_us != 0 {
+                    render_start_mono_us.saturating_sub(last_cb_mono_us)
+                } else {
+                    0
+                };
+                perf::record_render(perf::RenderSample {
+                    seq: 0,
+                    wake_wall_us,
+                    wake_mono_us,
+                    wait_us,
+                    update_wall_us,
+                    update_us,
+                    update_flags,
+                    slot_wait_us,
+                    info_wall_us,
+                    info_us,
+                    info_flags: frame_info.flags,
+                    target_time_us,
+                    render_start_wall_us,
+                    render_start_mono_us,
+                    render_us,
+                    unlock_us,
+                    total_us,
+                    end_wall_us,
+                    end_mono_us,
+                    mpv_t0_us,
+                    mpv_t1_us,
+                    target_delta_start_us,
+                    target_delta_end_us,
+                    no_block,
+                    info_rc,
+                    unlock_rc,
+                    render_rc,
+                    cb_count_start,
+                    cb_count_end,
+                    last_cb_mono_us,
+                    last_cb_wall_us,
+                    cb_to_wake_us,
+                    cb_to_start_us,
+                });
+            }
             if render_rc < 0 {
                 eprintln!(
                     "[mpv-dx-bridge] mpv_render_context_render failed (rc={render_rc}, fmt=0x{gl_internal_format:x}): {}",
@@ -1944,13 +3099,16 @@ impl RenderThreadContext {
                 );
                 if self.use_10bit && gl_internal_format == GL_RGB10_A2 {
                     self.use_10bit = false;
+                    let realloc_started = Instant::now();
                     let _ = self.allocate_buffers(width, height);
+                    perf::phase("dx.realloc", realloc_started, 50_000);
                     pending_frame = true;
                     self.wake_event.signal();
                 }
                 continue;
             }
 
+            let copy_started = Instant::now();
             let mut signaled_val = 0u64;
             let mut signal_failed = false;
             if let (Some(ctx4), Some(produce_fence), Some(dst), Some(src)) = (
@@ -1969,10 +3127,13 @@ impl RenderThreadContext {
                     };
                     match ctx4.Signal(produce_fence, next_val) {
                         Ok(()) => {
-                            let (lock, _) = &*self.shared;
-                            let mut st = lock_unpoisoned(lock);
-                            st.produce_fence_value = next_val;
+                            {
+                                let (lock, _) = &*self.shared;
+                                let mut st = lock_unpoisoned(lock);
+                                st.produce_fence_value = next_val;
+                            }
                             signaled_val = next_val;
+                            // Flush outside `self.shared` so a driver/WDDM stall cannot block the UI thread.
                             ctx4.Flush();
                         }
                         Err(e) => {
@@ -1984,8 +3145,11 @@ impl RenderThreadContext {
                     }
                 }
             }
+            perf::phase("dx.copy", copy_started, 10_000);
             if signal_failed {
+                let recover_started = Instant::now();
                 let _ = self.recover_device();
+                perf::phase("dx.recover", recover_started, 50_000);
                 continue;
             }
 
@@ -2027,6 +3191,7 @@ impl RenderThreadContext {
                 }
             };
 
+            perf::note_publish(published.is_some());
             if let (Some(cb), Some(frame)) = (&self.on_frame, &published) {
                 cb(frame);
             }
@@ -2094,6 +3259,48 @@ fn cleanup_retired_slot_raw(rb: &mut RetiredSlot) {
     }
     rb.d3d_shared_texture = None;
     rb.consume_fence = None;
+}
+
+fn has_non_pinned_in_use_slot(st: &SharedState) -> bool {
+    let retained_idx = st
+        .retained_frame
+        .as_ref()
+        .filter(|f| f.generation == st.generation)
+        .map(|f| f.buffer_index);
+    let latest_idx = st
+        .latest_frame
+        .as_ref()
+        .filter(|f| f.generation == st.generation)
+        .map(|f| f.buffer_index);
+    let in_use: [bool; NUM_BUFFERS] = std::array::from_fn(|i| st.slots[i].in_use);
+    has_non_pinned_in_use_indices(&in_use, retained_idx, latest_idx)
+}
+
+fn has_non_pinned_in_use_indices(
+    in_use: &[bool],
+    retained_idx: Option<usize>,
+    latest_idx: Option<usize>,
+) -> bool {
+    in_use
+        .iter()
+        .enumerate()
+        .any(|(i, &used)| used && Some(i) != retained_idx && Some(i) != latest_idx)
+}
+
+fn target_time_to_us(target_time: i64, mpv_t0_us: i64) -> i64 {
+    if target_time <= 0 {
+        return 0;
+    }
+    let as_us_from_ns = target_time / 1000;
+    if mpv_t0_us <= 0 {
+        return as_us_from_ns;
+    }
+    // Geometric midpoint between 1x (microseconds) and 1000x (nanoseconds) is sqrt(1000) ~= 31.6.
+    if target_time > mpv_t0_us.saturating_mul(32) {
+        as_us_from_ns
+    } else {
+        target_time
+    }
 }
 
 fn drain_completed_retired(st: &mut SharedState) {
@@ -2166,13 +3373,41 @@ pub fn clamp_dx_dimensions(width: u32, height: u32, max_dim: u32) -> Option<(u32
 
 #[cfg(test)]
 mod tests {
-    use super::clamp_dx_dimensions;
+    use super::{clamp_dx_dimensions, has_non_pinned_in_use_indices, target_time_to_us};
 
     #[test]
     fn clamp_dx_dimensions_enforces_limit_and_aspect_ratio() {
         assert_eq!(clamp_dx_dimensions(0, 1080, 16384), None);
         assert_eq!(clamp_dx_dimensions(3840, 2160, 16384), Some((3840, 2160)));
-        assert_eq!(clamp_dx_dimensions(32768, 16384, 16384), Some((16384, 8192)));
+        assert_eq!(
+            clamp_dx_dimensions(32768, 16384, 16384),
+            Some((16384, 8192))
+        );
         assert_eq!(clamp_dx_dimensions(16384, 8192, 8192), Some((8192, 4096)));
+    }
+
+    #[test]
+    fn target_time_to_us_handles_ns_and_us_timebases() {
+        assert_eq!(target_time_to_us(0, 8_869_427), 0);
+        assert_eq!(target_time_to_us(-5, 8_869_427), 0);
+        // Nanoseconds (libmpv v0.41 observed)
+        assert_eq!(target_time_to_us(8_910_997_000, 8_869_427), 8_910_997);
+        // Microseconds (if a future libmpv ever changes units)
+        assert_eq!(target_time_to_us(8_910_997, 8_869_427), 8_910_997);
+        // Small mpv_t0_us with target_time >= 2x in microseconds (would misclassify under |diff|)
+        assert_eq!(target_time_to_us(2_000, 1_000), 2_000);
+        assert_eq!(target_time_to_us(2_000_000, 1_000), 2_000);
+        // Fallback when mpv_t0_us is unavailable
+        assert_eq!(target_time_to_us(8_910_997_000, 0), 8_910_997);
+    }
+
+    #[test]
+    fn has_non_pinned_in_use_indices_excludes_retained_and_latest() {
+        assert!(!has_non_pinned_in_use_indices(&[false, false, false], None, None));
+        assert!(!has_non_pinned_in_use_indices(&[true, false, false], Some(0), None));
+        assert!(!has_non_pinned_in_use_indices(&[false, true, false], None, Some(1)));
+        assert!(!has_non_pinned_in_use_indices(&[true, true, false], Some(0), Some(1)));
+        assert!(has_non_pinned_in_use_indices(&[true, true, true], Some(0), Some(1)));
+        assert!(has_non_pinned_in_use_indices(&[true, false, false], None, Some(1)));
     }
 }

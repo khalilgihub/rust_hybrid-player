@@ -19,8 +19,10 @@ pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) 
 pub const YTDLP_EXTRACTOR_ARGS_DEFAULT: &str = "";
 pub const YTDLP_EXTRACTOR_ARGS_ANONYMOUS: &str = "youtube:player_client=android";
 pub const YTDLP_EXTRACTOR_ARGS_AUTHENTICATED: &str = "youtube:player_client=web_safari,tv_samsung";
-pub const YTDLP_EXTRACTOR_ARGS_AUTHENTICATED_FALLBACK: &str = "youtube:player_client=web_embedded,tv_simply";
-pub const YTDLP_EXTRACTOR_ARGS_ANONYMOUS_FALLBACK: &str = "youtube:player_client=web_embedded,android_vr";
+pub const YTDLP_EXTRACTOR_ARGS_AUTHENTICATED_FALLBACK: &str =
+    "youtube:player_client=web_embedded,tv_simply";
+pub const YTDLP_EXTRACTOR_ARGS_ANONYMOUS_FALLBACK: &str =
+    "youtube:player_client=web_embedded,android_vr";
 pub const POT_EXTRACTOR_ARGS: &str = "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416";
 
 /// Pick the extractor client that matches whether cookies will be used.
@@ -179,12 +181,18 @@ pub fn extract_youtube_id(raw: &str) -> Option<String> {
     let host = parsed.host_str()?.to_ascii_lowercase();
     let id = if host == "youtu.be" {
         parsed.path_segments()?.find(|s| !s.is_empty())?.to_string()
-    } else if let Some(v) = parsed.query_pairs().find(|(k, _)| k == "v").map(|(_, v)| v.into_owned()) {
+    } else if let Some(v) = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "v")
+        .map(|(_, v)| v.into_owned())
+    {
         v
     } else {
         // Electron uses `findIndex`, so the marker may appear anywhere in the path.
         let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
-        let idx = segments.iter().position(|s| matches!(*s, "shorts" | "embed" | "live" | "v"))?;
+        let idx = segments
+            .iter()
+            .position(|s| matches!(*s, "shorts" | "embed" | "live" | "v"))?;
         segments.get(idx + 1)?.to_string()
     };
     if is_valid_youtube_id(&id) {
@@ -310,7 +318,13 @@ pub fn build_ytdlp_playlist_args_with_pot(
     cookies_path: Option<&Path>,
     pot_active: bool,
 ) -> Vec<String> {
-    build_ytdlp_playlist_args_with_options(playlist_id, items_range, cookies_path, pot_active, false)
+    build_ytdlp_playlist_args_with_options(
+        playlist_id,
+        items_range,
+        cookies_path,
+        pot_active,
+        false,
+    )
 }
 
 pub fn build_ytdlp_playlist_args_with_options(

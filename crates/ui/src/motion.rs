@@ -279,7 +279,6 @@ pub fn evaluate_keyframe(id: KeyframeId, t: f32, profile: MotionProfile) -> Keyf
 }
 
 fn evaluate_keyframe_raw(id: KeyframeId, t: f32) -> KeyframeSample {
-
     match id {
         KeyframeId::FadeIn => KeyframeSample {
             opacity: t,
@@ -533,7 +532,7 @@ fn evaluate_keyframe_raw(id: KeyframeId, t: f32) -> KeyframeSample {
                 scale_y: lerp(0.94, 1.0, e),
                 ..Default::default()
             }
-        },
+        }
         KeyframeId::FaultyPickerSweep => KeyframeSample {
             translate_y: lerp(-1.0, 1.0, t),
             ..Default::default()

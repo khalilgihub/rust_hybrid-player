@@ -20,7 +20,7 @@ pub const SHORTCUT_CATEGORIES: [&str; 6] = [
 
 pub const VALID_SCREENSHOT_MOUSE_BUTTONS: [i32; 4] = [-1, 1, 3, 4];
 
-pub const SHORTCUT_CATALOG: [ShortcutCatalogEntry; 52] = [
+pub const SHORTCUT_CATALOG: [ShortcutCatalogEntry; 53] = [
     // Screenshots & Recording (7)
     ShortcutCatalogEntry {
         id: "screenshot",
@@ -305,6 +305,13 @@ pub const SHORTCUT_CATALOG: [ShortcutCatalogEntry; 52] = [
         label: "Exit Fullscreen",
         category: "View & Interface",
         default_combo: "Escape",
+    },
+    ShortcutCatalogEntry {
+        id: "toggle-mini-player",
+        action: "toggle-mini-player",
+        label: "Picture-in-Picture (Mini Player)",
+        category: "View & Interface",
+        default_combo: "Alt+KeyP",
     },
     ShortcutCatalogEntry {
         id: "toggle-playlist",

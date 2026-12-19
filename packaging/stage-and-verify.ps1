@@ -55,10 +55,33 @@ $nsi = Get-Content $NsisMainPath -Raw
 $failures = [System.Collections.Generic.List[string]]::new()
 $stagingPathForSafety = [System.IO.Path]::GetFullPath($StagingDir)
 $packagingPathForSafety = [System.IO.Path]::GetFullPath($PSScriptRoot)
+$stagingRootForSafety = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "staging"))
+$stagingRootTrimmed = $stagingRootForSafety.TrimEnd('\', '/')
+$sep = [System.IO.Path]::DirectorySeparatorChar
 if ($stagingPathForSafety -eq $packagingPathForSafety -or
     $stagingPathForSafety -eq [System.IO.Path]::GetFullPath($RepoRoot) -or
-    $stagingPathForSafety -eq [System.IO.Path]::GetPathRoot($stagingPathForSafety)) {
-    throw "Refusing unsafe staging directory: $stagingPathForSafety"
+    $stagingPathForSafety -eq [System.IO.Path]::GetPathRoot($stagingPathForSafety) -or
+    -not $stagingPathForSafety.StartsWith($stagingRootTrimmed + $sep, [System.StringComparison]::OrdinalIgnoreCase)) {
+    throw "Refusing unsafe staging directory (must be strictly under $stagingRootForSafety): $stagingPathForSafety"
+}
+# Reject reparse points (symlinks/junctions) at the staging root or anywhere on
+# the existing prefix of the requested staging path so recursive deletion cannot
+# be redirected outside the staging tree.
+$existingProbe = $stagingRootTrimmed
+if (Test-Path -LiteralPath $existingProbe) {
+    $probeItem = Get-Item -LiteralPath $existingProbe -Force
+    if ($probeItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        throw "Refusing staging directory with reparse point at $existingProbe"
+    }
+}
+$relativeStaging = $stagingPathForSafety.Substring($stagingRootTrimmed.Length).TrimStart('\', '/')
+foreach ($segment in ($relativeStaging -split '[\\/]+' | Where-Object { $_ })) {
+    $existingProbe = Join-Path $existingProbe $segment
+    if (-not (Test-Path -LiteralPath $existingProbe)) { break }
+    $probeItem = Get-Item -LiteralPath $existingProbe -Force
+    if ($probeItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        throw "Refusing staging directory with reparse point at $existingProbe"
+    }
 }
 
 function Assert-Check {

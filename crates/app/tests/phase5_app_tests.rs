@@ -649,6 +649,136 @@ fn media_bridge_persistence_equalizer_ab_loop_and_screenshot_undo() {
 }
 
 #[test]
+fn screenshot_delete_restore_history_resets_when_next_video_plays() {
+    let dir = temp_test_dir("screenshot-session");
+    let first_video = dir.join("first.mp4");
+    let second_video = dir.join("second.mp4");
+    fs::write(&first_video, b"dummy-first").unwrap();
+    fs::write(&second_video, b"dummy-second").unwrap();
+
+    let shot_active = dir.join("shot-active.jpg");
+    let shot_deleted = dir.join("shot-deleted.jpg");
+    fs::write(&shot_active, b"jpeg-active").unwrap();
+    fs::write(&shot_deleted, b"jpeg-deleted").unwrap();
+
+    let rt = Arc::new(Runtime::new().unwrap());
+    let mut bridge = MediaBridge::new(dir.clone(), rt);
+    bridge
+        .playlist
+        .add_item(hybrid_core::playlist::PlaylistItem::from_path(
+            first_video.to_string_lossy(),
+            false,
+        ));
+    bridge
+        .playlist
+        .add_item(hybrid_core::playlist::PlaylistItem::from_path(
+            second_video.to_string_lossy(),
+            false,
+        ));
+    bridge.play_playlist_index(0);
+    let first_session_id = bridge.playback_session_id;
+
+    // Same-video screenshot delete -> restore still works as expected.
+    bridge.single_screenshot_stack.push(shot_active.clone());
+    bridge
+        .session_screenshots
+        .push(hybrid_app::media_bridge::SessionScreenshot {
+            file_path: shot_active.clone(),
+            file_name: "shot-active.jpg".to_string(),
+            timestamp_ms: 1,
+        });
+    bridge.single_screenshot_stack.push(shot_deleted.clone());
+    bridge
+        .session_screenshots
+        .push(hybrid_app::media_bridge::SessionScreenshot {
+            file_path: shot_deleted.clone(),
+            file_name: "shot-deleted.jpg".to_string(),
+            timestamp_ms: 2,
+        });
+    bridge.delete_latest_screenshot();
+    assert!(!shot_deleted.exists());
+    assert_eq!(bridge.deleted_screenshot_stack.len(), 1);
+    bridge.restore_latest_screenshot();
+    assert!(shot_deleted.exists());
+    assert!(bridge.deleted_screenshot_stack.is_empty());
+
+    // Delete again so there is a staged undo record before changing videos.
+    bridge.delete_latest_screenshot();
+    assert_eq!(bridge.deleted_screenshot_stack.len(), 1);
+    let staged_before_switch = bridge.deleted_screenshot_stack[0].staged_path.clone();
+    assert!(staged_before_switch.exists());
+
+    // Playing the next video must clear all previous screenshot history and close the carousel.
+    bridge.ui.carousel_mode = CarouselMode::DeleteCarousel;
+    bridge.play_playlist_index(1);
+    assert!(bridge.single_screenshot_stack.is_empty());
+    assert!(bridge.session_screenshots.is_empty());
+    assert!(bridge.deleted_screenshot_stack.is_empty());
+    assert_eq!(bridge.ui.carousel_mode, CarouselMode::Hidden);
+    assert_eq!(bridge.ui.carousel_total, 0);
+    assert_eq!(bridge.ui.carousel_index, 0);
+    assert_eq!(bridge.ui.screenshot_badge, None);
+    assert!(!staged_before_switch.exists());
+
+    // In-flight captures or burst finalizes from the first video must not enter the new session.
+    let stale_shot = dir.join("stale-shot.jpg");
+    fs::write(&stale_shot, b"jpeg-stale").unwrap();
+    bridge.handle_async_msg(
+        hybrid_app::media_bridge::BridgeAsyncMsg::SingleScreenshotCaptured {
+            session_id: first_session_id,
+            result: Ok(stale_shot.clone()),
+            decoded: None,
+        },
+    );
+    assert!(bridge.single_screenshot_stack.is_empty());
+    assert!(bridge.session_screenshots.is_empty());
+    let stale_burst_shot = dir.join("stale-burst.jpg");
+    fs::write(&stale_burst_shot, b"jpeg-stale-burst").unwrap();
+    bridge.handle_async_msg(hybrid_app::media_bridge::BridgeAsyncMsg::BurstFinalized {
+        session_id: first_session_id,
+        result: hybrid_mpv_engine::BurstFinalizeResult {
+            in_subfolder: false,
+            count: 1,
+            folder_name: String::new(),
+            files: vec![hybrid_mpv_engine::BurstFileEntry {
+                file_path: stale_burst_shot.clone(),
+                file_name: "stale-burst.jpg".to_string(),
+            }],
+        },
+    });
+    assert!(bridge.single_screenshot_stack.is_empty());
+    assert!(bridge.session_screenshots.is_empty());
+
+    // Previous screenshots can no longer be deleted or restored from the new video.
+    bridge.toggle_carousel(false);
+    assert_eq!(
+        bridge.ui.screenshot_notice.as_deref(),
+        Some("No screenshots to delete")
+    );
+    assert_eq!(bridge.ui.carousel_mode, CarouselMode::Hidden);
+    bridge.toggle_carousel(true);
+    assert_eq!(
+        bridge.ui.screenshot_notice.as_deref(),
+        Some("No screenshots to restore")
+    );
+    assert_eq!(bridge.ui.carousel_mode, CarouselMode::Hidden);
+    bridge.delete_latest_screenshot();
+    assert_eq!(
+        bridge.ui.screenshot_notice.as_deref(),
+        Some("No screenshots to delete")
+    );
+    assert!(shot_active.exists());
+    bridge.restore_latest_screenshot();
+    assert_eq!(
+        bridge.ui.screenshot_notice.as_deref(),
+        Some("No screenshots to restore")
+    );
+    assert!(!shot_deleted.exists());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn headless_snapshot_renders_welcome_modal_and_overlay_pngs() {
     let dir = temp_test_dir("snapshots");
 
@@ -1520,11 +1650,8 @@ fn workstream_d_os_dialog_ytdl_single_instance_a11y_and_end_file_parity() {
         "*.txt"
     );
 
-    // D.4: ytdl:// accepted in network URL normalization & PATH fallback controlled by ResolveOptions
-    assert_eq!(
-        normalize_network_media_url("ytdl://dQw4w9WgXcQ").as_deref(),
-        Some("ytdl://dQw4w9WgXcQ")
-    );
+    // L20: ytdl:// is rejected by network URL normalization; PATH fallback controlled by ResolveOptions
+    assert_eq!(normalize_network_media_url("ytdl://dQw4w9WgXcQ"), None);
     let _ = resolve_lib_mpv_with_options(
         None,
         None,
@@ -1838,8 +1965,15 @@ fn forensic_audit_input_lock_escape_rebind_and_burst_repeat_regressions() {
         ..Default::default()
     };
     assert!(
-        ctrl.on_key_down(now, "Escape", 27, KeyModifiers::default(), false, &locked_fs)
-            .is_empty(),
+        ctrl.on_key_down(
+            now,
+            "Escape",
+            27,
+            KeyModifiers::default(),
+            false,
+            &locked_fs
+        )
+        .is_empty(),
         "Escape must be blocked when UI Lock is active"
     );
     // Ctrl+U (lock-ui) remains allowed while locked.
@@ -1868,8 +2002,15 @@ fn forensic_audit_input_lock_escape_rebind_and_burst_repeat_regressions() {
         ..Default::default()
     };
     assert!(
-        ctrl.on_key_down(now, "Escape", 27, KeyModifiers::default(), false, &prevent_fs)
-            .is_empty(),
+        ctrl.on_key_down(
+            now,
+            "Escape",
+            27,
+            KeyModifiers::default(),
+            false,
+            &prevent_fs
+        )
+        .is_empty(),
         "prevent_exit_fullscreen must prevent Escape from exiting fullscreen"
     );
     let prevent_fs_modal = InputContext {
@@ -1899,12 +2040,26 @@ fn forensic_audit_input_lock_escape_rebind_and_burst_repeat_regressions() {
     };
     assert!(
         rebound_ctrl
-            .on_key_down(now, "Escape", 27, KeyModifiers::default(), false, &unlocked_fs)
+            .on_key_down(
+                now,
+                "Escape",
+                27,
+                KeyModifiers::default(),
+                false,
+                &unlocked_fs
+            )
             .is_empty(),
         "hardcoded Escape must not exit fullscreen after rebinding exit-fullscreen to KeyQ"
     );
     assert_eq!(
-        rebound_ctrl.on_key_down(now, "KeyQ", 81, KeyModifiers::default(), false, &unlocked_fs),
+        rebound_ctrl.on_key_down(
+            now,
+            "KeyQ",
+            81,
+            KeyModifiers::default(),
+            false,
+            &unlocked_fs
+        ),
         vec![InputAction::ExitFullscreen]
     );
 
@@ -1917,8 +2072,7 @@ fn forensic_audit_input_lock_escape_rebind_and_burst_repeat_regressions() {
     let start = ctrl.on_key_down(now, "KeyS", 83, KeyModifiers::default(), true, &playing_ctx);
     assert_eq!(start, vec![InputAction::StartBurstCapture]);
     assert!(ctrl.is_burst_active());
-    let (tick_actions, _, _) =
-        ctrl.tick(now + Duration::from_millis(300), &playing_ctx);
+    let (tick_actions, _, _) = ctrl.tick(now + Duration::from_millis(300), &playing_ctx);
     assert_eq!(tick_actions, vec![InputAction::BurstTickCapture]);
 }
 
@@ -2028,7 +2182,10 @@ fn forensic_audit_media_bridge_resilience_and_parity_regressions() {
         duration: 4.2,
     })));
     assert!((bridge.ui.clip_stop_elapsed_secs - 0.35).abs() < 1e-4);
-    assert_eq!(bridge.startup_diagnostics()["mpvReady"], serde_json::json!(false));
+    assert_eq!(
+        bridge.startup_diagnostics()["mpvReady"],
+        serde_json::json!(false)
+    );
 
     // Finding #23: cleanup_temp_files removes both regular paused-frame .jpg files and hybrid-undo-* files.
     let temp_root = dir.join("fake_temp");
@@ -2039,8 +2196,14 @@ fn forensic_audit_media_bridge_resilience_and_parity_regressions() {
     fs::write(&paused_jpg, b"jpg").unwrap();
     fs::write(&legacy_undo, b"undo").unwrap();
     cleanup_temp_files(&temp_root, pid, true);
-    assert!(!paused_jpg.exists(), "regular paused-frame .jpg must be removed");
-    assert!(!legacy_undo.exists(), "legacy hybrid-undo file must be removed");
+    assert!(
+        !paused_jpg.exists(),
+        "regular paused-frame .jpg must be removed"
+    );
+    assert!(
+        !legacy_undo.exists(),
+        "legacy hybrid-undo file must be removed"
+    );
 
     // Finding #33: bounded diagnostic log rotates/trims past MAX_DIAGNOSTIC_LOG_BYTES.
     let log_file = dir.join("bounded.log");
@@ -2262,20 +2425,36 @@ fn screenshot_delete_restore_do_not_wake_hidden_chrome() {
     // Let chrome auto-hide after idle timeout
     let t_hidden = t0 + CHROME_AUTO_HIDE_TIMEOUT + Duration::from_millis(100);
     let (_, _, hide_chrome) = input.tick(t_hidden, &playing_ctx);
-    assert!(hide_chrome, "chrome should be hidden before screenshot actions");
+    assert!(
+        hide_chrome,
+        "chrome should be hidden before screenshot actions"
+    );
 
     // Single screenshot (KeyS)
-    input.on_key_down(t_hidden, "KeyS", 1, KeyModifiers::default(), false, &playing_ctx);
+    input.on_key_down(
+        t_hidden,
+        "KeyS",
+        1,
+        KeyModifiers::default(),
+        false,
+        &playing_ctx,
+    );
     let up = input.on_key_up("KeyS", 1, KeyModifiers::default(), &playing_ctx);
     assert_eq!(up, vec![InputAction::TakeSingleScreenshot]);
-    assert!(input.tick(t_hidden, &playing_ctx).2, "KeyS must not wake chrome");
+    assert!(
+        input.tick(t_hidden, &playing_ctx).2,
+        "KeyS must not wake chrome"
+    );
 
     // PNG screenshot (Shift + KeyS), including leading pure modifier key
     input.on_key_down(
         t_hidden,
         "",
         2,
-        KeyModifiers { shift: true, ..Default::default() },
+        KeyModifiers {
+            shift: true,
+            ..Default::default()
+        },
         false,
         &playing_ctx,
     );
@@ -2283,68 +2462,180 @@ fn screenshot_delete_restore_do_not_wake_hidden_chrome() {
         t_hidden,
         "KeyS",
         3,
-        KeyModifiers { shift: true, ..Default::default() },
+        KeyModifiers {
+            shift: true,
+            ..Default::default()
+        },
         false,
         &playing_ctx,
     );
     assert_eq!(png, vec![InputAction::TakePngScreenshot]);
-    assert!(input.tick(t_hidden, &playing_ctx).2, "Shift+KeyS must not wake chrome");
+    assert!(
+        input.tick(t_hidden, &playing_ctx).2,
+        "Shift+KeyS must not wake chrome"
+    );
 
     // Configured screenshot mouse button (Back / X1 = 3)
     input.on_mouse_button_down(t_hidden, 3, &playing_ctx);
     let mouse_up = input.on_mouse_button_up(3);
     assert_eq!(mouse_up, vec![InputAction::TakeSingleScreenshot]);
-    assert!(input.tick(t_hidden, &playing_ctx).2, "screenshot mouse button must not wake chrome");
+    assert!(
+        input.tick(t_hidden, &playing_ctx).2,
+        "screenshot mouse button must not wake chrome"
+    );
 
     // Delete latest screenshot (KeyD)
-    let del = input.on_key_down(t_hidden, "KeyD", 4, KeyModifiers::default(), false, &playing_ctx);
-    assert_eq!(del, vec![InputAction::ShortcutAction("delete-latest-screenshot".into())]);
-    assert!(input.tick(t_hidden, &playing_ctx).2, "KeyD must not wake chrome");
+    let del = input.on_key_down(
+        t_hidden,
+        "KeyD",
+        4,
+        KeyModifiers::default(),
+        false,
+        &playing_ctx,
+    );
+    assert_eq!(
+        del,
+        vec![InputAction::ShortcutAction(
+            "delete-latest-screenshot".into()
+        )]
+    );
+    assert!(
+        input.tick(t_hidden, &playing_ctx).2,
+        "KeyD must not wake chrome"
+    );
 
     // Restore latest screenshot (KeyZ)
-    let res = input.on_key_down(t_hidden, "KeyZ", 5, KeyModifiers::default(), false, &playing_ctx);
-    assert_eq!(res, vec![InputAction::ShortcutAction("restore-latest-screenshot".into())]);
-    assert!(input.tick(t_hidden, &playing_ctx).2, "KeyZ must not wake chrome");
+    let res = input.on_key_down(
+        t_hidden,
+        "KeyZ",
+        5,
+        KeyModifiers::default(),
+        false,
+        &playing_ctx,
+    );
+    assert_eq!(
+        res,
+        vec![InputAction::ShortcutAction(
+            "restore-latest-screenshot".into()
+        )]
+    );
+    assert!(
+        input.tick(t_hidden, &playing_ctx).2,
+        "KeyZ must not wake chrome"
+    );
 
     // Delete/Restore carousel open + navigation + confirm + close
-    let ctrl_mods = KeyModifiers { ctrl: true, ..Default::default() };
+    let ctrl_mods = KeyModifiers {
+        ctrl: true,
+        ..Default::default()
+    };
     input.on_key_down(t_hidden, "ControlLeft", 6, ctrl_mods, false, &playing_ctx);
     let open_del = input.on_key_down(t_hidden, "KeyD", 7, ctrl_mods, false, &playing_ctx);
-    assert_eq!(open_del, vec![InputAction::ShortcutAction("toggle-screenshot-carousel".into())]);
+    assert_eq!(
+        open_del,
+        vec![InputAction::ShortcutAction(
+            "toggle-screenshot-carousel".into()
+        )]
+    );
     let carousel_ctx = InputContext {
         carousel_open: true,
         ..playing_ctx
     };
-    assert!(input.tick(t_hidden, &carousel_ctx).2, "carousel open must not wake chrome");
+    assert!(
+        input.tick(t_hidden, &carousel_ctx).2,
+        "carousel open must not wake chrome"
+    );
     assert_eq!(
-        input.on_key_down(t_hidden, "ArrowLeft", 8, KeyModifiers::default(), false, &carousel_ctx),
+        input.on_key_down(
+            t_hidden,
+            "ArrowLeft",
+            8,
+            KeyModifiers::default(),
+            false,
+            &carousel_ctx
+        ),
         vec![InputAction::CarouselNavigate(-1)]
     );
-    assert!(input.tick(t_hidden, &carousel_ctx).2, "carousel nav must not wake chrome");
+    assert!(
+        input.tick(t_hidden, &carousel_ctx).2,
+        "carousel nav must not wake chrome"
+    );
     assert_eq!(
-        input.on_key_down(t_hidden, "Enter", 9, KeyModifiers::default(), false, &carousel_ctx),
+        input.on_key_down(
+            t_hidden,
+            "Enter",
+            9,
+            KeyModifiers::default(),
+            false,
+            &carousel_ctx
+        ),
         vec![InputAction::CarouselConfirmAction]
     );
-    assert!(input.tick(t_hidden, &carousel_ctx).2, "carousel confirm must not wake chrome");
+    assert!(
+        input.tick(t_hidden, &carousel_ctx).2,
+        "carousel confirm must not wake chrome"
+    );
 
     // Pause & unpause (Space, KeyK, bare video left-click) must NOT wake hidden chrome
-    let play = input.on_key_down(t_hidden, "Space", 10, KeyModifiers::default(), false, &playing_ctx);
-    assert_eq!(play, vec![InputAction::ShortcutAction("toggle-play".into())]);
+    let play = input.on_key_down(
+        t_hidden,
+        "Space",
+        10,
+        KeyModifiers::default(),
+        false,
+        &playing_ctx,
+    );
+    assert_eq!(
+        play,
+        vec![InputAction::ShortcutAction("toggle-play".into())]
+    );
     let paused_ctx = InputContext {
         is_playing: false,
         ..playing_ctx
     };
-    assert!(input.tick(t_hidden, &paused_ctx).2, "pausing via Space must not wake chrome");
+    assert!(
+        input.tick(t_hidden, &paused_ctx).2,
+        "pausing via Space must not wake chrome"
+    );
 
-    let unplay = input.on_key_down(t_hidden, "KeyK", 11, KeyModifiers::default(), false, &paused_ctx);
-    assert_eq!(unplay, vec![InputAction::ShortcutAction("toggle-play".into())]);
-    assert!(input.tick(t_hidden, &playing_ctx).2, "unpausing via KeyK must not wake chrome");
+    let unplay = input.on_key_down(
+        t_hidden,
+        "KeyK",
+        11,
+        KeyModifiers::default(),
+        false,
+        &paused_ctx,
+    );
+    assert_eq!(
+        unplay,
+        vec![InputAction::ShortcutAction("toggle-play".into())]
+    );
+    assert!(
+        input.tick(t_hidden, &playing_ctx).2,
+        "unpausing via KeyK must not wake chrome"
+    );
 
     input.on_mouse_button_down(t_hidden, 0, &playing_ctx);
-    assert!(input.tick(t_hidden, &paused_ctx).2, "pausing via video click must not wake chrome");
+    assert!(
+        input.tick(t_hidden, &paused_ctx).2,
+        "pausing via video click must not wake chrome"
+    );
 
     // Other shortcuts (e.g. seek forward) should still wake chrome
-    let seek = input.on_key_down(t_hidden, "ArrowRight", 12, KeyModifiers::default(), false, &playing_ctx);
-    assert_eq!(seek, vec![InputAction::ShortcutAction("seek-forward-5".into())]);
-    assert!(!input.tick(t_hidden, &playing_ctx).2, "ArrowRight should still wake chrome");
+    let seek = input.on_key_down(
+        t_hidden,
+        "ArrowRight",
+        12,
+        KeyModifiers::default(),
+        false,
+        &playing_ctx,
+    );
+    assert_eq!(
+        seek,
+        vec![InputAction::ShortcutAction("seek-forward-5".into())]
+    );
+    assert!(
+        !input.tick(t_hidden, &playing_ctx).2,
+        "ArrowRight should still wake chrome"
+    );
 }

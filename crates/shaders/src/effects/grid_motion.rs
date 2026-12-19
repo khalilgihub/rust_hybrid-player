@@ -817,9 +817,10 @@ impl GridMotionEffect {
         let card_pitch = card_w + gap;
         let row_pitch = card_h + gap;
 
-        let active_count = self.photo_uvs.iter().filter(|u| u.is_some()).count();
-        let num_pics = if active_count > 0 {
-            active_count
+        // Configured slots are stable even while images decode or fail; the oracle keeps
+        // `customPictures.length` slots and renders `#111` for unresolved ones.
+        let num_pics = if !self.photo_uvs.is_empty() {
+            self.photo_uvs.len()
         } else {
             (cols as usize).min(7)
         };
@@ -876,9 +877,15 @@ impl GridMotionEffect {
         };
         let angle_rad = (-12.0_f32).to_radians();
         let (sn, cs) = angle_rad.sin_cos();
+        let dpr = if self.instance.dpr.is_finite() && self.instance.dpr > 0.0 {
+            self.instance.dpr
+        } else {
+            1.0
+        };
 
         let uniforms = GridBgUniforms {
-            viewport: [vw, vh, 0.0, 0.0],
+            // z carries DPR so the shader scales CSS shadow/border metrics to physical px.
+            viewport: [vw, vh, dpr, 0.0],
             center_color_scale: [
                 self.config.gradient_color[0],
                 self.config.gradient_color[1],
@@ -888,12 +895,6 @@ impl GridMotionEffect {
             tilt_cos_sin: [cs * scale, sn * scale, 0.0, 0.0],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
-
-        let dpr = if self.instance.dpr.is_finite() && self.instance.dpr > 0.0 {
-            self.instance.dpr
-        } else {
-            1.0
-        };
 
         // Grid geometry matching gridMotion.js:98, 128-163, 259-261
         let container_w = if self.config.miniature {
@@ -907,20 +908,11 @@ impl GridMotionEffect {
         let card_pitch = card_w + gap;
         let row_pitch = card_h + gap;
 
-        let active_photos: Vec<([f32; 4], f32)> = self
-            .photo_uvs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, uv)| {
-                uv.map(|u| {
-                    let aspect = self.photo_aspects.get(i).and_then(|a| *a).unwrap_or(0.0);
-                    (u, aspect)
-                })
-            })
-            .collect();
-        let has_pics = !active_photos.is_empty();
+        // Keep the configured slot universe (`customPictures.length`) even while slots
+        // are still decoding or failed, so the layout never reshuffles mid-load.
+        let has_pics = !self.photo_uvs.is_empty();
         let num_pics = if has_pics {
-            active_photos.len()
+            self.photo_uvs.len()
         } else {
             (cols as usize).min(7)
         };
@@ -960,25 +952,44 @@ impl GridMotionEffect {
             for c in 0..cols {
                 let cx = (c as f32) * card_pitch - half_cols_span + wrapped_x;
                 let is_hovered = self.config.hovered_card == Some((r, c));
-                let hover_zoom = if is_hovered { 1.06 } else { 1.0 };
-                let brightness = if is_hovered { 1.08 } else { 1.0 };
+                let solid = [0.067, 0.067, 0.067, 1.0];
 
                 if has_pics {
-                    let pic_idx = ((c as usize) + (r as usize) * 2) % active_photos.len();
-                    let (atlas_uv, img_aspect) = active_photos[pic_idx];
-                    let solid = [0.067, 0.067, 0.067, 1.0];
-                    instances.push(GridCardInstanceGpu {
-                        rect: [cx, cy, card_w, card_h],
-                        color_0: [0.067, 0.067, 0.067, img_aspect],
-                        color_1: solid,
-                        color_2: solid,
-                        color_3: solid,
-                        atlas_uv,
-                        style: [corner_radius, hover_zoom, brightness, 1.0],
-                    });
+                    let pic_idx = ((c as usize) + (r as usize) * 2) % num_pics.max(1);
+                    if let Some(atlas_uv) = self.photo_uvs.get(pic_idx).copied().flatten() {
+                        // Hover CSS targets only `.grid-motion-item-img`, i.e. loaded photos.
+                        let hover_zoom = if is_hovered { 1.06 } else { 1.0 };
+                        let brightness = if is_hovered { 1.08 } else { 1.0 };
+                        let img_aspect = self
+                            .photo_aspects
+                            .get(pic_idx)
+                            .and_then(|a| *a)
+                            .unwrap_or(0.0);
+                        instances.push(GridCardInstanceGpu {
+                            rect: [cx, cy, card_w, card_h],
+                            color_0: [0.067, 0.067, 0.067, img_aspect],
+                            color_1: solid,
+                            color_2: solid,
+                            color_3: solid,
+                            atlas_uv,
+                            style: [corner_radius, hover_zoom, brightness, 1.0],
+                        });
+                    } else {
+                        // Slot still decoding or failed to load: oracle keeps a #111 card
+                        // in the same position with no label and no hover effect.
+                        instances.push(GridCardInstanceGpu {
+                            rect: [cx, cy, card_w, card_h],
+                            color_0: solid,
+                            color_1: solid,
+                            color_2: solid,
+                            color_3: solid,
+                            atlas_uv: [0.0, 0.0, 0.0, 0.0],
+                            style: [corner_radius, 1.0, 1.0, 0.0],
+                        });
+                    }
                 } else {
-                    // Matches gridMotion.js:208,236: initialNumPics = min(cols, 7), textIdx = (c + r * 3) % initialNumPics
-                    let text_idx = ((c as usize) + (r as usize) * 3) % num_pics.max(1);
+                    // Matches gridMotion.js:236: textIdx = (c + r * 3) % 7
+                    let text_idx = ((c as usize) + (r as usize) * 3) % 7;
                     let grad_idx = text_idx % self.gradients.len();
                     let label_idx = text_idx % self.label_uvs.len();
                     let stops = gradient_4_stops(grad_idx, self.gradients[grad_idx]);
@@ -989,7 +1000,9 @@ impl GridMotionEffect {
                         color_2: stops[2],
                         color_3: stops[3],
                         atlas_uv: self.label_uvs[label_idx],
-                        style: [corner_radius, hover_zoom, brightness, 0.0],
+                        // No-pics gradient cards contain no `.grid-motion-item-img`, so
+                        // the oracle hover zoom/brightness rule never applies.
+                        style: [corner_radius, 1.0, 1.0, 0.0],
                     });
                 }
             }

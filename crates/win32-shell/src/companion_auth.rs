@@ -29,8 +29,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
-    AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow,
-    MDT_EFFECTIVE_DPI,
+    AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_RETURN,
@@ -1056,227 +1055,227 @@ unsafe fn paint_companion_window(hwnd: HWND, data: &CompanionWindowData) {
         let mut bits: *mut c_void = std::ptr::null_mut();
         let mem_dc = CreateCompatibleDC(Some(hdc));
         if !mem_dc.is_invalid() {
-        let dib = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
-        if let Ok(hbmp) = dib {
-            if !bits.is_null() {
-                let src = pixmap.data();
-                let dst = std::slice::from_raw_parts_mut(bits as *mut u8, src.len());
-                // Convert RGBA -> BGRA for GDI 32bpp DIB
-                for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-                    d[0] = s[2];
-                    d[1] = s[1];
-                    d[2] = s[0];
-                    d[3] = s[3];
+            let dib = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
+            if let Ok(hbmp) = dib {
+                if !bits.is_null() {
+                    let src = pixmap.data();
+                    let dst = std::slice::from_raw_parts_mut(bits as *mut u8, src.len());
+                    // Convert RGBA -> BGRA for GDI 32bpp DIB
+                    for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                        d[0] = s[2];
+                        d[1] = s[1];
+                        d[2] = s[0];
+                        d[3] = s[3];
+                    }
                 }
-            }
 
-            let old_bmp = SelectObject(mem_dc, hbmp.into());
-            SetBkMode(mem_dc, TRANSPARENT);
+                let old_bmp = SelectObject(mem_dc, hbmp.into());
+                SetBkMode(mem_dc, TRANSPARENT);
 
-            let layout = companion_layout(state.finishing);
-            // Header text
-            draw_gdi_text(
-                mem_dc,
-                "Sign in to YouTube",
-                DipRect::new(70, 21, 280, 20),
-                dpi,
-                15,
-                600,
-                rgb_colorref(255, 255, 255),
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-            );
-            draw_gdi_text(
-                mem_dc,
-                "Secure authentication via genuine browser",
-                DipRect::new(70, 41, 290, 16),
-                dpi,
-                11,
-                400,
-                rgb_colorref(140, 145, 160),
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-            );
-            draw_gdi_text(
-                mem_dc,
-                "Verified",
-                DipRect::new(layout.verified_pill.x + 22, layout.verified_pill.y, 46, 22),
-                dpi,
-                11,
-                500,
-                rgb_colorref(74, 222, 128),
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-            );
+                let layout = companion_layout(state.finishing);
+                // Header text
+                draw_gdi_text(
+                    mem_dc,
+                    "Sign in to YouTube",
+                    DipRect::new(70, 21, 280, 20),
+                    dpi,
+                    15,
+                    600,
+                    rgb_colorref(255, 255, 255),
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                );
+                draw_gdi_text(
+                    mem_dc,
+                    "Secure authentication via genuine browser",
+                    DipRect::new(70, 41, 290, 16),
+                    dpi,
+                    11,
+                    400,
+                    rgb_colorref(140, 145, 160),
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                );
+                draw_gdi_text(
+                    mem_dc,
+                    "Verified",
+                    DipRect::new(layout.verified_pill.x + 22, layout.verified_pill.y, 46, 22),
+                    dpi,
+                    11,
+                    500,
+                    rgb_colorref(74, 222, 128),
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                );
 
-            // Step 1
-            draw_gdi_text(
-                mem_dc,
-                "Browser Launched",
-                DipRect::new(69, 86, 360, 18),
-                dpi,
-                12,
-                600,
-                rgb_colorref(241, 245, 249),
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-            );
-            draw_gdi_text(
-                mem_dc,
-                &format!(
-                    "A clean, genuine {} window has been opened.",
-                    state.browser_display_name
-                ),
-                DipRect::new(69, 105, 385, 34),
-                dpi,
-                11,
-                400,
-                rgb_colorref(160, 168, 184),
-                DT_LEFT | DT_WORDBREAK,
-            );
+                // Step 1
+                draw_gdi_text(
+                    mem_dc,
+                    "Browser Launched",
+                    DipRect::new(69, 86, 360, 18),
+                    dpi,
+                    12,
+                    600,
+                    rgb_colorref(241, 245, 249),
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                );
+                draw_gdi_text(
+                    mem_dc,
+                    &format!(
+                        "A clean, genuine {} window has been opened.",
+                        state.browser_display_name
+                    ),
+                    DipRect::new(69, 105, 385, 34),
+                    dpi,
+                    11,
+                    400,
+                    rgb_colorref(160, 168, 184),
+                    DT_LEFT | DT_WORDBREAK,
+                );
 
-            // Step 2
-            draw_gdi_text(
-                mem_dc,
-                "2",
-                DipRect::new(37, 150, 20, 20),
-                dpi,
-                10,
-                600,
-                rgb_colorref(147, 197, 253),
-                DT_CENTER | DT_SINGLELINE | DT_VCENTER,
-            );
-            draw_gdi_text(
-                mem_dc,
-                "Account Sign-In",
-                DipRect::new(69, 150, 360, 18),
-                dpi,
-                12,
-                600,
-                rgb_colorref(241, 245, 249),
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-            );
-            let step2_desc = if state.switch_account {
-                "Sign in or switch to your preferred Google / YouTube account in that window."
-            } else {
-                "Sign in to your Google / YouTube account in that window."
-            };
-            draw_gdi_text(
-                mem_dc,
-                step2_desc,
-                DipRect::new(69, 169, 385, 34),
-                dpi,
-                11,
-                400,
-                rgb_colorref(160, 168, 184),
-                DT_LEFT | DT_WORDBREAK,
-            );
-
-            // Step 3
-            draw_gdi_text(
-                mem_dc,
-                "3",
-                DipRect::new(37, 214, 20, 20),
-                dpi,
-                10,
-                600,
-                rgb_colorref(170, 176, 190),
-                DT_CENTER | DT_SINGLELINE | DT_VCENTER,
-            );
-            draw_gdi_text(
-                mem_dc,
-                "Automatic Sync",
-                DipRect::new(69, 214, 360, 18),
-                dpi,
-                12,
-                600,
-                rgb_colorref(241, 245, 249),
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER,
-            );
-            draw_gdi_text(
-                mem_dc,
-                &format!(
-                    "When finished, close the {} window (or click Finish below).",
-                    state.browser_display_name
-                ),
-                DipRect::new(69, 233, 385, 34),
-                dpi,
-                11,
-                400,
-                rgb_colorref(160, 168, 184),
-                DT_LEFT | DT_WORDBREAK,
-            );
-
-            // Status bar text
-            draw_gdi_text(
-                mem_dc,
-                &state.status_text,
-                DipRect::new(
-                    layout.status_box.x + 32,
-                    layout.status_box.y,
-                    layout.status_box.width - 42,
-                    layout.status_box.height,
-                ),
-                dpi,
-                11,
-                500,
-                rgb_colorref(195, 202, 215),
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-            );
-
-            // Buttons
-            draw_gdi_text(
-                mem_dc,
-                "Cancel",
-                layout.cancel_btn,
-                dpi,
-                12,
-                500,
-                if state.hover_cancel {
-                    rgb_colorref(255, 255, 255)
+                // Step 2
+                draw_gdi_text(
+                    mem_dc,
+                    "2",
+                    DipRect::new(37, 150, 20, 20),
+                    dpi,
+                    10,
+                    600,
+                    rgb_colorref(147, 197, 253),
+                    DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+                );
+                draw_gdi_text(
+                    mem_dc,
+                    "Account Sign-In",
+                    DipRect::new(69, 150, 360, 18),
+                    dpi,
+                    12,
+                    600,
+                    rgb_colorref(241, 245, 249),
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                );
+                let step2_desc = if state.switch_account {
+                    "Sign in or switch to your preferred Google / YouTube account in that window."
                 } else {
-                    rgb_colorref(195, 200, 212)
-                },
-                DT_CENTER | DT_SINGLELINE | DT_VCENTER,
-            );
+                    "Sign in to your Google / YouTube account in that window."
+                };
+                draw_gdi_text(
+                    mem_dc,
+                    step2_desc,
+                    DipRect::new(69, 169, 385, 34),
+                    dpi,
+                    11,
+                    400,
+                    rgb_colorref(160, 168, 184),
+                    DT_LEFT | DT_WORDBREAK,
+                );
 
-            let finish_label = if state.finishing {
-                "Syncing..."
-            } else {
-                "Finish & Import"
-            };
-            let finish_text_rect = if state.finishing {
-                DipRect::new(
-                    layout.finish_btn.x + 22,
-                    layout.finish_btn.y,
-                    layout.finish_btn.width - 24,
-                    layout.finish_btn.height,
-                )
-            } else {
-                layout.finish_btn
-            };
-            draw_gdi_text(
-                mem_dc,
-                finish_label,
-                finish_text_rect,
-                dpi,
-                12,
-                600,
-                rgb_colorref(255, 255, 255),
-                DT_CENTER | DT_SINGLELINE | DT_VCENTER,
-            );
+                // Step 3
+                draw_gdi_text(
+                    mem_dc,
+                    "3",
+                    DipRect::new(37, 214, 20, 20),
+                    dpi,
+                    10,
+                    600,
+                    rgb_colorref(170, 176, 190),
+                    DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+                );
+                draw_gdi_text(
+                    mem_dc,
+                    "Automatic Sync",
+                    DipRect::new(69, 214, 360, 18),
+                    dpi,
+                    12,
+                    600,
+                    rgb_colorref(241, 245, 249),
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                );
+                draw_gdi_text(
+                    mem_dc,
+                    &format!(
+                        "When finished, close the {} window (or click Finish below).",
+                        state.browser_display_name
+                    ),
+                    DipRect::new(69, 233, 385, 34),
+                    dpi,
+                    11,
+                    400,
+                    rgb_colorref(160, 168, 184),
+                    DT_LEFT | DT_WORDBREAK,
+                );
 
-            let _ = BitBlt(
-                hdc,
-                0,
-                0,
-                w_px as i32,
-                h_px as i32,
-                Some(mem_dc),
-                0,
-                0,
-                SRCCOPY,
-            );
-            SelectObject(mem_dc, old_bmp);
-            let _ = DeleteObject(hbmp.into());
-        }
-        let _ = DeleteDC(mem_dc);
+                // Status bar text
+                draw_gdi_text(
+                    mem_dc,
+                    &state.status_text,
+                    DipRect::new(
+                        layout.status_box.x + 32,
+                        layout.status_box.y,
+                        layout.status_box.width - 42,
+                        layout.status_box.height,
+                    ),
+                    dpi,
+                    11,
+                    500,
+                    rgb_colorref(195, 202, 215),
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+                );
+
+                // Buttons
+                draw_gdi_text(
+                    mem_dc,
+                    "Cancel",
+                    layout.cancel_btn,
+                    dpi,
+                    12,
+                    500,
+                    if state.hover_cancel {
+                        rgb_colorref(255, 255, 255)
+                    } else {
+                        rgb_colorref(195, 200, 212)
+                    },
+                    DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+                );
+
+                let finish_label = if state.finishing {
+                    "Syncing..."
+                } else {
+                    "Finish & Import"
+                };
+                let finish_text_rect = if state.finishing {
+                    DipRect::new(
+                        layout.finish_btn.x + 22,
+                        layout.finish_btn.y,
+                        layout.finish_btn.width - 24,
+                        layout.finish_btn.height,
+                    )
+                } else {
+                    layout.finish_btn
+                };
+                draw_gdi_text(
+                    mem_dc,
+                    finish_label,
+                    finish_text_rect,
+                    dpi,
+                    12,
+                    600,
+                    rgb_colorref(255, 255, 255),
+                    DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+                );
+
+                let _ = BitBlt(
+                    hdc,
+                    0,
+                    0,
+                    w_px as i32,
+                    h_px as i32,
+                    Some(mem_dc),
+                    0,
+                    0,
+                    SRCCOPY,
+                );
+                SelectObject(mem_dc, old_bmp);
+                let _ = DeleteObject(hbmp.into());
+            }
+            let _ = DeleteDC(mem_dc);
         }
     }
 

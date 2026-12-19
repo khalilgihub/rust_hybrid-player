@@ -16,8 +16,8 @@ use hybrid_ui::primitives::{BreakpointState, HitTarget};
 use hybrid_ui::state::{
     AbLoopState, CarouselMode, DropdownKind, FocusedTextField, ModalId, PlaylistUiState,
     RecordingIndicatorMode, ToastAction, ToastItem, ToastKind, TrackOption, UiState,
-    BG_CONTROLS_CATALOG, HOVER_TOOLTIP_DELAY_SECS, PLAYLIST_ITEM_HEIGHT,
-    PLAYLIST_OVERSCAN_ROWS, PLAYLIST_VIRTUALIZE_THRESHOLD,
+    BG_CONTROLS_CATALOG, HOVER_TOOLTIP_DELAY_SECS, PLAYLIST_ITEM_HEIGHT, PLAYLIST_OVERSCAN_ROWS,
+    PLAYLIST_VIRTUALIZE_THRESHOLD,
 };
 use hybrid_ui::svg_catalog::SvgId;
 use hybrid_ui::tokens::{ChameleonTokens, FontConfig, ThemeTokens, ZIndex};
@@ -278,13 +278,21 @@ fn volume_drag_uses_inset_track_bounds_matching_the_drawn_thumb() {
     let track_left = rect_x + 4.0;
     let track_right = rect_x + rect_w - 4.0;
 
-    assert_eq!(spring.handle_drag(track_left, track_left, track_right, false), 0);
+    assert_eq!(
+        spring.handle_drag(track_left, track_left, track_right, false),
+        0
+    );
     assert_eq!(
         spring.handle_drag(track_right, track_left, track_right, false),
         100
     );
     assert_eq!(
-        spring.handle_drag((track_left + track_right) / 2.0, track_left, track_right, false),
+        spring.handle_drag(
+            (track_left + track_right) / 2.0,
+            track_left,
+            track_right,
+            false
+        ),
         50
     );
 }
@@ -735,10 +743,7 @@ fn golden_parity_welcome_controls_modals_playlist_and_overlays() {
         ..Default::default()
     };
     let ovf = ui.build_frame(&ov);
-    assert!(ovf
-        .text_runs
-        .iter()
-        .any(|t| t.text == "Burst Capturing"));
+    assert!(ovf.text_runs.iter().any(|t| t.text == "Burst Capturing"));
     assert!(ovf
         .text_runs
         .iter()
@@ -808,7 +813,11 @@ fn golden_parity_welcome_controls_modals_playlist_and_overlays() {
     assert!((toast_r.rect.y + toast_r.rect.height - (720.0 - 80.0)).abs() < 1.0);
     assert!(!pbf.svg_quads.iter().any(|q| q.id == "toast-close-7"));
     // Info toast text must be vertically centered inside the 40px pill.
-    let toast_msg = pbf.text_runs.iter().find(|t| t.id == "toast-msg-7").unwrap();
+    let toast_msg = pbf
+        .text_runs
+        .iter()
+        .find(|t| t.id == "toast-msg-7")
+        .unwrap();
     assert!(
         ((toast_msg.rect.y + toast_msg.rect.height * 0.5)
             - (toast_r.rect.y + toast_r.rect.height * 0.5))
@@ -1002,7 +1011,7 @@ fn visual_parity_tasks_1_to_8() {
             .iter()
             .filter(|t| t.id.starts_with("stats-row-key-"))
             .count(),
-        8
+        7
     );
     assert!(ovf
         .text_runs
@@ -1958,7 +1967,11 @@ fn parity_fixes_1_to_7_ui_animations_previews_toasts_notices() {
         .iter()
         .filter(|slot| slot.is_preview)
         .collect();
-    assert_eq!(hovered_previews.len(), 2, "selected + hovered cards mount previews");
+    assert_eq!(
+        hovered_previews.len(),
+        2,
+        "selected + hovered cards mount previews"
+    );
 
     // Close popover: shader preview opacity must attenuate smoothly (< 0.85) instead of staying 1.0.
     s.bg_accordion_open = false;
@@ -2182,7 +2195,11 @@ fn item10_unlock_overlay_activity_hover_and_exact_geometry() {
         ..Default::default()
     };
     s.set_locked_ui(true);
-    assert!(ui.build_frame(&s).svg_quads.iter().all(|q| q.id != "unlock-icon"));
+    assert!(ui
+        .build_frame(&s)
+        .svg_quads
+        .iter()
+        .all(|q| q.id != "unlock-icon"));
 
     s.notify_activity();
     for _ in 0..16 {
@@ -2262,7 +2279,11 @@ fn item31_burst_pts_title_and_digit_flash() {
         .iter()
         .find(|t| t.id == "recording-burst-count-flash")
         .unwrap();
-    assert!(initial_count.color[1] < 0.4, "{initial_count:?} timer={}", s.anim.recording_digit_t);
+    assert!(
+        initial_count.color[1] < 0.4,
+        "{initial_count:?} timer={}",
+        s.anim.recording_digit_t
+    );
     s.step_animations(0.05);
     let flashing = ui.build_frame(&s);
     assert!(
@@ -2925,7 +2946,10 @@ fn screenshot_capture_delete_and_restore_animation_parity_with_electron() {
         .expect("carousel card");
     assert_eq!(car_res_card.glass.border_width, 0.0);
     assert_eq!(car_res_card.glass.outer_ring_width, 2.0);
-    assert_eq!(car_res_card.glass.outer_ring_color, [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 1.0]);
+    assert_eq!(
+        car_res_card.glass.outer_ring_color,
+        [52.0 / 255.0, 211.0 / 255.0, 153.0 / 255.0, 1.0]
+    );
     assert_eq!(car_res_card.glass.opacity, 0.0);
     // When settled at t=1.0, opacity is 1.0 and the green glow is full 0.40.
     car_res_s.anim.screenshot_t = 1.0;
@@ -2980,7 +3004,10 @@ fn screenshot_capture_delete_and_restore_animation_parity_with_electron() {
         .iter()
         .find(|r| r.id == "screenshot-notice")
         .expect("screenshot-notice rect");
-    assert_eq!(not_rect.color, [14.0 / 255.0, 16.0 / 255.0, 22.0 / 255.0, 0.85]);
+    assert_eq!(
+        not_rect.color,
+        [14.0 / 255.0, 16.0 / 255.0, 22.0 / 255.0, 0.85]
+    );
     assert_eq!(not_rect.border_color, [1.0, 1.0, 1.0, 0.16]);
     let not_text = not_frame
         .text_runs
@@ -3044,7 +3071,10 @@ fn screenshot_delete_keyframe_samples_and_subtree_rotation_parity() {
         .find(|g| g.id == "screenshot-preview")
         .expect("screenshot-preview glass");
     assert!(card.glass.rotation_deg.abs() > 0.1, "glass card must tilt");
-    assert!(card.glass.fill_color_0[0] > 18.0 / 255.0, "glass must brighten");
+    assert!(
+        card.glass.fill_color_0[0] > 18.0 / 255.0,
+        "glass must brighten"
+    );
     let img = mid
         .image_slots
         .iter()
@@ -3074,14 +3104,20 @@ fn screenshot_delete_keyframe_samples_and_subtree_rotation_parity() {
     };
     carousel.anim.screenshot_t = 1.0;
     let cframe = ui.build_frame(&carousel);
-    assert!(!cframe
-        .solid_rects
-        .iter()
-        .any(|r| r.id.starts_with("carousel-confirm")), "Electron carousel has no confirm pill");
-    assert!(!cframe
-        .text_runs
-        .iter()
-        .any(|t| t.id.starts_with("carousel-confirm")), "Electron carousel has no confirm label");
+    assert!(
+        !cframe
+            .solid_rects
+            .iter()
+            .any(|r| r.id.starts_with("carousel-confirm")),
+        "Electron carousel has no confirm pill"
+    );
+    assert!(
+        !cframe
+            .text_runs
+            .iter()
+            .any(|t| t.id.starts_with("carousel-confirm")),
+        "Electron carousel has no confirm label"
+    );
 }
 
 /// Guards the CSS-equivalent animations wired from the previously dormant keyframes.
@@ -3100,7 +3136,11 @@ fn dormant_keyframes_are_now_driven_in_the_renderer() {
     };
     s.anim.recording_pill_t = 0.3;
     let f = ui.build_frame(&s);
-    let pill = f.glass_panels.iter().find(|g| g.id == "recording-burst-pill").unwrap();
+    let pill = f
+        .glass_panels
+        .iter()
+        .find(|g| g.id == "recording-burst-pill")
+        .unwrap();
     assert!(pill.glass.opacity < 1.0, "recording pill must fade in");
 
     // Toast pulse dot (pulseToastDot).
@@ -3116,7 +3156,11 @@ fn dormant_keyframes_are_now_driven_in_the_renderer() {
     ));
     tstate.anim.elapsed_secs = 1.0; // 50% of the 2s pulse
     let tf = ui.build_frame(&tstate);
-    let dot = tf.solid_rects.iter().find(|r| r.id.starts_with("toast-pulse-dot")).unwrap();
+    let dot = tf
+        .solid_rects
+        .iter()
+        .find(|r| r.id.starts_with("toast-pulse-dot"))
+        .unwrap();
     assert!(dot.color[3] < 1.0, "toast pulse dot must pulse");
 
     // Welcome entrance (welcomeTitlebarIn / welcomeControlIn).
@@ -3190,7 +3234,8 @@ fn forensic_audit_visual_and_token_regressions() {
         .find(|g| g.id == "progress-hover-thumb")
         .expect("progress-hover-thumb glass panel");
     assert!(
-        hover_glass.z_index > ZIndex::TOP_RIGHT_VOLUME_OSD && hover_glass.z_index < ZIndex::TITLEBAR,
+        hover_glass.z_index > ZIndex::TOP_RIGHT_VOLUME_OSD
+            && hover_glass.z_index < ZIndex::TITLEBAR,
         "progress-hover-thumb z={} must exceed overlays (60) and stay under titlebar (1400)",
         hover_glass.z_index
     );
@@ -3212,7 +3257,11 @@ fn forensic_audit_visual_and_token_regressions() {
         .filter(|r| r.id.starts_with("bg-card-frame-"))
         .map(|r| r.rect)
         .collect();
-    assert_eq!(card_rects.len(), 5, "all 5 accordion cards must render at <= 640px");
+    assert_eq!(
+        card_rects.len(),
+        5,
+        "all 5 accordion cards must render at <= 640px"
+    );
     for w in card_rects.windows(2) {
         assert!(
             (w[0].x - w[1].x).abs() < 1.5,
@@ -3301,14 +3350,20 @@ fn audit_c2_c5_ui_focus_quality_button_scroll_dropdown_and_settings_parity() {
         .iter()
         .find(|r| r.id == "dropdown-menu-bg")
         .expect("dropdown-menu-bg");
-    assert_eq!(menu_bg.z_index, ZIndex::CONTROLS_WRAPPER + ZIndex::QUALITY_DROPDOWN);
+    assert_eq!(
+        menu_bg.z_index,
+        ZIndex::CONTROLS_WRAPPER + ZIndex::QUALITY_DROPDOWN
+    );
     assert!(
         menu_bg.rect.height <= 240.0 + 0.1,
         "dropdown max height must be 240px, got {}",
         menu_bg.rect.height
     );
     assert!(
-        dd_frame.solid_rects.iter().any(|r| r.id == "dropdown-scroll-thumb"),
+        dd_frame
+            .solid_rects
+            .iter()
+            .any(|r| r.id == "dropdown-scroll-thumb"),
         "overflowing dropdown must render scroll thumb"
     );
     let foc_opt = dd_frame
@@ -3316,7 +3371,10 @@ fn audit_c2_c5_ui_focus_quality_button_scroll_dropdown_and_settings_parity() {
         .iter()
         .find(|r| r.id == "dropdown-opt-bg-1")
         .expect("focused unselected dropdown option must render visible highlight");
-    assert!(foc_opt.border_width >= 1.0, "focused dropdown option must have visible border");
+    assert!(
+        foc_opt.border_width >= 1.0,
+        "focused dropdown option must have visible border"
+    );
 
     // C5-02: Settings YouTube hint updates for signed-in state, busy disabled buttons, and POT badge
     let mut sett = UiState {
@@ -3325,6 +3383,7 @@ fn audit_c2_c5_ui_focus_quality_button_scroll_dropdown_and_settings_parity() {
         settings_scroll_y: 1200.0,
         youtube_signed_in: true,
         youtube_pot_active: true,
+        youtube_extras_enabled: true,
         ytdlp_checking: true,
         ytdlp_update_available: true,
         ytdlp_updating: true,
@@ -3355,7 +3414,8 @@ fn audit_c2_c5_ui_focus_quality_button_scroll_dropdown_and_settings_parity() {
         !sett_frame
             .hit_regions
             .iter()
-            .any(|r| r.target == HitTarget::YtdlpCheckUpdate || r.target == HitTarget::YtdlpPerformUpdate),
+            .any(|r| r.target == HitTarget::YtdlpCheckUpdate
+                || r.target == HitTarget::YtdlpPerformUpdate),
         "busy check/update buttons must not emit clickable HitTargets"
     );
 }
@@ -3406,35 +3466,36 @@ fn audit_fixes_ux_c2_c3_quality_active_stats_hwdec_and_settings_yt_busy_feedback
         "btnYoutubeQuality label color must switch to accent when DropdownKind::YoutubeQuality is open"
     );
 
-    // UX-C3: stats_overlay includes HWDec & YouTube quality rows with scaled height
+    // UX-C3 / L19: stats_overlay matches the oracle's 7 telemetry rows (no HWDec / YT Quality)
     s_closed.active_dropdown = None;
     s_closed.stats_overlay.visible = true;
     s_closed.stats_overlay.hwdec = "d3d11va-zero-copy".to_string();
     let stats_frame = ui.build_frame(&s_closed);
-    assert!(stats_frame
-        .text_runs
-        .iter()
-        .any(|t| t.text == "HWDec:"));
-    assert!(stats_frame
+    assert!(!stats_frame.text_runs.iter().any(|t| t.text == "HWDec:"));
+    assert!(!stats_frame
         .text_runs
         .iter()
         .any(|t| t.text == "d3d11va-zero-copy"));
-    assert!(stats_frame
+    assert!(!stats_frame
         .text_runs
         .iter()
         .any(|t| t.text == "YT Quality:"));
-    assert!(stats_frame
-        .text_runs
-        .iter()
-        .any(|t| t.id.starts_with("stats-row-val-") && t.text == "1080p"));
+    assert_eq!(
+        stats_frame
+            .text_runs
+            .iter()
+            .filter(|t| t.id.starts_with("stats-row-key-"))
+            .count(),
+        7
+    );
     let stats_bg = stats_frame
         .solid_rects
         .iter()
         .find(|r| r.id == "stats-overlay-bg")
         .expect("stats-overlay-bg");
     assert!(
-        stats_bg.rect.height >= 230.0,
-        "stats overlay height must accommodate 9 rows cleanly, got {}",
+        stats_bg.rect.height >= 186.0,
+        "stats overlay height must accommodate 7 rows cleanly, got {}",
         stats_bg.rect.height
     );
 
@@ -3444,6 +3505,7 @@ fn audit_fixes_ux_c2_c3_quality_active_stats_hwdec_and_settings_yt_busy_feedback
         viewport_h: 720.0,
         settings_scroll_y: 1200.0,
         youtube_signed_in: false,
+        youtube_extras_enabled: true,
         youtube_auth_in_flight: true,
         youtube_import_in_flight: true,
         ..Default::default()
@@ -3460,10 +3522,10 @@ fn audit_fixes_ux_c2_c3_quality_active_stats_hwdec_and_settings_yt_busy_feedback
         .iter()
         .any(|t| t.id == "yt-import-browser-btn-lbl" && t.text == "Importing..."));
     assert!(
-        !busy_frame
-            .hit_regions
-            .iter()
-            .any(|r| matches!(r.target, HitTarget::YoutubeSignIn | HitTarget::YoutubeImportBrowserCookies)),
+        !busy_frame.hit_regions.iter().any(|r| matches!(
+            r.target,
+            HitTarget::YoutubeSignIn | HitTarget::YoutubeImportBrowserCookies
+        )),
         "busy YouTube sign-in / browser-import buttons must not emit clickable HitTargets"
     );
 
@@ -3508,7 +3570,10 @@ fn audit_ui_regressions_a00_through_a14() {
         ..Default::default()
     };
     let ltf = ui.build_frame(&lt);
-    assert!(ltf.solid_rects.iter().any(|r| r.id == "titlebar-light-strip"));
+    assert!(ltf
+        .solid_rects
+        .iter()
+        .any(|r| r.id == "titlebar-light-strip"));
 
     // A-02: Light theme SeekIndicator, BurstActive, Saved pills use dark obsidian glass
     lt.welcome_active = false;
@@ -3530,7 +3595,10 @@ fn audit_ui_regressions_a00_through_a14() {
     assert!(burst_g.glass.fill_color_0[0] < 0.15);
 
     // A-03: Scrolled Settings / BgSettings / Playlist never hijack ModalClose or header
-    for (modal, scroll) in [(ModalId::Settings, 400.0_f32), (ModalId::BgSettings, 220.0_f32)] {
+    for (modal, scroll) in [
+        (ModalId::Settings, 400.0_f32),
+        (ModalId::BgSettings, 220.0_f32),
+    ] {
         let mut ms = UiState {
             viewport_w: 1280.0,
             viewport_h: 500.0,
@@ -3563,8 +3631,14 @@ fn audit_ui_regressions_a00_through_a14() {
     };
     anim_s.anim.welcome_t = 0.4;
     let anim_f = ui.build_frame(&anim_s);
-    assert!(anim_f.hit_regions.iter().any(|h| h.target == HitTarget::OpenFile));
-    assert!(anim_f.hit_regions.iter().any(|h| h.target == HitTarget::TitlebarClose));
+    assert!(anim_f
+        .hit_regions
+        .iter()
+        .any(|h| h.target == HitTarget::OpenFile));
+    assert!(anim_f
+        .hit_regions
+        .iter()
+        .any(|h| h.target == HitTarget::TitlebarClose));
 
     // A-05: #bgAccordionPopover does not overlap BgSettings at 1280x720 with playlist open
     let mut acc_s = UiState {
@@ -3739,7 +3813,9 @@ fn review_regressions_scroll_child_clips_focus_clip_a11y_channels_and_narrow_acc
     eq_s.modal_scroll_y = eq_max;
     let eqf = ui.build_frame(&eq_s);
     assert!(
-        eqf.hit_regions.iter().any(|h| h.target == HitTarget::EqReset),
+        eqf.hit_regions
+            .iter()
+            .any(|h| h.target == HitTarget::EqReset),
         "EqReset must be reachable at modal_scroll_max={eq_max}"
     );
 
@@ -4005,4 +4081,71 @@ fn bg_settings_slider_uses_theme_accent_fill_and_white_thumb_border() {
         (thumb.border_width - 2.0).abs() < 1e-3 && thumb.border_color == [1.0, 1.0, 1.0, 1.0],
         "bg-settings range thumb must have 2px white border matching settings.css:1220"
     );
+}
+
+#[test]
+fn mini_player_overlay_renders_pip_controls_and_hides_when_idle() {
+    let ui = HybridUi::new();
+    let mut s = UiState {
+        viewport_w: 480.0,
+        viewport_h: 270.0,
+        welcome_active: false,
+        mini_player: true,
+        playing: false,
+        current_secs: 1731.0,
+        duration_secs: 2794.0,
+        window_title: "Episode 02 — Hybrid Player".into(),
+        ..Default::default()
+    };
+    let f = ui.build_frame(&s);
+    for target in [
+        HitTarget::TitlebarDrag,
+        HitTarget::TitlebarMinimize,
+        HitTarget::MiniPlayerToggle,
+        HitTarget::TitlebarClose,
+        HitTarget::MiniPlayerRewind10,
+        HitTarget::PlayPause,
+        HitTarget::MiniPlayerForward10,
+        HitTarget::ProgressSeek,
+        HitTarget::MuteToggle,
+        HitTarget::SubtitlesButton,
+    ] {
+        assert!(
+            f.hit_regions.iter().any(|h| h.target == target),
+            "mini-player overlay must include {:?}",
+            target
+        );
+    }
+    assert!(f
+        .text_runs
+        .iter()
+        .any(|t| t.id == "pip-time-text" && t.text == "28:51 / 46:34"));
+    assert!(!f.solid_rects.iter().any(|r| r.id == "pip-top-scrim" || r.id == "pip-bottom-scrim"));
+
+    // Skip indicator notification must be suppressed in mini-player mode
+    s.skip_indicator.visible = true;
+    s.skip_indicator.accumulated_secs = 10;
+    let skip_f = ui.build_frame(&s);
+    assert!(!skip_f.text_runs.iter().any(|t| t.id == "skip-indicator-text"));
+
+    // Clicking Subtitles in mini-player shows a selectable track dropdown
+    s.subtitle_tracks = vec![hybrid_ui::state::TrackOption {
+        id: 1,
+        label: "English [ASS]".into(),
+        lang: "en".into(),
+        selected: true,
+        external: false,
+    }];
+    s.active_dropdown = Some(DropdownKind::MiniPlayerSubtitles);
+    let sub_f = ui.build_frame(&s);
+    assert!(sub_f.text_runs.iter().any(|t| t.text == "Off"));
+    assert!(sub_f.text_runs.iter().any(|t| t.text == "English [ASS]"));
+    s.active_dropdown = None;
+
+    // Auto-hidden state should clear PiP overlay controls completely
+    s.auto_hide_controls = true;
+    s.anim.controls_t = 0.0;
+    let hidden_f = ui.build_frame(&s);
+    assert!(!hidden_f.hit_regions.iter().any(|h| h.target == HitTarget::PlayPause));
+    assert!(!hidden_f.text_runs.iter().any(|t| t.id == "pip-time-text"));
 }

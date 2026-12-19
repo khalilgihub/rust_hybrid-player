@@ -133,7 +133,8 @@ fn live_mixed_dpi_wm_dpichanged_updates_winit_scale_factor() {
             let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
             let hwnd = extract_hwnd_from_winit(&window).expect("hwnd");
             let _ = apply_null_brush(hwnd);
-            let subclass = WindowSubclass::install(hwnd, ThemeMode::Dark).expect("install subclass");
+            let subclass =
+                WindowSubclass::install(hwnd, ThemeMode::Dark).expect("install subclass");
             let proxy = self.proxy.clone();
             subclass.set_event_callback(move |ev| {
                 let _ = proxy.send_event(ev);
@@ -432,7 +433,8 @@ async fn live_dx_bridge_recreate_recovery_and_fast_resize() {
         let _ = tokio::time::timeout(Duration::from_millis(30), frame_notify.notified()).await;
     }
     let recover_elapsed = recreate_start.elapsed();
-    let recovered = recovered_frame.expect("DxBridge did not recover non-black frames after request_recreate()");
+    let recovered = recovered_frame
+        .expect("DxBridge did not recover non-black frames after request_recreate()");
     println!(
         "[live-dx] request_recreate() recovered gen={} ({}x{}) in {:?}",
         recovered.generation, recovered.width, recovered.height, recover_elapsed

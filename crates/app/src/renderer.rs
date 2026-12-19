@@ -18,8 +18,8 @@ use hybrid_ui::fonts::{FontRole, TextEngine};
 use hybrid_ui::icons::{SvgRasterizer, SvgVariant};
 use hybrid_ui::primitives::{CursorHint, HitTarget, RectPx, TextAlign, UiFrameOutput, UiTextRun};
 use hybrid_ui::state::{
-    BgControlInputType, CarouselMode, DropdownKind, ModalId, RecordingIndicatorMode, ToastItem, ToastKind,
-    UiState, WindowMaximizeState, BG_CONTROLS_CATALOG, PLAYLIST_ITEM_HEIGHT,
+    BgControlInputType, CarouselMode, DropdownKind, ModalId, RecordingIndicatorMode, ToastItem,
+    ToastKind, UiState, WindowMaximizeState, BG_CONTROLS_CATALOG, PLAYLIST_ITEM_HEIGHT,
 };
 use hybrid_ui::svg_catalog::SvgId;
 use hybrid_ui::tokens::ZIndex;
@@ -42,9 +42,8 @@ use crate::input::{
     InputController, KeyModifiers,
 };
 use crate::media_bridge::{FocusedTextField, MediaBridge};
-use crate::network_monitor::{
-    has_online_network_adapter, spawn_network_change_listener_with_wake,
-};
+use crate::network_monitor::{has_online_network_adapter, spawn_network_change_listener_with_wake};
+use crate::perf_probe;
 
 #[inline]
 fn rect_arr(r: RectPx) -> [f32; 4] {
@@ -81,6 +80,7 @@ struct TextCacheKey {
     box_h_px: u32,
     align_id: u8,
     allow_wrap: bool,
+    italic: bool,
     brand_font: bool,
 }
 
@@ -220,7 +220,8 @@ impl UiGpuBridge {
                 0.14
             };
             preview_bundle.faulty.config.glitch_amount = ui_state.faulty_cfg.glitch_amount;
-            preview_bundle.faulty.config.scanline_intensity = ui_state.faulty_cfg.scanline_intensity;
+            preview_bundle.faulty.config.scanline_intensity =
+                ui_state.faulty_cfg.scanline_intensity;
             preview_bundle.faulty.config.flicker_amount = ui_state.faulty_cfg.flicker_amount;
             preview_bundle.faulty.config.chromatic_aberration =
                 ui_state.faulty_cfg.chromatic_aberration;
@@ -582,6 +583,7 @@ impl UiGpuBridge {
             box_h_px,
             align_id,
             allow_wrap: run.allow_wrap,
+            italic: run.italic,
             brand_font: ui_state.font_config.brand_font_enabled,
         };
 
@@ -606,7 +608,7 @@ impl UiGpuBridge {
         } else {
             None
         };
-        let metrics = self.text_engine.measure_with_options(
+        let metrics = self.text_engine.measure_with_options_styled(
             &run.text,
             font_px,
             line_px,
@@ -616,8 +618,9 @@ impl UiGpuBridge {
             ui_state.font_config,
             letter_spacing_scaled,
             run.allow_wrap,
+            run.italic,
         );
-        let glyphs = self.text_engine.rasterize_with_options(
+        let glyphs = self.text_engine.rasterize_with_options_styled(
             &run.text,
             font_px,
             line_px,
@@ -628,10 +631,12 @@ impl UiGpuBridge {
             ui_state.font_config,
             letter_spacing_scaled,
             run.allow_wrap,
+            run.italic,
         );
 
         if glyphs.is_empty() {
-            self.text_textures.insert(key, (None, self.cache_frame_tick));
+            self.text_textures
+                .insert(key, (None, self.cache_frame_tick));
             return None;
         }
 
@@ -1048,8 +1053,15 @@ pub fn render_headless_snapshot(opts: &HeadlessSnapshotOptions) -> Result<(), St
         ui_state.welcome_active = false;
         ui_state.active_dropdown = Some(DropdownKind::YoutubeQuality);
         ui_state.youtube_quality_options = vec![
-            "auto".into(), "audio".into(), "1440".into(), "1080".into(),
-            "720".into(), "480".into(), "360".into(), "240".into(), "144".into(),
+            "auto".into(),
+            "audio".into(),
+            "1440".into(),
+            "1080".into(),
+            "720".into(),
+            "480".into(),
+            "360".into(),
+            "240".into(),
+            "144".into(),
         ];
         ui_state.youtube_quality_label = "auto".into();
         ui_state.anim.dropdown_t = 1.0;
@@ -1260,10 +1272,7 @@ fn negotiate_surface_color_config(
     adapter_info: &wgpu::AdapterInfo,
     hdr_info: &wgpu::DisplayHdrInfo,
 ) -> SurfaceHdrNegotiation {
-    let display_hdr_active = hdr_info
-        .coarse
-        .and_then(|c| c.high_dynamic_range)
-        == Some(true);
+    let display_hdr_active = hdr_info.coarse.and_then(|c| c.high_dynamic_range) == Some(true);
     let sdr_white_nits = hdr_info
         .luminance
         .and_then(|l| l.sdr_white_nits)
@@ -1304,8 +1313,7 @@ fn negotiate_surface_color_config(
         }
     }
 
-    let prefer_10bit_sdr =
-        is_dx12_hw && caps.formats.contains(&wgpu::TextureFormat::Rgb10a2Unorm);
+    let prefer_10bit_sdr = is_dx12_hw && caps.formats.contains(&wgpu::TextureFormat::Rgb10a2Unorm);
     let format = if prefer_10bit_sdr {
         wgpu::TextureFormat::Rgb10a2Unorm
     } else {
@@ -1328,15 +1336,14 @@ fn negotiate_surface_color_config(
 fn sync_mpv_hdr_options(
     mpv: &hybrid_mpv_engine::MpvClient,
     neg: SurfaceHdrNegotiation,
-    effective_10bit: bool,
+    _effective_10bit: bool,
 ) {
-    let depth = if effective_10bit { "10" } else { "8" };
-    let _ = mpv.set_property_string("dither-depth", depth);
+    // Keep tone-mapping/dithering at mpv defaults to match the Electron oracle; only
+    // target primaries/transfer/peak are set for the negotiated HDR surface.
     match neg.output_mode {
         OutputColorMode::Hdr10Pq => {
             let _ = mpv.set_property_string("target-prim", "bt.2020");
             let _ = mpv.set_property_string("target-trc", "pq");
-            let _ = mpv.set_property_string("tone-mapping", "auto");
             if let Some(peak) = neg.peak_nits {
                 let _ = mpv.set_property_string("target-peak", &format!("{}", peak.round() as u32));
             }
@@ -1344,12 +1351,10 @@ fn sync_mpv_hdr_options(
         OutputColorMode::ScRgbLinear => {
             let _ = mpv.set_property_string("target-prim", "bt.709");
             let _ = mpv.set_property_string("target-trc", "linear");
-            let _ = mpv.set_property_string("tone-mapping", "auto");
         }
         OutputColorMode::Sdr => {
             let _ = mpv.set_property_string("target-prim", "auto");
             let _ = mpv.set_property_string("target-trc", "auto");
-            let _ = mpv.set_property_string("tone-mapping", "bt.2446a");
         }
     }
 }
@@ -1465,6 +1470,7 @@ struct DesktopApp {
     mouse_down: bool,
     active_slider_drag: Option<(HitTarget, RectPx)>,
     last_left_release: Option<(Instant, (f32, f32))>,
+    last_mini_drag_press: Option<(Instant, (f32, f32))>,
     pending_video_click: Option<Instant>,
     pending_drop_paths: Vec<PathBuf>,
     drop_flush_at: Option<Instant>,
@@ -1512,6 +1518,7 @@ impl DesktopApp {
             has_active_media: !self.bridge.ui.welcome_active || self.bridge.current_file.is_some(),
             is_playing: self.bridge.ui.playing,
             is_fullscreen: is_fs,
+            mini_player: self.bridge.ui.mini_player,
             prevent_exit_fullscreen: self.bridge.prevent_exit_fullscreen,
             is_locked: self.bridge.ui.locked,
             modal_open: self.bridge.ui.active_modal.is_some(),
@@ -1539,17 +1546,65 @@ impl DesktopApp {
         }
     }
 
+    fn clear_mini_player_overlays(&mut self, entering: bool) {
+        self.bridge.ui.active_dropdown = None;
+        self.bridge.ui.dropdown_scroll_y = 0.0;
+        self.last_mini_drag_press = None;
+        if entering {
+            if self.bridge.ui.playlist.open {
+                self.bridge.toggle_playlist();
+            }
+            self.bridge.ui.active_color_picker = None;
+            self.bridge.ui.bg_accordion_open = false;
+            self.bridge.ui.carousel_mode = CarouselMode::Hidden;
+            if self.bridge.ui.active_modal.is_some() {
+                self.bridge.ui.close_modals();
+            }
+            self.bridge.focused_input = None;
+        }
+    }
+
+    fn set_mini_player(&mut self, enabled: bool) {
+        if enabled && self.bridge.ui.welcome_active {
+            return;
+        }
+        self.clear_mini_player_overlays(enabled);
+        if let Some(st) = &self.state {
+            let _ = st.subclass.set_mini_player(enabled);
+        }
+        self.bridge.ui.mini_player = enabled;
+        self.sync_window_maximize_state();
+        self.ui_dirty = true;
+    }
+
+    fn exit_mini_player_to_fullscreen(&mut self) {
+        self.clear_mini_player_overlays(false);
+        if let Some(st) = &self.state {
+            let _ = st.subclass.exit_mini_player_to_fullscreen();
+        }
+        self.bridge.ui.mini_player = false;
+        self.sync_window_maximize_state();
+        self.ui_dirty = true;
+    }
+
     fn dispatch_input_actions(&mut self, actions: Vec<InputAction>, event_loop: &ActiveEventLoop) {
         for action in actions {
             match action {
                 InputAction::ShortcutAction(id) => match id.as_str() {
+                    "toggle-mini-player" => {
+                        self.set_mini_player(!self.bridge.ui.mini_player);
+                    }
                     "toggle-fullscreen" => {
-                        if let Some(st) = &self.state {
-                            let next = !st.subclass.is_fullscreen();
-                            let _ = st.subclass.set_fullscreen(next);
+                        if self.bridge.ui.mini_player {
+                            self.exit_mini_player_to_fullscreen();
+                        } else {
+                            if let Some(st) = &self.state {
+                                let next = !st.subclass.is_fullscreen();
+                                let _ = st.subclass.set_fullscreen(next);
+                            }
+                            self.sync_window_maximize_state();
+                            self.ui_dirty = true;
                         }
-                        self.sync_window_maximize_state();
-                        self.ui_dirty = true;
                     }
                     "exit-fullscreen" => {
                         if let Some(st) = &self.state {
@@ -1591,8 +1646,11 @@ impl DesktopApp {
                     self.bridge.focused_input = None;
                 }
                 InputAction::TogglePlaylistDrawer => self.bridge.toggle_playlist(),
+                InputAction::ExitMiniPlayer => self.set_mini_player(false),
                 InputAction::ExitFullscreen => {
-                    if let Some(st) = &self.state {
+                    if self.bridge.ui.mini_player {
+                        self.set_mini_player(false);
+                    } else if let Some(st) = &self.state {
                         if st.subclass.is_fullscreen() {
                             log_fullscreen_event(
                                 "exit",
@@ -1638,18 +1696,42 @@ impl DesktopApp {
                 self.bridge.shutdown_for_exit();
                 event_loop.exit();
             }
+            HitTarget::MiniPlayerToggle => {
+                self.set_mini_player(!self.bridge.ui.mini_player);
+            }
+            HitTarget::MiniPlayerRewind10 => {
+                self.bridge.seek_relative(-10.0);
+                self.ui_dirty = true;
+            }
+            HitTarget::MiniPlayerForward10 => {
+                self.bridge.seek_relative(10.0);
+                self.ui_dirty = true;
+            }
+            HitTarget::SubtitlesButton if self.bridge.ui.mini_player => {
+                self.bridge.toggle_dropdown(DropdownKind::MiniPlayerSubtitles);
+                self.ui_dirty = true;
+            }
             HitTarget::FullscreenToggle => {
-                if let Some(st) = &self.state {
-                    let next = !st.subclass.is_fullscreen();
+                if self.bridge.ui.mini_player {
                     log_fullscreen_event(
                         "toggle",
-                        &format!("target_fullscreen={next}"),
+                        "target_fullscreen=true (from_mini_player)",
                         &self.bridge.user_data_dir,
                     );
-                    let _ = st.subclass.set_fullscreen(next);
+                    self.exit_mini_player_to_fullscreen();
+                } else {
+                    if let Some(st) = &self.state {
+                        let next = !st.subclass.is_fullscreen();
+                        log_fullscreen_event(
+                            "toggle",
+                            &format!("target_fullscreen={next}"),
+                            &self.bridge.user_data_dir,
+                        );
+                        let _ = st.subclass.set_fullscreen(next);
+                    }
+                    self.sync_window_maximize_state();
+                    self.ui_dirty = true;
                 }
-                self.sync_window_maximize_state();
-                self.ui_dirty = true;
             }
             other => {
                 if let (Some(r), Some((px, py))) = (rect, pointer_dip) {
@@ -1702,15 +1784,20 @@ impl DesktopApp {
     }
 
     fn render_frame(&mut self) {
+        perf_probe::note_ui_frame();
+        let rf_started = Instant::now();
         self.sync_window_maximize_state();
+        if self.bridge.ui.mini_player && self.bridge.ui.welcome_active {
+            self.set_mini_player(false);
+        }
         let Some(st) = &mut self.state else {
             return;
         };
 
         let dpr = st.window.scale_factor() as f32;
         let size = st.window.inner_size();
-        self.bridge.ui.viewport_w = (size.width as f32 / dpr).max(320.0);
-        self.bridge.ui.viewport_h = (size.height as f32 / dpr).max(240.0);
+        self.bridge.ui.viewport_w = (size.width as f32 / dpr).max(240.0);
+        self.bridge.ui.viewport_h = (size.height as f32 / dpr).max(140.0);
         self.bridge.ui.dpr = dpr;
 
         if self.bridge.ui.theme != self.last_shell_theme {
@@ -1756,7 +1843,12 @@ impl DesktopApp {
                 self.bridge.ui.focused_target = Some(first);
             }
         }
-        sync_hit_test_regions(&st.subclass, &frame, self.bridge.ui.viewport_w);
+        sync_hit_test_regions(
+            &st.subclass,
+            &frame,
+            self.bridge.ui.viewport_w,
+            self.bridge.ui.viewport_h,
+        );
 
         let a11y_dpr = dpr as f64;
         st.accesskit
@@ -1909,6 +2001,9 @@ impl DesktopApp {
                                 h,
                                 &rgba,
                             );
+                        } else {
+                            st.gpu_bridge.remove_image(&slot.key);
+                            st.uploaded_image_sources.remove(&slot.key);
                         }
                     }
                 }
@@ -1942,6 +2037,9 @@ impl DesktopApp {
                                 h,
                                 &rgba,
                             );
+                        } else {
+                            st.gpu_bridge.remove_image(&slot.key);
+                            st.uploaded_image_sources.remove(&slot.key);
                         }
                     }
                 }
@@ -1985,6 +2083,9 @@ impl DesktopApp {
                                     h,
                                     &rgba,
                                 );
+                            } else {
+                                st.gpu_bridge.remove_image(&slot.key);
+                                st.uploaded_image_sources.remove(&slot.key);
                             }
                         }
                     }
@@ -2025,6 +2126,7 @@ impl DesktopApp {
             }
         }
 
+        let surf_started = Instant::now();
         let surface_tex = match st.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(tex) => tex,
             wgpu::CurrentSurfaceTexture::Suboptimal(tex) => {
@@ -2052,6 +2154,8 @@ impl DesktopApp {
             }
             _ => return,
         };
+        perf_probe::phase("ui.surface", surf_started, 10_000);
+        let encode_started = Instant::now();
         let target_view = surface_tex
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -2072,8 +2176,8 @@ impl DesktopApp {
 
         if let (Some(dx), Some((vw, vh))) = (&st.dx_bridge, self.bridge.video_dimensions) {
             let max_dim = st.device.limits().max_texture_dimension_2d.clamp(1, 16384);
-            let (tw, th) = hybrid_mpv_engine::clamp_dx_dimensions(vw, vh, max_dim)
-                .unwrap_or((1, 1));
+            let (tw, th) =
+                hybrid_mpv_engine::clamp_dx_dimensions(vw, vh, max_dim).unwrap_or((1, 1));
             if st.last_dx_video_dims != Some((tw, th)) {
                 dx.resize(tw, th);
                 st.last_dx_video_dims = Some((tw, th));
@@ -2082,6 +2186,7 @@ impl DesktopApp {
             st.last_dx_video_dims = None;
         }
 
+        let acquire_started = Instant::now();
         let acquired_video = if !self.bridge.ui.welcome_active
             && !self.bridge.ui.is_audio_only
             && self.bridge.video_dimensions.is_some()
@@ -2095,6 +2200,7 @@ impl DesktopApp {
             }
             None
         };
+        perf_probe::phase("ui.acquire", acquire_started, 5_000);
 
         let main_w = hybrid_ui::layout::compute_main_viewport_width(&self.bridge.ui);
         let vp_w_norm = (main_w / self.bridge.ui.viewport_w.max(1.0)).clamp(0.01, 1.0);
@@ -2140,8 +2246,14 @@ impl DesktopApp {
             dx.stage_wgpu_done_signal(video_frame);
         }
 
+        perf_probe::phase("ui.encode", encode_started, 15_000);
+        let submit_started = Instant::now();
         st.queue.submit(Some(encoder.finish()));
+        perf_probe::phase("ui.submit", submit_started, 8_000);
+        let present_started = Instant::now();
         st.queue.present(surface_tex);
+        perf_probe::phase("ui.present", present_started, 8_000);
+        perf_probe::phase("ui.frame", rf_started, 25_000);
         st.last_frame_output = Some(frame);
         self.ui_dirty = false;
     }
@@ -2157,8 +2269,10 @@ impl DesktopApp {
                 self.bridge.add_companion_subtitles(&subs);
             }
             DroppedFilesPlan::SubtitlesWithoutMedia => {
-                self.bridge
-                    .push_toast(ToastKind::Info, "Open a video first before loading subtitles");
+                self.bridge.push_toast(
+                    ToastKind::Info,
+                    "Open a video first before loading subtitles",
+                );
             }
             DroppedFilesPlan::OpenMedia {
                 media_files,
@@ -2196,7 +2310,6 @@ fn is_network_media_arg(raw: &str) -> bool {
         || lower.starts_with("rtmp://")
         || lower.starts_with("rtmps://")
         || lower.starts_with("srt://")
-        || lower.starts_with("ytdl://")
 }
 
 fn dropdown_meta(kind: DropdownKind, ui: &UiState) -> (HitTarget, usize) {
@@ -2211,11 +2324,17 @@ fn dropdown_meta(kind: DropdownKind, ui: &UiState) -> (HitTarget, usize) {
             let enabled_count = ui
                 .youtube_quality_options
                 .iter()
-                .filter(|q| !q.eq_ignore_ascii_case("loading...") && !q.eq_ignore_ascii_case("loading"))
+                .filter(|q| {
+                    !q.eq_ignore_ascii_case("loading...") && !q.eq_ignore_ascii_case("loading")
+                })
                 .count()
                 .max(2);
             (HitTarget::YoutubeQualityButton, enabled_count)
         }
+        DropdownKind::MiniPlayerSubtitles => (
+            HitTarget::SubtitlesButton,
+            ui.subtitle_tracks.len() + 1,
+        ),
         DropdownKind::BgGridmotionAspectRatio => (
             HitTarget::BgControlInput("bgGridmotionAspectRatio".to_string()),
             5,
@@ -2226,6 +2345,7 @@ fn dropdown_meta(kind: DropdownKind, ui: &UiState) -> (HitTarget, usize) {
 fn dropdown_total_items(kind: DropdownKind, ui: &UiState) -> usize {
     match kind {
         DropdownKind::YoutubeQuality => ui.youtube_quality_options.len().max(2),
+        DropdownKind::MiniPlayerSubtitles => ui.subtitle_tracks.len() + 1,
         _ => dropdown_meta(kind, ui).1,
     }
 }
@@ -2234,7 +2354,7 @@ fn clamp_dropdown_scroll_to_focus(ui: &mut UiState, kind: DropdownKind, focused_
     let total = dropdown_total_items(kind, ui);
     let row_h = 30.0_f32;
     let full_h = 12.0 + (total as f32) * row_h;
-    let menu_h = full_h.min(240.0);
+    let menu_h = full_h.min(240.0).min((ui.viewport_h - 48.0).max(96.0));
     let max_scroll = (full_h - menu_h).max(0.0);
     if max_scroll <= 0.5 {
         ui.dropdown_scroll_y = 0.0;
@@ -2251,7 +2371,10 @@ fn clamp_dropdown_scroll_to_focus(ui: &mut UiState, kind: DropdownKind, focused_
 }
 
 fn log_fullscreen_event(event: &str, details: &str, user_data_dir: &std::path::Path) {
-    if std::env::var("HYBRID_FS_DEBUG").map(|v| v == "1").unwrap_or(false) {
+    if std::env::var("HYBRID_FS_DEBUG")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+    {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -2380,7 +2503,9 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
 
         let (surface, adapter) = match acquire_gpu(wgpu::Backends::DX12, false)
             .or_else(|e1| {
-                eprintln!("[hybrid-app] Hardware DX12 adapter unavailable ({e1}); trying WARP fallback");
+                eprintln!(
+                    "[hybrid-app] Hardware DX12 adapter unavailable ({e1}); trying WARP fallback"
+                );
                 acquire_gpu(wgpu::Backends::DX12, true)
             })
             .or_else(|e2| {
@@ -2388,7 +2513,9 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                 acquire_gpu(wgpu::Backends::all(), false)
             })
             .or_else(|e3| {
-                eprintln!("[hybrid-app] Hardware backends unavailable ({e3}); trying software fallback");
+                eprintln!(
+                    "[hybrid-app] Hardware backends unavailable ({e3}); trying software fallback"
+                );
                 acquire_gpu(wgpu::Backends::all(), true)
             }) {
             Ok(pair) => pair,
@@ -2404,26 +2531,29 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
             }
         };
 
-        let (device, queue) = match self
-            .rt
-            .block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                label: Some("hybrid-app-device"),
-                required_features: wgpu::Features::empty(),
-                required_limits:
-                    wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()),
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-                ..Default::default()
-            })) {
-            Ok(pair) => pair,
-            Err(err) => {
-                show_startup_error_dialog(
-                    "Hybrid Player Graphics Error",
-                    &format!("Failed to initialize GPU device: {err}"),
-                );
-                event_loop.exit();
-                return;
-            }
-        };
+        let (device, queue) =
+            match self
+                .rt
+                .block_on(
+                    adapter.request_device(&wgpu::DeviceDescriptor {
+                        label: Some("hybrid-app-device"),
+                        required_features: wgpu::Features::empty(),
+                        required_limits: wgpu::Limits::downlevel_webgl2_defaults()
+                            .using_resolution(adapter.limits()),
+                        memory_hints: wgpu::MemoryHints::MemoryUsage,
+                        ..Default::default()
+                    }),
+                ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    show_startup_error_dialog(
+                        "Hybrid Player Graphics Error",
+                        &format!("Failed to initialize GPU device: {err}"),
+                    );
+                    event_loop.exit();
+                    return;
+                }
+            };
         let device = Arc::new(device);
         let queue = Arc::new(queue);
 
@@ -2434,6 +2564,9 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
 
         let caps = surface.get_capabilities(&adapter);
         let adapter_info = adapter.get_info();
+        if perf_probe::enabled() {
+            perf_probe::log("gpu.adapter", &format!("{adapter_info:?}"));
+        }
         let hdr_info = surface.display_hdr_info(&adapter);
         let hdr_negotiation = negotiate_surface_color_config(&caps, &adapter_info, &hdr_info);
         let format = hdr_negotiation.format;
@@ -2668,6 +2801,14 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                         st.window.request_redraw();
                     }
                 }
+                ShellWindowEvent::MiniPlayerDoubleClicked => {
+                    if self.bridge.ui.mini_player {
+                        self.set_mini_player(false);
+                        if let Some(st) = &self.state {
+                            st.window.request_redraw();
+                        }
+                    }
+                }
                 ShellWindowEvent::DpiChanged { scale_factor, .. } => {
                     if let Some(st) = &mut self.state {
                         let dpr = scale_factor as f32;
@@ -2701,8 +2842,7 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                         st.window.request_redraw();
                     }
                 }
-                ShellWindowEvent::MaximizedChanged(_)
-                | ShellWindowEvent::BoundsAnimating(_) => {
+                ShellWindowEvent::MaximizedChanged(_) | ShellWindowEvent::BoundsAnimating(_) => {
                     self.sync_window_maximize_state();
                     self.ui_dirty = true;
                     if let Some(st) = &self.state {
@@ -3088,11 +3228,45 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                         });
                     if let Some(region) = hit {
                         self.pending_video_click = None;
-                        if is_slider_target(&region.target) {
+                        if !(self.bridge.ui.mini_player
+                            && self.bridge.ui.active_dropdown.is_none()
+                            && region.target == HitTarget::TitlebarDrag)
+                        {
+                            self.last_mini_drag_press = None;
+                        }
+                        if self.bridge.ui.mini_player
+                            && self.bridge.ui.active_dropdown.is_none()
+                            && region.target == HitTarget::TitlebarDrag
+                        {
+                            let now = Instant::now();
+                            let is_double_click = self
+                                .last_mini_drag_press
+                                .take()
+                                .is_some_and(|(prev_at, (px, py))| {
+                                    now.saturating_duration_since(prev_at)
+                                        <= Duration::from_millis(450)
+                                        && (self.cursor_dip.0 - px).abs() <= 6.0
+                                        && (self.cursor_dip.1 - py).abs() <= 6.0
+                                });
+                            if is_double_click {
+                                self.set_mini_player(false);
+                            } else {
+                                self.last_mini_drag_press = Some((now, self.cursor_dip));
+                                if let Some(st) = &self.state {
+                                    let pos_before = st.window.outer_position().ok();
+                                    let _ = st.window.drag_window();
+                                    if st.window.outer_position().ok() != pos_before {
+                                        self.last_mini_drag_press = None;
+                                    }
+                                }
+                            }
+                            self.mouse_down = false;
+                        } else if is_slider_target(&region.target) {
                             self.active_slider_drag = Some((region.target.clone(), region.rect));
                             if region.target == HitTarget::ProgressSeek {
                                 let rx = if region.rect.width > 0.0 {
-                                    ((self.cursor_dip.0 - region.rect.x) / region.rect.width).clamp(0.0, 1.0)
+                                    ((self.cursor_dip.0 - region.rect.x) / region.rect.width)
+                                        .clamp(0.0, 1.0)
                                 } else {
                                     0.5
                                 };
@@ -3101,7 +3275,9 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                                 self.bridge.ui.hover_thumb_norm = None;
                                 self.bridge.ui.hover_thumb_has_frame = false;
                                 self.bridge.ui.hover_thumb_loading = false;
-                                if !self.bridge.ui.is_live_stream && self.bridge.ui.duration_secs > 0.0 {
+                                if !self.bridge.ui.is_live_stream
+                                    && self.bridge.ui.duration_secs > 0.0
+                                {
                                     self.bridge.seek_normalized(rx as f64);
                                 }
                             } else if region.target == HitTarget::VolumeSlider {
@@ -3124,6 +3300,33 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                                 );
                             }
                         }
+                    } else if self.bridge.ui.mini_player
+                        && self.bridge.ui.active_dropdown.is_none()
+                    {
+                        self.pending_video_click = None;
+                        let now = Instant::now();
+                        let is_double_click = self
+                            .last_mini_drag_press
+                            .take()
+                            .is_some_and(|(prev_at, (px, py))| {
+                                now.saturating_duration_since(prev_at)
+                                    <= Duration::from_millis(450)
+                                    && (self.cursor_dip.0 - px).abs() <= 6.0
+                                    && (self.cursor_dip.1 - py).abs() <= 6.0
+                            });
+                        if is_double_click {
+                            self.set_mini_player(false);
+                        } else {
+                            self.last_mini_drag_press = Some((now, self.cursor_dip));
+                            if let Some(st) = &self.state {
+                                let pos_before = st.window.outer_position().ok();
+                                let _ = st.window.drag_window();
+                                if st.window.outer_position().ok() != pos_before {
+                                    self.last_mini_drag_press = None;
+                                }
+                            }
+                        }
+                        self.mouse_down = false;
                     }
                 } else if button == MouseButton::Left && state == ElementState::Released {
                     if let Some((slider_target, rect)) = self.active_slider_drag.take() {
@@ -3190,18 +3393,38 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                         ) {
                             self.bridge.ui.focused_target = Some(region.target.clone());
                         }
-                        self.last_left_release = None;
-                        if region.target == HitTarget::WelcomeContentSurface {
-                            if self.bridge.ui.playlist.open && !self.bridge.ui.locked {
-                                self.bridge.toggle_playlist();
+                        if self.bridge.ui.mini_player
+                            && region.target == HitTarget::TitlebarDrag
+                        {
+                            let now = Instant::now();
+                            let is_double_click = self
+                                .last_left_release
+                                .take()
+                                .is_some_and(|(prev_at, (px, py))| {
+                                    now.saturating_duration_since(prev_at)
+                                        <= Duration::from_millis(450)
+                                        && (self.cursor_dip.0 - px).abs() <= 6.0
+                                        && (self.cursor_dip.1 - py).abs() <= 6.0
+                                });
+                            if is_double_click {
+                                self.set_mini_player(false);
+                            } else {
+                                self.last_left_release = Some((now, self.cursor_dip));
                             }
                         } else {
-                            self.handle_hit_action(
-                                &region.target,
-                                Some(region.rect),
-                                Some(self.cursor_dip),
-                                event_loop,
-                            );
+                            self.last_left_release = None;
+                            if region.target == HitTarget::WelcomeContentSurface {
+                                if self.bridge.ui.playlist.open && !self.bridge.ui.locked {
+                                    self.bridge.toggle_playlist();
+                                }
+                            } else {
+                                self.handle_hit_action(
+                                    &region.target,
+                                    Some(region.rect),
+                                    Some(self.cursor_dip),
+                                    event_loop,
+                                );
+                            }
                         }
                     } else {
                         self.bridge.set_focused_input(None);
@@ -3218,7 +3441,9 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                                 });
                         if is_double_click {
                             self.pending_video_click = None;
-                            if self.bridge.ui.double_click_fullscreen
+                            if self.bridge.ui.mini_player {
+                                self.set_mini_player(false);
+                            } else if self.bridge.ui.double_click_fullscreen
                                 && !self.bridge.ui.locked
                                 && self.bridge.ui.active_modal.is_none()
                             {
@@ -3463,7 +3688,8 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                                         Some(HitTarget::DropdownOption(i)) => (i + 1) % count,
                                         _ => 0,
                                     };
-                                    self.bridge.ui.focused_target = Some(HitTarget::DropdownOption(cur));
+                                    self.bridge.ui.focused_target =
+                                        Some(HitTarget::DropdownOption(cur));
                                     self.bridge.ui.focus_visible = true;
                                     clamp_dropdown_scroll_to_focus(&mut self.bridge.ui, kind, cur);
                                     self.ui_dirty = true;
@@ -3475,11 +3701,16 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                                 KeyCode::ArrowUp => {
                                     let cur = match self.bridge.ui.focused_target {
                                         Some(HitTarget::DropdownOption(i)) => {
-                                            if i == 0 { count.saturating_sub(1) } else { i - 1 }
+                                            if i == 0 {
+                                                count.saturating_sub(1)
+                                            } else {
+                                                i - 1
+                                            }
                                         }
                                         _ => count.saturating_sub(1),
                                     };
-                                    self.bridge.ui.focused_target = Some(HitTarget::DropdownOption(cur));
+                                    self.bridge.ui.focused_target =
+                                        Some(HitTarget::DropdownOption(cur));
                                     self.bridge.ui.focus_visible = true;
                                     clamp_dropdown_scroll_to_focus(&mut self.bridge.ui, kind, cur);
                                     self.ui_dirty = true;
@@ -3489,7 +3720,9 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                                     return;
                                 }
                                 KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => {
-                                    if let Some(HitTarget::DropdownOption(idx)) = self.bridge.ui.focused_target {
+                                    if let Some(HitTarget::DropdownOption(idx)) =
+                                        self.bridge.ui.focused_target
+                                    {
                                         self.bridge.apply_dropdown_option(idx);
                                         self.input.shortcuts.set_screenshot_mouse_button(
                                             self.bridge.db.preferences.screenshot_mouse_button,
@@ -3535,7 +3768,13 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                                 },
                                 HitTarget::EqBandSlider(idx) => match code {
                                     KeyCode::ArrowLeft | KeyCode::ArrowDown => {
-                                        let cur = self.bridge.equalizer.bands.get(*idx).copied().unwrap_or(0.0);
+                                        let cur = self
+                                            .bridge
+                                            .equalizer
+                                            .bands
+                                            .get(*idx)
+                                            .copied()
+                                            .unwrap_or(0.0);
                                         self.bridge.set_eq_band_debounced(*idx, cur - 0.5);
                                         self.ui_dirty = true;
                                         if let Some(st) = &self.state {
@@ -3544,7 +3783,13 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                                         return;
                                     }
                                     KeyCode::ArrowRight | KeyCode::ArrowUp => {
-                                        let cur = self.bridge.equalizer.bands.get(*idx).copied().unwrap_or(0.0);
+                                        let cur = self
+                                            .bridge
+                                            .equalizer
+                                            .bands
+                                            .get(*idx)
+                                            .copied()
+                                            .unwrap_or(0.0);
                                         self.bridge.set_eq_band_debounced(*idx, cur + 0.5);
                                         self.ui_dirty = true;
                                         if let Some(st) = &self.state {
@@ -3738,8 +3983,7 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
             WindowEvent::DroppedFile(path) => {
                 self.bridge.ui.drop_overlay_active = false;
                 self.pending_drop_paths.push(path);
-                self.drop_flush_at =
-                    Some(Instant::now() + Duration::from_millis(100));
+                self.drop_flush_at = Some(Instant::now() + Duration::from_millis(100));
                 self.ui_dirty = true;
                 if let Some(st) = &self.state {
                     st.window.request_redraw();
@@ -3751,7 +3995,10 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                     .as_ref()
                     .map(|s| s.window.scale_factor())
                     .unwrap_or(1.0);
-                self.cursor_dip = ((touch.location.x / dpr) as f32, (touch.location.y / dpr) as f32);
+                self.cursor_dip = (
+                    (touch.location.x / dpr) as f32,
+                    (touch.location.y / dpr) as f32,
+                );
                 self.input.cursor_tracker.record_activity(Instant::now());
                 self.input.chrome_hide.record_activity(Instant::now());
                 self.bridge.ui.notify_activity();
@@ -3770,25 +4017,34 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                         if let Some(region) = hit {
                             self.pending_video_click = None;
                             if is_slider_target(&region.target) {
-                                self.active_slider_drag = Some((region.target.clone(), region.rect));
+                                self.active_slider_drag =
+                                    Some((region.target.clone(), region.rect));
                                 let rx = if region.rect.width > 0.0 {
-                                    ((self.cursor_dip.0 - region.rect.x) / region.rect.width).clamp(0.0, 1.0)
+                                    ((self.cursor_dip.0 - region.rect.x) / region.rect.width)
+                                        .clamp(0.0, 1.0)
                                 } else {
                                     0.5
                                 };
                                 let ry = if region.rect.height > 0.0 {
-                                    ((self.cursor_dip.1 - region.rect.y) / region.rect.height).clamp(0.0, 1.0)
+                                    ((self.cursor_dip.1 - region.rect.y) / region.rect.height)
+                                        .clamp(0.0, 1.0)
                                 } else {
                                     0.5
                                 };
                                 if region.target == HitTarget::ProgressSeek {
                                     self.bridge.is_dragging_progress = true;
                                     self.bridge.ui.is_dragging_progress = true;
-                                    if !self.bridge.ui.is_live_stream && self.bridge.ui.duration_secs > 0.0 {
+                                    if !self.bridge.ui.is_live_stream
+                                        && self.bridge.ui.duration_secs > 0.0
+                                    {
                                         self.bridge.seek_normalized(rx as f64);
                                     }
                                 } else {
-                                    self.bridge.apply_hit_with_ratio(&region.target, Some(rx), Some(ry));
+                                    self.bridge.apply_hit_with_ratio(
+                                        &region.target,
+                                        Some(rx),
+                                        Some(ry),
+                                    );
                                 }
                             }
                         }
@@ -3808,7 +4064,8 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                             if *slider_target == HitTarget::ProgressSeek {
                                 self.bridge.preview_seek_normalized(rx as f64);
                             } else {
-                                self.bridge.apply_hit_with_ratio(slider_target, Some(rx), Some(ry));
+                                self.bridge
+                                    .apply_hit_with_ratio(slider_target, Some(rx), Some(ry));
                             }
                         }
                     }
@@ -3830,7 +4087,11 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                                 self.bridge.is_dragging_progress = false;
                                 self.bridge.ui.is_dragging_progress = false;
                             } else {
-                                self.bridge.apply_hit_with_ratio(&slider_target, Some(rx), Some(ry));
+                                self.bridge.apply_hit_with_ratio(
+                                    &slider_target,
+                                    Some(rx),
+                                    Some(ry),
+                                );
                             }
                         } else {
                             let hit = self
@@ -3868,7 +4129,8 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                 }
             }
             WindowEvent::Focused(true) => {
-                self.bridge.schedule_paused_frame_capture(Duration::from_millis(80));
+                self.bridge
+                    .schedule_paused_frame_capture(Duration::from_millis(80));
                 self.ui_dirty = true;
                 if let Some(st) = &self.state {
                     st.window.request_redraw();
@@ -3887,7 +4149,8 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                 self.bridge.ui.hover_thumb_has_frame = false;
                 self.bridge.ui.hover_thumb_loading = false;
                 self.pending_video_click = None;
-                self.bridge.schedule_paused_frame_capture(Duration::from_millis(120));
+                self.bridge
+                    .schedule_paused_frame_capture(Duration::from_millis(120));
                 let actions = self.input.on_focus_lost();
                 self.dispatch_input_actions(actions, event_loop);
                 self.ui_dirty = true;
@@ -3896,7 +4159,8 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                 }
             }
             WindowEvent::Occluded(false) => {
-                self.bridge.schedule_paused_frame_capture(Duration::from_millis(120));
+                self.bridge
+                    .schedule_paused_frame_capture(Duration::from_millis(120));
                 self.ui_dirty = true;
                 if let Some(st) = &self.state {
                     st.window.request_redraw();
@@ -3910,6 +4174,7 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let atw_started = Instant::now();
         let now = Instant::now();
         if self.drop_flush_at.is_some_and(|deadline| now >= deadline) {
             self.drop_flush_at = None;
@@ -4022,7 +4287,7 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                 || auto_hide_changed
                 || anim_active
                 || self.bridge.ui.welcome_active
-                || self.bridge.ui.playing
+                || (self.bridge.ui.playing && self.bridge.ui.is_audio_only)
                 || self.bridge.clip_started_at.is_some()
             {
                 st.window.request_redraw();
@@ -4052,6 +4317,7 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
             });
         }
 
+        perf_probe::phase("ui.atw", atw_started, 12_000);
         if let Some(deadline) = next_wake {
             event_loop.set_control_flow(ControlFlow::WaitUntil(deadline.max(now)));
         } else {
@@ -4362,12 +4628,14 @@ pub fn dispatch_accesskit_request(
                 }
                 HitTarget::ColorPickerChannel(ch) => {
                     if ch == 0 {
-                        let next_h = (bridge.ui.color_picker_hue + (dir as f32) * 5.0).clamp(0.0, 360.0);
+                        let next_h =
+                            (bridge.ui.color_picker_hue + (dir as f32) * 5.0).clamp(0.0, 360.0);
                         bridge.apply_color_picker_channel(0, next_h / 360.0);
                     } else {
                         let rgb = bridge.current_color_picker_rgb();
                         let idx = (ch - 1).min(2) as usize;
-                        let next_c = ((rgb[idx] * 255.0).round() + (dir as f32) * 5.0).clamp(0.0, 255.0);
+                        let next_c =
+                            ((rgb[idx] * 255.0).round() + (dir as f32) * 5.0).clamp(0.0, 255.0);
                         bridge.apply_color_picker_channel(ch, next_c / 255.0);
                     }
                     true
@@ -4380,14 +4648,17 @@ pub fn dispatch_accesskit_request(
 }
 
 fn rects_overlap(a: DipRect, b: DipRect) -> bool {
-    a.x < b.x + b.width
-        && a.x + a.width > b.x
-        && a.y < b.y + b.height
-        && a.y + a.height > b.y
+    a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
 }
 
-fn sync_hit_test_regions(subclass: &WindowSubclass, frame: &UiFrameOutput, _viewport_w: f32) {
+fn sync_hit_test_regions(
+    subclass: &WindowSubclass,
+    frame: &UiFrameOutput,
+    viewport_w: f32,
+    viewport_h: f32,
+) {
     let is_fullscreen = subclass.is_fullscreen();
+    let is_mini_player = subclass.is_mini_player();
     let mut max_rect_with_z: Option<(i32, DipRect)> = None;
     let mut drag_rect_with_z: Option<(i32, DipRect)> = None;
     let mut prioritized_exclusions: Vec<(i32, DipRect)> = Vec::new();
@@ -4414,16 +4685,22 @@ fn sync_hit_test_regions(subclass: &WindowSubclass, frame: &UiFrameOutput, _view
             | HitTarget::CarouselClose
             | HitTarget::CarouselConfirm => {
                 has_blocking_overlay = true;
-                if vis_rect.y < 40.0 {
+                if is_mini_player || vis_rect.y < 40.0 {
                     prioritized_exclusions.push((region.z_index, dr));
                 }
             }
             _ => {
-                if vis_rect.y < 40.0 {
+                if is_mini_player || vis_rect.y < 40.0 {
                     prioritized_exclusions.push((region.z_index, dr));
                 }
             }
         }
+    }
+
+    if is_mini_player {
+        // Keep mini-player interior as HTCLIENT so WM_MOUSEMOVE / winit CursorMoved always
+        // fires on hover to wake the PiP controls; dragging is handled via `window.drag_window()`.
+        drag_rect_with_z = None;
     }
 
     // Sort highest Z-index first so RecordingStopClip (Z=2501) and modals are never starved.
@@ -4626,6 +4903,7 @@ pub fn run_desktop_app_with_runtime(
         mouse_down: false,
         active_slider_drag: None,
         last_left_release: None,
+        last_mini_drag_press: None,
         pending_video_click: None,
         pending_drop_paths: Vec::new(),
         drop_flush_at: None,
@@ -4783,11 +5061,15 @@ mod tests {
             limit_bucket: Default::default(),
         };
         let caps = wgpu::SurfaceCapabilities {
-            formats: vec![wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Rgb10a2Unorm],
+            formats: vec![
+                wgpu::TextureFormat::Bgra8Unorm,
+                wgpu::TextureFormat::Rgb10a2Unorm,
+            ],
             format_capabilities: vec![
                 wgpu::SurfaceFormatCapabilities {
                     format: wgpu::TextureFormat::Rgb10a2Unorm,
-                    color_spaces: wgpu::SurfaceColorSpaces::SRGB | wgpu::SurfaceColorSpaces::BT2100_PQ,
+                    color_spaces: wgpu::SurfaceColorSpaces::SRGB
+                        | wgpu::SurfaceColorSpaces::BT2100_PQ,
                 },
                 wgpu::SurfaceFormatCapabilities {
                     format: wgpu::TextureFormat::Rgba16Float,
@@ -4844,7 +5126,10 @@ mod tests {
             usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
         };
         let neg_scrgb = negotiate_surface_color_config(&scrgb_caps, &adapter_hw, &hdr_on);
-        assert_eq!(neg_scrgb.color_space, wgpu::SurfaceColorSpace::ExtendedSrgbLinear);
+        assert_eq!(
+            neg_scrgb.color_space,
+            wgpu::SurfaceColorSpace::ExtendedSrgbLinear
+        );
         assert_eq!(neg_scrgb.output_mode, OutputColorMode::ScRgbLinear);
         assert_eq!(neg_scrgb.format, wgpu::TextureFormat::Rgba16Float);
     }

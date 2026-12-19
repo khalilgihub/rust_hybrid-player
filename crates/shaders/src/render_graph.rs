@@ -4,8 +4,7 @@ use crate::error::ShaderError;
 use crate::glass::{GlassInstanceGpu, GlassRect, SdfGlassPass, SdfGlassRect};
 use crate::scene::ScenePass;
 use crate::types::{
-    ClearContext, EffectInstanceConfig, OutputColorMode, VideoFrameTransform,
-    WelcomeBackgroundKind,
+    ClearContext, EffectInstanceConfig, OutputColorMode, VideoFrameTransform, WelcomeBackgroundKind,
 };
 use crate::ui_quad::{
     compute_scissor_rect, UiQuadInstanceGpu, UiQuadPass, UiTextureId, UiTexturedQuad,
@@ -286,7 +285,12 @@ impl AccordionPreviewGallery {
         dt_secs: f32,
     ) -> [bool; 4] {
         let mut rendered = [false; 4];
-        if let Some(elapsed) = self.bundle.dither.lifecycle.should_render_dt(now_secs, dt_secs) {
+        if let Some(elapsed) = self
+            .bundle
+            .dither
+            .lifecycle
+            .should_render_dt(now_secs, dt_secs)
+        {
             self.bundle.dither.update(elapsed);
             self.bundle.dither.encode(
                 queue,
@@ -314,7 +318,12 @@ impl AccordionPreviewGallery {
             );
             rendered[1] = true;
         }
-        if let Some(elapsed) = self.bundle.faulty.lifecycle.should_render_dt(now_secs, dt_secs) {
+        if let Some(elapsed) = self
+            .bundle
+            .faulty
+            .lifecycle
+            .should_render_dt(now_secs, dt_secs)
+        {
             self.bundle.faulty.update(elapsed);
             self.bundle.faulty.encode(
                 device,
@@ -595,8 +604,12 @@ impl FrameCompositor {
     }
 
     pub fn set_output_color_space(&mut self, mode: OutputColorMode, sdr_white_nits: f32) {
-        self.graph.scene.set_output_color_space(mode, sdr_white_nits);
-        self.graph.glass.set_output_color_space(mode, sdr_white_nits);
+        self.graph
+            .scene
+            .set_output_color_space(mode, sdr_white_nits);
+        self.graph
+            .glass
+            .set_output_color_space(mode, sdr_white_nits);
         self.ui_quads.set_output_color_space(mode, sdr_white_nits);
         let transfer = match mode {
             OutputColorMode::Sdr => crate::SceneColorTransfer::Srgb,
@@ -660,7 +673,9 @@ impl FrameCompositor {
         let direct_handled = if bypass_scene_copy {
             match source {
                 SceneSource::ClearOnly | SceneSource::Welcome(WelcomeBackgroundKind::None) => {
-                    self.graph.scene.encode_clear_to(encoder, target_view, clear);
+                    self.graph
+                        .scene
+                        .encode_clear_to(encoder, target_view, clear);
                     true
                 }
                 SceneSource::Video {
@@ -697,15 +712,9 @@ impl FrameCompositor {
                     true
                 }
                 SceneSource::Welcome(kind) if can_bypass_welcome => {
-                    self.graph.effects.encode(
-                        device,
-                        queue,
-                        encoder,
-                        kind,
-                        target_view,
-                        w,
-                        h,
-                    );
+                    self.graph
+                        .effects
+                        .encode(device, queue, encoder, kind, target_view, w, h);
                     true
                 }
                 SceneSource::Welcome(_) => false,
@@ -774,9 +783,9 @@ impl FrameCompositor {
                 SceneSource::Video { .. } | SceneSource::VideoViewport { .. }
             );
             let output_mode = self.graph.scene.output_mode();
-            self.graph.glass.set_backdrop_is_pq(
-                is_video_source && output_mode != OutputColorMode::Sdr,
-            );
+            self.graph
+                .glass
+                .set_backdrop_is_pq(is_video_source && output_mode != OutputColorMode::Sdr);
             self.graph
                 .scene
                 .prepare_copy_uniform(queue, !is_video_source);

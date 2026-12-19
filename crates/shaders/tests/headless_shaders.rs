@@ -1103,10 +1103,26 @@ fn c2_10bit_render_graph_and_subviewport_video_fit() {
     // With 320px playlist open on 1280x720 (vp_w_norm = 0.75):
     // 16:9 video must fit within [0.0, 0.75] horizontally and center vertically (aspect 960/720 = 4/3).
     let sub = tf.uv_rect_in_viewport(1280, 720, [0.0, 0.0, 0.75, 1.0]);
-    assert!((sub[0] - 0.75).abs() < 1e-4, "scale_x must match main_w/w: {}", sub[0]);
-    assert!((sub[1] - 0.75).abs() < 1e-4, "scale_y must preserve 16:9 inside 4:3: {}", sub[1]);
-    assert!((sub[2] - 0.0).abs() < 1e-4, "offset_x must be 0: {}", sub[2]);
-    assert!((sub[3] - 0.125).abs() < 1e-4, "offset_y must vertically center: {}", sub[3]);
+    assert!(
+        (sub[0] - 0.75).abs() < 1e-4,
+        "scale_x must match main_w/w: {}",
+        sub[0]
+    );
+    assert!(
+        (sub[1] - 0.75).abs() < 1e-4,
+        "scale_y must preserve 16:9 inside 4:3: {}",
+        sub[1]
+    );
+    assert!(
+        (sub[2] - 0.0).abs() < 1e-4,
+        "offset_x must be 0: {}",
+        sub[2]
+    );
+    assert!(
+        (sub[3] - 0.125).abs() < 1e-4,
+        "offset_y must vertically center: {}",
+        sub[3]
+    );
 
     block_on(async {
         let ctx = GpuContext::new_headless().await.expect("headless wgpu");
@@ -1199,8 +1215,13 @@ fn c1_mitchell_downscale_preserves_high_freq_and_1to1_is_pixel_exact() {
             0.0,
         );
         ctx.queue.submit(Some(enc1.finish()));
-        let out_1to1 = ctx.readback_texture(&_dst_1to1, w1, h1).expect("readback 1:1");
-        assert_eq!(out_1to1, src_1to1, "1:1 copy_sampler path must be pixel-exact");
+        let out_1to1 = ctx
+            .readback_texture(&_dst_1to1, w1, h1)
+            .expect("readback 1:1");
+        assert_eq!(
+            out_1to1, src_1to1,
+            "1:1 copy_sampler path must be pixel-exact"
+        );
 
         // 2) >2x downscaling (384x216 -> 128x72, i.e. 3x, matching 4K -> 720p ratio):
         // Columns where `x % 3 == 0` are white; others black. Single-mip bilinear at pixel
@@ -1336,7 +1357,9 @@ fn c1_mitchell_downscale_preserves_high_freq_and_1to1_is_pixel_exact() {
             0.0,
         );
         ctx.queue.submit(Some(enc3.finish()));
-        let out_sub = ctx.readback_texture(&dst_sub, vp_w, vp_h).expect("readback sub");
+        let out_sub = ctx
+            .readback_texture(&dst_sub, vp_w, vp_h)
+            .expect("readback sub");
         let unpack_10bit = |x: u32, y: u32| -> (u32, u32, u32) {
             let p = &out_sub[((y * vp_w + x) * 4) as usize..][..4];
             let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
@@ -1447,7 +1470,11 @@ fn audit_fixes_4k_b1_b2_b4_linear_mitchell_blend_none_and_bypass() {
         let g10 = (p0 >> 10) & 0x3FF;
         let b10 = (p0 >> 20) & 0x3FF;
         let a2 = (p0 >> 30) & 0x3;
-        assert_eq!((r10, g10, b10, a2), (1023, 0, 0, 3), "Rgb10a2Unorm must output opaque pure red without #0c0d12 bleed");
+        assert_eq!(
+            (r10, g10, b10, a2),
+            (1023, 0, 0, 3),
+            "Rgb10a2Unorm must output opaque pure red without #0c0d12 bleed"
+        );
 
         // 2. 4K-B1: Linear-light Mitchell downscale of alternating white/black checkerboard
         // In sRGB gamma-encoded space, 50% white + 50% black averages to ~128;
@@ -1520,7 +1547,9 @@ fn audit_fixes_4k_b1_b2_b4_linear_mitchell_blend_none_and_bypass() {
             0.0,
         );
         ctx.queue.submit(Some(enc_lin.finish()));
-        let out_lin = ctx.readback_texture(&dst_lin, dw, dh).expect("readback linear");
+        let out_lin = ctx
+            .readback_texture(&dst_lin, dw, dh)
+            .expect("readback linear");
         let mid = out_lin[((dh / 2 * dw + dw / 2) * 4) as usize];
         assert!(
             (170..=205).contains(&mid),
@@ -1607,8 +1636,13 @@ fn audit_fixes_4k_b1_b2_b4_linear_mitchell_blend_none_and_bypass() {
             0.0,
         );
         ctx.queue.submit(Some(enc_bgra.finish()));
-        let out_bgra = ctx.readback_texture(&dst_bgra, dw, dh).expect("readback bgra");
-        assert_eq!(out_bgra, bgra_src, "direct present bypass must remain pixel-exact on Bgra8Unorm");
+        let out_bgra = ctx
+            .readback_texture(&dst_bgra, dw, dh)
+            .expect("readback bgra");
+        assert_eq!(
+            out_bgra, bgra_src,
+            "direct present bypass must remain pixel-exact on Bgra8Unorm"
+        );
     });
 }
 
@@ -1739,10 +1773,18 @@ fn hdr10_and_scrgb_encode_clear_bars_welcome_and_mitchell_large_downscale() {
         );
         ctx.queue.submit(Some(enc_lb.finish()));
 
-        let out_clear = ctx.readback_texture(&dst_clear, w, h).expect("readback clear");
-        let out_lb = ctx.readback_texture(&dst_letterbox, w, h).expect("readback letterbox");
-        let out_wsdr = ctx.readback_texture(&dst_welcome_sdr, w, h).expect("readback wsdr");
-        let out_wpq = ctx.readback_texture(&dst_welcome_pq, w, h).expect("readback wpq");
+        let out_clear = ctx
+            .readback_texture(&dst_clear, w, h)
+            .expect("readback clear");
+        let out_lb = ctx
+            .readback_texture(&dst_letterbox, w, h)
+            .expect("readback letterbox");
+        let out_wsdr = ctx
+            .readback_texture(&dst_welcome_sdr, w, h)
+            .expect("readback wsdr");
+        let out_wpq = ctx
+            .readback_texture(&dst_welcome_pq, w, h)
+            .expect("readback wpq");
 
         // Top row (y = 0) is letterbox clear bar in both ClearOnly and 16:8 Video
         assert_eq!(
@@ -1823,7 +1865,9 @@ fn hdr10_and_scrgb_encode_clear_bars_welcome_and_mitchell_large_downscale() {
             0.0,
         );
         ctx.queue.submit(Some(enc_m10.finish()));
-        let out_m10 = ctx.readback_texture(&dst_m10, dw, dh).expect("readback m10");
+        let out_m10 = ctx
+            .readback_texture(&dst_m10, dw, dh)
+            .expect("readback m10");
         // Col 0 averages ~10 pixels mostly 128 plus single 255 pixel: must NOT blow up toward 255 by 32x edge clamping!
         let edge_r = pixel_at(&out_m10, dw, 0, 8)[0];
         assert!(
@@ -1835,7 +1879,14 @@ fn hdr10_and_scrgb_encode_clear_bars_welcome_and_mitchell_large_downscale() {
 
 #[test]
 fn parse_hex_rejects_non_ascii_without_panicking() {
-    for bad in ["#動画", "#🔥🔥", "#あいう", "#12あ456", "🎉🎉", "#ab\u{00e9}"] {
+    for bad in [
+        "#動画",
+        "#🔥🔥",
+        "#あいう",
+        "#12あ456",
+        "🎉🎉",
+        "#ab\u{00e9}",
+    ] {
         assert_eq!(
             hybrid_shaders::parse_hex_rgba(bad),
             None,

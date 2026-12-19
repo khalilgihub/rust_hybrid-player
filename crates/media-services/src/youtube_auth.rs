@@ -36,6 +36,10 @@ pub enum AuthError {
     InvalidDevToolsPort,
     #[error("CDP WebSocket error: {0}")]
     CdpError(String),
+    #[error("WebView2 runtime is not installed")]
+    WebView2Unavailable,
+    #[error("Embedded sign-in failed: {0}")]
+    WebView2(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -110,6 +114,9 @@ pub enum CompanionAuthState {
         logged_in: bool,
     },
     Cancelled,
+    /// Google showed its "couldn't sign you in" / "This browser or app may not be
+    /// secure" block page inside the embedded WebView2 sign-in window.
+    Blocked,
     Error(String),
 }
 
@@ -204,6 +211,18 @@ pub fn get_youtube_dedicated_profile_dir(user_data_dir: &Path) -> PathBuf {
     user_data_dir.join("yt-profile")
 }
 
+/// True when the dedicated Chrome/Edge profile still contains a cookie SQLite store.
+/// Sign-out deletes these files, so the startup self-heal can skip spawning a headless
+/// browser against a profile that is known to be signed out.
+fn dedicated_profile_has_cookie_store(profile_dir: &Path) -> bool {
+    profile_dir
+        .join("Default")
+        .join("Network")
+        .join("Cookies")
+        .is_file()
+        || profile_dir.join("Default").join("Cookies").is_file()
+}
+
 pub fn is_youtube_related_domain(domain: &str) -> bool {
     let clean = domain.trim().trim_start_matches('.').to_ascii_lowercase();
     const BASES: [&str; 7] = [
@@ -253,12 +272,28 @@ pub fn build_netscape_cookie_file(cookies: &[NetscapeCookie]) -> String {
     lines.join("\n")
 }
 
+/// Returns the tab-separated data portion of a Netscape cookie line, skipping blank
+/// lines and real comments. Browser exports prefix HttpOnly rows with
+/// `#HttpOnly_`, which is a data-row marker rather than a comment.
+fn netscape_cookie_data_line(trimmed: &str) -> Option<&str> {
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("#HttpOnly_") {
+        return Some(rest);
+    }
+    if trimmed.starts_with('#') {
+        return None;
+    }
+    Some(trimmed)
+}
+
 pub fn has_youtube_cookie_lines(content: &str) -> bool {
     for line in content.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        let Some(trimmed) = netscape_cookie_data_line(trimmed) else {
             continue;
-        }
+        };
         let parts: Vec<&str> = trimmed.split('\t').collect();
         if parts.len() >= 7 && is_youtube_related_domain(parts[0]) {
             return true;
@@ -275,7 +310,9 @@ pub fn has_authenticated_youtube_cookies(cookies: &[NetscapeCookie]) -> bool {
     cookies.iter().any(|c| {
         is_youtube_related_domain(&c.domain)
             && matches!(c.name.as_str(), "LOGIN_INFO" | "SAPISID" | "__Secure-3PSID")
-            && (c.session || c.expiration_date.is_none_or(|exp| exp <= 0 || exp >= now_sec))
+            && (c.session
+                || c.expiration_date
+                    .is_none_or(|exp| exp <= 0 || exp >= now_sec))
     })
 }
 
@@ -330,9 +367,9 @@ pub fn evaluate_netscape_cookie_content(content: &str, exists_on_disk: bool) -> 
 
     for line in content.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        let Some(trimmed) = netscape_cookie_data_line(trimmed) else {
             continue;
-        }
+        };
         let parts: Vec<&str> = trimmed.split('\t').collect();
         if parts.len() >= 7 {
             let expires = parts[4].trim().parse::<i64>().unwrap_or(0);
@@ -1109,7 +1146,7 @@ pub fn describe_browser_import_failure(attempts: &[BrowserImportAttempt]) -> Str
     format!("Could not read cookies: {}", summary.join("; "))
 }
 
-fn atomic_replace_file(src: &Path, dest: &Path) -> std::io::Result<()> {
+pub(crate) fn atomic_replace_file(src: &Path, dest: &Path) -> std::io::Result<()> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1123,7 +1160,7 @@ fn atomic_replace_file(src: &Path, dest: &Path) -> std::io::Result<()> {
     }
 }
 
-fn staging_cookie_path(user_data_dir: &Path, label: &str) -> PathBuf {
+pub(crate) fn staging_cookie_path(user_data_dir: &Path, label: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -1347,7 +1384,76 @@ pub fn sign_out_youtube_in_dir(user_data_dir: &Path) -> std::io::Result<bool> {
         }
     }
 
+    // Electron clears the `persist:youtube-auth` partition on sign-out. The WebView2
+    // equivalent is the dedicated embedded sign-in profile.
+    #[cfg(windows)]
+    {
+        let embedded_profile =
+            crate::youtube_webview2::get_embedded_auth_profile_dir(user_data_dir);
+        if embedded_profile.is_dir() {
+            let _ = fs::remove_dir_all(&embedded_profile);
+        }
+        // If the profile survived (locked files), leave a marker so the next launch's
+        // startup self-heal cannot silently sign the user back in.
+        if embedded_profile.exists() {
+            crate::youtube_webview2::mark_embedded_profile_signed_out(user_data_dir);
+        }
+    }
+
     Ok(removed_file)
+}
+
+/// Startup self-heal mirroring Electron's
+/// `writeCookiesFromPartition({ silent: true })` (`main.js:2495`): when `cookies.txt`
+/// is missing or no longer authenticated, regenerate it from the persisted sign-in
+/// profile. Returns `Some(state)` only when a new authenticated file was written.
+pub async fn refresh_youtube_cookies_on_startup(
+    user_data_dir: &Path,
+) -> Option<CookieSessionState> {
+    let cookie_path = get_cookie_file_path(user_data_dir);
+    if get_cookie_file_session_state(&cookie_path).logged_in {
+        return None;
+    }
+
+    // Embedded WebView2 profile first: reading persisted cookies needs no external browser.
+    #[cfg(windows)]
+    if let Ok(cookies) =
+        crate::youtube_webview2::export_cookies_from_webview2_profile(user_data_dir).await
+    {
+        let state = evaluate_cookies_session_state(&cookies, cookie_path.is_file());
+        if state.logged_in {
+            return write_startup_cookies(user_data_dir, &cookies).ok();
+        }
+    }
+
+    // External dedicated Chrome/Edge profile fallback (`yt-profile`). Only launch
+    // headless Chromium when a cookie store actually exists, e.g. not after sign-out
+    // (which deletes the cookie files but leaves the rest of the profile).
+    let profile_dir = get_youtube_dedicated_profile_dir(user_data_dir);
+    if dedicated_profile_has_cookie_store(&profile_dir) {
+        if let Some(install) = find_installed_chromium_browser() {
+            if let Ok(cookies) =
+                extract_cookies_from_dedicated_profile(&install.exe_path, &profile_dir).await
+            {
+                let state = evaluate_cookies_session_state(&cookies, cookie_path.is_file());
+                if state.logged_in {
+                    return write_startup_cookies(user_data_dir, &cookies).ok();
+                }
+            }
+        }
+    }
+    None
+}
+
+fn write_startup_cookies(
+    user_data_dir: &Path,
+    cookies: &[NetscapeCookie],
+) -> std::io::Result<CookieSessionState> {
+    let cookie_path = get_cookie_file_path(user_data_dir);
+    let staging = staging_cookie_path(user_data_dir, "startup");
+    fs::write(&staging, build_netscape_cookie_file(cookies))?;
+    atomic_replace_file(&staging, &cookie_path)?;
+    Ok(get_cookie_file_session_state(&cookie_path))
 }
 
 pub async fn run_option_a_sign_in(
@@ -1492,23 +1598,23 @@ pub async fn run_option_a_sign_in_with_install(
         });
     }
 
-    let extracted = match extract_cookies_from_dedicated_profile(&install.exe_path, &profile_dir).await
-    {
-        Ok(cookies) => Ok(cookies),
-        Err(_) => {
-            tokio::time::sleep(Duration::from_millis(1200)).await;
-            if controller.is_cancel_requested() {
-                controller.set_state(CompanionAuthState::Cancelled);
-                return Ok(CookieSessionState {
-                    exists: cookie_path.is_file(),
-                    logged_in: false,
-                    has_youtube_cookies: false,
-                    cookie_count: 0,
-                });
+    let extracted =
+        match extract_cookies_from_dedicated_profile(&install.exe_path, &profile_dir).await {
+            Ok(cookies) => Ok(cookies),
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                if controller.is_cancel_requested() {
+                    controller.set_state(CompanionAuthState::Cancelled);
+                    return Ok(CookieSessionState {
+                        exists: cookie_path.is_file(),
+                        logged_in: false,
+                        has_youtube_cookies: false,
+                        cookie_count: 0,
+                    });
+                }
+                extract_cookies_from_dedicated_profile(&install.exe_path, &profile_dir).await
             }
-            extract_cookies_from_dedicated_profile(&install.exe_path, &profile_dir).await
-        }
-    };
+        };
 
     match extracted {
         Ok(cookies) => {

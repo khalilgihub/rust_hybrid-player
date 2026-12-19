@@ -9,10 +9,11 @@ use hybrid_media_services::youtube_auth::{
     find_installed_chromium_browser, get_browser_launch_args, get_cookie_file_path,
     get_cookie_file_session_state, get_youtube_dedicated_profile_dir,
     has_authenticated_youtube_cookies, has_youtube_cookie_lines, is_process_alive,
-    is_youtube_related_domain, kill_process_tree, sanitize_profile_window_placement,
-    sign_out_youtube, sign_out_youtube_in_dir, BrowserImportAttempt, ChromiumBrowser,
-    CompanionAuthController, CompanionAuthState, NetscapeCookie, BROWSER_CANDIDATES,
-    BROWSER_IMPORT_PROBE_URL, BROWSER_IMPORT_TIMEOUT_MS, SIGNIN_URL,
+    is_youtube_related_domain, kill_process_tree, refresh_youtube_cookies_on_startup,
+    sanitize_profile_window_placement, sign_out_youtube, sign_out_youtube_in_dir,
+    BrowserImportAttempt, ChromiumBrowser, CompanionAuthController, CompanionAuthState,
+    NetscapeCookie, BROWSER_CANDIDATES, BROWSER_IMPORT_PROBE_URL, BROWSER_IMPORT_TIMEOUT_MS,
+    SIGNIN_URL,
 };
 use hybrid_media_services::ytdlp::{
     build_ytdlp_playlist_args, build_ytdlp_video_info_args, extract_youtube_id,
@@ -91,6 +92,8 @@ fn ffmpeg_clip_constants_validation_and_exact_args() {
             "-hide_banner",
             "-loglevel",
             "error",
+            "-abort_on",
+            "empty_output",
             "-protocol_whitelist",
             "file,crypto,data",
             "-ss",
@@ -283,22 +286,10 @@ fn ytdlp_url_extraction_args_and_cache() {
         YTDLP_EXTRACTOR_ARGS_AUTHENTICATED,
         "youtube:player_client=web_safari,tv_samsung"
     );
-    assert_eq!(
-        preferred_extractor_args(false),
-        ""
-    );
-    assert_eq!(
-        preferred_extractor_args(true),
-        ""
-    );
-    assert_eq!(
-        extractor_arg_pair_for(false),
-        Vec::<String>::new()
-    );
-    assert_eq!(
-        extractor_arg_pair_for(true),
-        Vec::<String>::new()
-    );
+    assert_eq!(preferred_extractor_args(false), "");
+    assert_eq!(preferred_extractor_args(true), "");
+    assert_eq!(extractor_arg_pair_for(false), Vec::<String>::new());
+    assert_eq!(extractor_arg_pair_for(true), Vec::<String>::new());
     let pot_args = hybrid_media_services::ytdlp::build_ytdlp_video_info_args_with_pot(
         "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
         None,
@@ -663,7 +654,9 @@ async fn ytdlp_updater_downloads_verifies_sha256_and_rejects_mismatch() {
             let _ = s.read(&mut buf);
             let _ = accepted_tx.send(());
             let _ = release_rx.recv();
-            let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = s.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
         }
     });
     let slow_base = format!("http://{slow_addr}/releases/download/2025.03.31");
@@ -825,10 +818,20 @@ fn youtube_auth_netscape_cookies_launch_args_and_signout() {
     let p_journal = profile_dir.join("Default").join("Cookies-journal");
     fs::write(&p_cookies, b"sqlite").unwrap();
     fs::write(&p_journal, b"journal").unwrap();
+    #[cfg(windows)]
+    let embedded_profile =
+        hybrid_media_services::youtube_webview2::get_embedded_auth_profile_dir(user_data.path());
+    #[cfg(windows)]
+    {
+        fs::create_dir_all(&embedded_profile).unwrap();
+        fs::write(embedded_profile.join("Network"), b"webview2-cookie-store").unwrap();
+    }
     assert!(sign_out_youtube_in_dir(user_data.path()).unwrap());
     assert!(!cookie_path.exists());
     assert!(!p_cookies.exists());
     assert!(!p_journal.exists());
+    #[cfg(windows)]
+    assert!(!embedded_profile.exists());
 
     fs::write(&cookie_path, &content).unwrap();
     sign_out_youtube(&cookie_path).unwrap();
@@ -873,6 +876,35 @@ fn youtube_auth_netscape_cookies_launch_args_and_signout() {
         locked: true,
     }]);
     assert!(locked_msg.contains("Edge is currently open"));
+}
+
+#[tokio::test]
+async fn startup_cookie_self_heal_never_clobbers_a_valid_cookies_file() {
+    let user_data = TempDirGuard::new("hybrid-auth-selfheal");
+    let cookie_path = get_cookie_file_path(user_data.path());
+    let future_exp = (SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 86_400) as i64;
+    let content = build_netscape_cookie_file(&[NetscapeCookie {
+        name: "LOGIN_INFO".into(),
+        value: "valid-token".into(),
+        domain: ".youtube.com".into(),
+        host_only: false,
+        path: "/".into(),
+        secure: true,
+        session: false,
+        expiration_date: Some(future_exp),
+    }]);
+    fs::write(&cookie_path, &content).unwrap();
+
+    // A valid cookies.txt short-circuits before touching any WebView2/Chromium profile.
+    assert!(refresh_youtube_cookies_on_startup(user_data.path())
+        .await
+        .is_none());
+    assert_eq!(fs::read_to_string(&cookie_path).unwrap(), content);
+    assert!(get_cookie_file_session_state(&cookie_path).logged_in);
 }
 
 #[tokio::test]
@@ -1032,9 +1064,15 @@ async fn pot_provider_and_fallback_extractor_tests() {
 
     // 2. Node.js detection (must find node.exe on this system)
     let node_opt = locate_node_executable();
-    assert!(node_opt.is_some(), "node.exe should be locatable in PATH or standard paths");
+    assert!(
+        node_opt.is_some(),
+        "node.exe should be locatable in PATH or standard paths"
+    );
     let node_path = node_opt.unwrap();
-    assert!(node_path.is_file(), "node executable path must exist on disk");
+    assert!(
+        node_path.is_file(),
+        "node executable path must exist on disk"
+    );
 
     // 3. Status struct serde round-trip
     let status = PotProviderStatus {
@@ -1070,7 +1108,9 @@ async fn audit_regressions_playlist_pot_negative_cache_and_auth_guards() {
 
     // C1-01: build_ytdlp_playlist_args_with_pot includes POT_EXTRACTOR_ARGS when pot_active is true
     let pl_args_no_pot = build_ytdlp_playlist_args_with_pot("PL123", "1-300", None, false);
-    assert!(!pl_args_no_pot.iter().any(|a| a.contains(POT_EXTRACTOR_ARGS)));
+    assert!(!pl_args_no_pot
+        .iter()
+        .any(|a| a.contains(POT_EXTRACTOR_ARGS)));
     let pl_args_pot = build_ytdlp_playlist_args_with_pot("PL123", "1-300", None, true);
     let idx = pl_args_pot
         .iter()
@@ -1093,11 +1133,7 @@ async fn audit_regressions_playlist_pot_negative_cache_and_auth_guards() {
     assert!(v_fb[v_fb_idx + 1].contains(POT_EXTRACTOR_ARGS));
 
     let p_fb = hybrid_media_services::ytdlp::build_ytdlp_playlist_args_with_options(
-        "PL123",
-        "1-300",
-        None,
-        true,
-        true,
+        "PL123", "1-300", None, true, true,
     );
     let p_fb_idx = p_fb
         .iter()
@@ -1111,7 +1147,11 @@ async fn audit_regressions_playlist_pot_negative_cache_and_auth_guards() {
     std::fs::create_dir_all(&dir).unwrap();
     let fail_bin = if cfg!(windows) {
         let p = dir.join("yt-dlp-fail.cmd");
-        std::fs::write(&p, "@echo off\r\necho simulated failure 1>&2\r\nexit /b 1\r\n").unwrap();
+        std::fs::write(
+            &p,
+            "@echo off\r\necho simulated failure 1>&2\r\nexit /b 1\r\n",
+        )
+        .unwrap();
         p
     } else {
         let p = dir.join("yt-dlp-fail.sh");
@@ -1127,7 +1167,10 @@ async fn audit_regressions_playlist_pot_negative_cache_and_auth_guards() {
     )
     .await;
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(err_res.is_err(), "failed yt-dlp probe must return Err, not Ok");
+    assert!(
+        err_res.is_err(),
+        "failed yt-dlp probe must return Err, not Ok"
+    );
     assert!(
         cache.get("dQw4w9WgXcQ").is_none(),
         "failed probe must not pollute YoutubeInfoCache"
@@ -1166,8 +1209,8 @@ async fn audit_regressions_playlist_pot_negative_cache_and_auth_guards() {
 async fn audit_fixes_yt_f2_f3_f6_and_4k_b5_media_services_regressions() {
     use hybrid_media_services::pot_provider::{ping_pot_provider, PotChildGuard};
     use hybrid_media_services::youtube_auth::{
-        import_cookies_from_ytdlp_candidates, run_option_a_sign_in_with_install,
-        AuthError, ChromiumBrowser, ChromiumInstall,
+        import_cookies_from_ytdlp_candidates, run_option_a_sign_in_with_install, AuthError,
+        ChromiumBrowser, ChromiumInstall,
     };
     use hybrid_media_services::ytdlp::{
         get_youtube_video_info_with_options, YT_DLP_ERROR_CACHE_TTL_MS,
@@ -1306,10 +1349,7 @@ async fn audit_fixes_yt_f2_f3_f6_and_4k_b5_media_services_regressions() {
     .await
     .unwrap();
     assert!(second.error.is_some());
-    assert_eq!(
-        fs::read_to_string(&count_file).unwrap().lines().count(),
-        1
-    );
+    assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 1);
     // Fallback call bypasses error cache
     let _ = get_youtube_video_info_with_options(
         &mock_ytdlp,
@@ -1321,10 +1361,7 @@ async fn audit_fixes_yt_f2_f3_f6_and_4k_b5_media_services_regressions() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        fs::read_to_string(&count_file).unwrap().lines().count(),
-        2
-    );
+    assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 2);
 
     // YT-F2: import_cookies_from_ytdlp_candidates must NOT falsely succeed on pre-existing stale cookies.txt when yt-dlp fails,
     // and must NOT overwrite valid cookies.txt on failure or expired export
@@ -1363,14 +1400,9 @@ async fn audit_fixes_yt_f2_f3_f6_and_4k_b5_media_services_regressions() {
 
     // YT-F2: CompanionAuthController transitions to Error on BrowserNotFound and LaunchFailed
     let ctrl_not_found = CompanionAuthController::new();
-    let err1 = run_option_a_sign_in_with_install(
-        &empty_user_data,
-        &ctrl_not_found,
-        false,
-        None,
-    )
-    .await
-    .unwrap_err();
+    let err1 = run_option_a_sign_in_with_install(&empty_user_data, &ctrl_not_found, false, None)
+        .await
+        .unwrap_err();
     assert!(matches!(err1, AuthError::BrowserNotFound));
     assert!(matches!(
         ctrl_not_found.handle().state(),
@@ -1429,14 +1461,19 @@ async fn audit_fixes_yt_f2_f3_f6_and_4k_b5_media_services_regressions() {
             let _ = s.write_all(body);
         }
     });
-    let pot_ok = ping_pot_provider(port_json).await.expect("valid bgutil ping JSON must pass");
+    let pot_ok = ping_pot_provider(port_json)
+        .await
+        .expect("valid bgutil ping JSON must pass");
     assert!(pot_ok.is_running);
     assert_eq!(pot_ok.version.as_deref(), Some("1.2.3"));
     let _ = json_srv.join();
 
     // YT-F3: PotChildGuard terminates spawned process on Drop
     let sleeper = if cfg!(windows) {
-        StdCommand::new("cmd").args(["/c", "ping -n 30 127.0.0.1 >nul"]).spawn().unwrap()
+        StdCommand::new("cmd")
+            .args(["/c", "ping -n 30 127.0.0.1 >nul"])
+            .spawn()
+            .unwrap()
     } else {
         StdCommand::new("sleep").arg("30").spawn().unwrap()
     };

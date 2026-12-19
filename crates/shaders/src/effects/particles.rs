@@ -313,7 +313,7 @@ impl ParticlesEffect {
     }
 
     fn build_instances(config: &ParticlesConfig) -> Vec<ParticleInstanceGpu> {
-        let count = config.particle_count.max(1) as usize;
+        let count = config.particle_count as usize;
         let palette: &[[f32; 3]] = if config.particle_colors.is_empty() {
             &[[1.0, 1.0, 1.0]]
         } else {
@@ -357,9 +357,18 @@ impl ParticlesEffect {
     pub fn rebuild_particles(&mut self, device: &wgpu::Device) {
         let instances = Self::build_instances(&self.config);
         self.instance_count = instances.len() as u32;
+        // `particle_count: 0` must render zero instances (matching JS empty arrays).
+        // Keep a one-element placeholder buffer so the vertex-buffer binding stays valid.
+        let buffer_instances;
+        let gpu_instances = if instances.is_empty() {
+            buffer_instances = [ParticleInstanceGpu::zeroed()];
+            &buffer_instances[..]
+        } else {
+            &instances[..]
+        };
         self.instance_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("particles-instances"),
-            contents: bytemuck::cast_slice(&instances),
+            contents: bytemuck::cast_slice(gpu_instances),
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
     }
@@ -410,6 +419,25 @@ impl ParticlesEffect {
     ) {
         let tw = target_w.max(1);
         let th = target_h.max(1);
+        if self.instance_count == 0 {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("particles-empty-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            return;
+        }
         let inst_dpr = if self.instance.dpr.is_finite() && self.instance.dpr > 0.0 {
             self.instance.dpr
         } else {

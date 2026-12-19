@@ -506,9 +506,8 @@ impl GoldenCaptureManifest {
         Ok(serde_json::from_str(&text)?)
     }
 
-    /// Returns `true` when the captured golden file is known to be blank due to
-    /// Electron WebGL capture limitation (`shader-particles-1280x720.png`,
-    /// `particlesDiagnostics.canvasInfo.nonZeroPixels == 0`).
+    /// Returns `true` when the manifest diagnostics record zero non-zero RGB
+    /// canvas pixels for the particles capture (legacy blank-capture guard).
     pub fn is_known_blank_capture(&self, entry: &GoldenCaptureEntry) -> bool {
         entry.file == "shader-particles-1280x720.png"
             && self

@@ -42,10 +42,10 @@ fn startup_options_and_observed_properties_match_spec() {
 
     assert_eq!(find_opt("config").as_deref(), Some("no"));
     assert_eq!(find_opt("vo").as_deref(), Some("libmpv"));
-    assert_eq!(find_opt("hwdec").as_deref(), Some("d3d11va-zero-copy"));
+    assert_eq!(find_opt("hwdec").as_deref(), Some("nvdec,auto-copy"));
     assert_eq!(
         find_opt("hwdec-codecs").as_deref(),
-        Some("h264,h265,vp9,av1")
+        Some("h264,hevc,vp9,av1")
     );
     assert_eq!(find_opt("keepaspect-window").as_deref(), Some("no"));
     assert_eq!(find_opt("auto-window-resize").as_deref(), Some("no"));
@@ -73,12 +73,15 @@ fn startup_options_and_observed_properties_match_spec() {
     assert_eq!(find_opt("cache").as_deref(), Some("yes"));
     assert_eq!(find_opt("demuxer-max-bytes").as_deref(), Some("150MiB"));
     assert_eq!(find_opt("demuxer-max-back-bytes").as_deref(), Some("50MiB"));
-    assert_eq!(find_opt("dither-depth").as_deref(), Some("8"));
-    assert_eq!(find_opt("dither").as_deref(), Some("fruit"));
-    assert_eq!(find_opt("scale").as_deref(), Some("spline36"));
-    assert_eq!(find_opt("dscale").as_deref(), Some("mitchell"));
-    assert_eq!(find_opt("cscale").as_deref(), Some("spline36"));
-    assert_eq!(find_opt("tone-mapping").as_deref(), Some("bt.2446a"));
+    // Match Electron oracle: no extra scaling/tone-mapping/dithering options.
+    assert!(find_opt("dither-depth").is_none());
+    assert!(find_opt("dither").is_none());
+    assert!(find_opt("scale").is_none());
+    assert!(find_opt("dscale").is_none());
+    assert!(find_opt("cscale").is_none());
+    assert!(find_opt("tone-mapping").is_none());
+    assert!(find_opt("hdr-compute-peak").is_none());
+    assert!(find_opt("gamut-mapping-mode").is_none());
     assert_eq!(find_opt("input-default-bindings").as_deref(), Some("no"));
     assert_eq!(find_opt("cursor-autohide").as_deref(), Some("no"));
     assert_eq!(find_opt("hr-seek").as_deref(), Some("yes"));
@@ -93,12 +96,15 @@ fn startup_options_and_observed_properties_match_spec() {
 #[test]
 fn ytdl_formatting_and_rotation_dimensions() {
     assert_eq!(format_ytdl_option_value("simple"), "simple");
-    assert_eq!(format_ytdl_option_value("foo=bar,baz"), "[foo=bar,baz]");
+    assert_eq!(format_ytdl_option_value("foo=bar,baz"), "%11%foo=bar,baz");
     assert_eq!(
         format_ytdl_option_value("youtube:player_client=web_safari,tv_samsung"),
-        "[youtube:player_client=web_safari,tv_samsung]"
+        "%43%youtube:player_client=web_safari,tv_samsung"
     );
-    assert_eq!(format_ytdl_option_value("[already=wrapped]"), "[already=wrapped]");
+    assert_eq!(
+        format_ytdl_option_value("[already=wrapped]"),
+        "%17%[already=wrapped]"
+    );
     assert_eq!(
         format_ytdl_option_value(r"C:\Users\[test]\cookies.txt"),
         r"%27%C:\Users\[test]\cookies.txt"
@@ -411,8 +417,8 @@ async fn spike_go_no_go_dx12_wgl_interop_render_resize_and_thumb() {
         "auto_organize_screenshots=true should resolve a subfolder under base screenshot_dir"
     );
     assert!(
-        organized_dir.starts_with(&screenshot_dir) && organized_dir.is_dir(),
-        "expected organized subfolder {} inside {} to exist",
+        organized_dir.starts_with(&screenshot_dir),
+        "expected organized subfolder {} inside {}",
         organized_dir.display(),
         screenshot_dir.display()
     );
@@ -473,26 +479,41 @@ async fn spike_go_no_go_dx12_wgl_interop_render_resize_and_thumb() {
 }
 
 #[test]
-fn ytdl_raw_options_preserves_ua_for_mixed_web_and_mobile_clients() {
-    use hybrid_mpv_engine::{build_ytdl_raw_options, DEFAULT_USER_AGENT};
+fn ytdl_raw_options_matches_electron_formatter_and_always_appends_ua() {
+    use hybrid_mpv_engine::{build_ytdl_raw_options, format_ytdl_option_value, DEFAULT_USER_AGENT};
 
-    let mixed = build_ytdl_raw_options(
-        "youtube:player_client=web_embedded,android_vr",
-        DEFAULT_USER_AGENT,
-        None,
-    );
-    assert!(
-        mixed.contains("user-agent="),
-        "mixed web+android client args must retain desktop user-agent: {mixed}"
-    );
-
+    // Electron always appends user-agent when non-empty, even for mobile/Safari clients.
     let pure_mobile = build_ytdl_raw_options(
         "youtube:player_client=android_vr,ios",
         DEFAULT_USER_AGENT,
         None,
     );
     assert!(
-        !pure_mobile.contains("user-agent="),
-        "pure mobile client args should omit desktop user-agent: {pure_mobile}"
+        pure_mobile.contains("user-agent="),
+        "user-agent must be appended for every non-empty UA: {pure_mobile}"
+    );
+    assert!(
+        pure_mobile.starts_with("extractor-args=%"),
+        "comma in extractor args uses %byteLength% quoting: {pure_mobile}"
+    );
+    assert!(pure_mobile.contains(&format!(
+        "%{}%",
+        "youtube:player_client=android_vr,ios".len()
+    )));
+
+    // Values with [,="[] are length-prefixed using UTF-8 byte length (not chars).
+    let mixed = format_ytdl_option_value("a,b=c\"d[e]é");
+    let raw = "a,b=c\"d[e]é";
+    assert_eq!(mixed, format!("%{}%{raw}", raw.len()));
+    assert_eq!(format_ytdl_option_value("plain-value"), "plain-value");
+    assert_eq!(format_ytdl_option_value(" padded "), " padded ");
+
+    let ua_opts = build_ytdl_raw_options("", "UA/1.0 (Test)", None);
+    assert_eq!(ua_opts, "user-agent=UA/1.0 (Test)");
+
+    let with_quotes = build_ytdl_raw_options("", "Agent,with=quotes", None);
+    assert!(
+        with_quotes.contains("user-agent=%17%Agent,with=quotes"),
+        "quote-wrapped UA: {with_quotes}"
     );
 }

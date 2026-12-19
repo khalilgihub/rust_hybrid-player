@@ -3,8 +3,10 @@ use hybrid_core::binary_resolver::{
     resolve_yt_dlp_binary, ResolveOptions,
 };
 use hybrid_core::db::{
-    load_database, save_database_atomic, Database, Preferences, ALL_PREFERENCE_KEYS, HISTORY_LIMIT,
-    MEMORY_MAP_LIMIT, RECENT_FILES_LIMIT, SUBTITLE_DELAY_MAX_MS, SUBTITLE_DELAY_MIN_MS,
+    load_database, normalize_string, sanitize_custom_shortcuts, sanitize_equalizer_bands,
+    sanitize_preference, save_database_atomic, Database, Preferences, ALL_PREFERENCE_KEYS,
+    HISTORY_LIMIT, MEMORY_MAP_LIMIT, RECENT_FILES_LIMIT, SUBTITLE_DELAY_MAX_MS,
+    SUBTITLE_DELAY_MIN_MS,
 };
 use hybrid_core::equalizer::{
     build_mpv_af_value, generate_filter_string, EqualizerPreset, EqualizerState, EQ_BAND_COUNT,
@@ -252,7 +254,7 @@ fn equalizer_18_band_positional_syntax_and_zero_reset() {
 
 #[test]
 fn shortcuts_catalog_52_entries_6_categories_and_rebinding() {
-    assert_eq!(SHORTCUT_CATALOG.len(), 52);
+    assert_eq!(SHORTCUT_CATALOG.len(), 53);
     assert_eq!(SHORTCUT_CATEGORIES.len(), 6);
     assert_eq!(VALID_SCREENSHOT_MOUSE_BUTTONS, [-1, 1, 3, 4]);
 
@@ -384,9 +386,13 @@ fn playlist_filters_subs_shuffles_without_repeat_and_restarts_previous() {
     }
     visited.sort();
     assert_eq!(visited, vec![0, 1, 2]);
-    // With repeat::None, both auto_advance and manual next stop once all played
+    // With repeat::None, exhaustion clears the shuffle cycle and ends playback;
+    // the next request starts a fresh cycle (oracle playlist.js:282-286).
     assert_eq!(pl.play_next(true), NavigationAction::None);
-    assert_eq!(pl.play_next(false), NavigationAction::None);
+    match pl.play_next(false) {
+        NavigationAction::PlayIndex(idx) => assert!(idx < 3),
+        other => panic!("expected fresh shuffle cycle, got {other:?}"),
+    }
 
     pl.repeat = RepeatMode::One;
     let cur = pl.current_index as usize;
@@ -586,6 +592,17 @@ fn media_folder_resolver_all_8_scenarios_plus_dos_reserved() {
     assert_eq!(sanitize_windows_name("com9"), "com9_");
     assert_eq!(sanitize_windows_name("LPT1"), "LPT1_");
     assert_eq!(sanitize_windows_name("nul"), "nul_");
+    assert_eq!(sanitize_windows_name("CON.txt"), "CON_.txt");
+    assert_eq!(sanitize_windows_name("nul .tar.gz"), "nul_.tar.gz");
+    // Trailing characters exposed by the 80-char cap must be trimmed too.
+    let long_space = format!("{} ", "a".repeat(79));
+    assert_eq!(sanitize_windows_name(&long_space), "a".repeat(79));
+    let long_dot = format!("{}.", "b".repeat(79));
+    assert_eq!(sanitize_windows_name(&long_dot), "b".repeat(79));
+    assert_eq!(sanitize_windows_name("."), "");
+    assert_eq!(sanitize_windows_name(".."), "");
+    assert_eq!(sanitize_windows_name("   "), "");
+    assert_eq!(sanitize_windows_name(" - "), "");
     assert_eq!(
         strip_bracket_tags("[Judas] Inception (2010) [1080p] (x265)"),
         "Inception (2010)"
@@ -863,7 +880,9 @@ fn media_scanner_rejects_windows_ntfs_directory_junction() {
 #[test]
 fn media_scanner_classifies_windows_reparse_tags_for_onedrive_and_junctions() {
     // NTFS junctions, symlinks, other name surrogates, DFS/NFS network links, and zero/unknown must be rejected
-    assert!(is_disallowed_windows_reparse_tag(IO_REPARSE_TAG_MOUNT_POINT));
+    assert!(is_disallowed_windows_reparse_tag(
+        IO_REPARSE_TAG_MOUNT_POINT
+    ));
     assert!(is_disallowed_windows_reparse_tag(IO_REPARSE_TAG_SYMLINK));
     assert!(is_disallowed_windows_reparse_tag(0xA000_001D)); // IO_REPARSE_TAG_LX_SYMLINK
     assert!(is_disallowed_windows_reparse_tag(0x2000_1234)); // custom name surrogate
@@ -893,4 +912,160 @@ fn media_scanner_classifies_windows_reparse_tags_for_onedrive_and_junctions() {
     assert!(!is_cloud_placeholder_reparse_tag(0x8000_0017));
     assert!(!is_disallowed_windows_reparse_tag(0x8000_0017)); // IO_REPARSE_TAG_WOF
     assert!(!is_disallowed_windows_reparse_tag(0x8000_0013)); // IO_REPARSE_TAG_DEDUP
+}
+
+#[test]
+fn preference_sanitizer_emulates_js_coercion_and_utf16_lengths() {
+    // `clampNumber` uses `Number(value)`: null/[]/"" coerce to 0, {} to NaN.
+    for nullish in [json!(null), json!([]), json!("")] {
+        assert_eq!(
+            sanitize_preference("subFontSize", &nullish),
+            Some(json!(12.0))
+        );
+        assert_eq!(
+            sanitize_preference("subBgOpacity", &nullish),
+            Some(json!(0.0))
+        );
+    }
+    assert_eq!(
+        sanitize_preference("subFontSize", &json!({})),
+        Some(json!(28.0))
+    );
+    assert_eq!(
+        sanitize_preference("subBgOpacity", &json!({})),
+        Some(json!(0.6))
+    );
+    assert_eq!(
+        sanitize_preference("subFontSize", &json!("48")),
+        Some(json!(48.0))
+    );
+    assert_eq!(
+        sanitize_preference("seekStep", &json!("0x0a")),
+        Some(json!(10))
+    );
+    assert_eq!(sanitize_preference("seekStep", &json!(null)), None);
+    assert_eq!(
+        sanitize_preference("screenshotMouseButton", &json!(true)),
+        Some(json!(1))
+    );
+    assert_eq!(
+        sanitize_preference("screenshotMouseButton", &json!("-1")),
+        Some(json!(-1))
+    );
+    assert_eq!(
+        sanitize_preference("screenshotFormat", &json!(["JPEG"])),
+        Some(json!("jpg"))
+    );
+    assert_eq!(sanitize_preference("screenshotFormat", &json!(null)), None);
+
+    // `!!value` boolean coercion.
+    assert_eq!(
+        sanitize_preference("volumeBoost", &json!([])),
+        Some(json!(true))
+    );
+    assert_eq!(
+        sanitize_preference("volumeBoost", &json!(0)),
+        Some(json!(false))
+    );
+    assert_eq!(
+        sanitize_preference("volumeBoost", &json!("0")),
+        Some(json!(true))
+    );
+
+    assert_eq!(
+        sanitize_equalizer_bands(&json!([null, "3", [], "x", true])),
+        Some(vec![0.0, 3.0, 0.0, 0.0, 1.0])
+    );
+
+    // JS string `.length` counts UTF-16 code units, not Unicode scalars.
+    let emoji = "\u{1F600}";
+    assert!(normalize_string(&emoji.repeat(40), 80, true).is_some());
+    assert_eq!(normalize_string(&emoji.repeat(41), 80, true), None);
+    assert_eq!(
+        normalize_string(&"a".repeat(80), 80, true).map(|s| s.len()),
+        Some(80)
+    );
+    assert_eq!(normalize_string(&"a".repeat(81), 80, true), None);
+
+    let shortcut_obj = json!({
+        "fullscreen": emoji.repeat(40),
+        emoji.repeat(40): "KeyG",
+        emoji.repeat(41): "KeyH",
+        "badBinding": emoji.repeat(41),
+    });
+    let shortcuts = sanitize_custom_shortcuts(&shortcut_obj).unwrap();
+    assert_eq!(shortcuts.len(), 2);
+    assert_eq!(
+        shortcuts.get("fullscreen").map(String::as_str),
+        Some(emoji.repeat(40).as_str())
+    );
+    assert_eq!(
+        shortcuts.get(emoji.repeat(40).as_str()).map(String::as_str),
+        Some("KeyG")
+    );
+}
+
+#[test]
+fn playlist_filter_title_only_and_shuffle_repeat_edges() {
+    let mut pl = PlaylistState::new();
+    let mut title_only = PlaylistItem::from_path("C:/vids/needle.mp4", false);
+    title_only.title = "Other Name".to_string();
+    let mut path_only = PlaylistItem::from_path("C:/vids/other.mp4", false);
+    path_only.title = "Needle In Title".to_string();
+    pl.add_item(title_only);
+    pl.add_item(path_only);
+    pl.search_query = "needle".to_string();
+    assert_eq!(pl.filtered_indices(), vec![1]);
+    pl.search_query = "needle.mp4".to_string();
+    assert!(pl.filtered_indices().is_empty());
+
+    // Single-item shuffle with no current index still starts the sole item.
+    let mut single = PlaylistState::new();
+    single.add_item(PlaylistItem::from_path("C:/vids/one.mp4", false));
+    single.set_shuffle(true);
+    assert_eq!(single.play_next(false), NavigationAction::PlayIndex(0));
+    assert_eq!(single.play_next(false), NavigationAction::None);
+
+    // Shuffle exhaustion clears the cycle; repeat-all picks a fresh random index.
+    let mut all = PlaylistState::new();
+    all.add_paths([
+        ("C:/vids/a.mp4".to_string(), false),
+        ("C:/vids/b.mp4".to_string(), false),
+        ("C:/vids/c.mp4".to_string(), false),
+    ]);
+    all.set_current_index(0);
+    all.set_shuffle(true);
+    all.repeat = RepeatMode::All;
+    for _ in 0..2 {
+        assert!(matches!(
+            all.play_next(false),
+            NavigationAction::PlayIndex(_)
+        ));
+    }
+    match all.play_next(false) {
+        NavigationAction::PlayIndex(idx) => assert!(idx < 3),
+        other => panic!("repeat-all shuffle should start a new cycle, got {other:?}"),
+    }
+
+    // Repeat-one repeats only on auto-advance; manual advance at shuffle exhaustion stops.
+    all.repeat = RepeatMode::One;
+    let current = all.current_index as usize;
+    assert_eq!(all.play_next(true), NavigationAction::PlayIndex(current));
+    let mut one = PlaylistState::new();
+    one.add_paths([
+        ("C:/vids/a.mp4".to_string(), false),
+        ("C:/vids/b.mp4".to_string(), false),
+    ]);
+    one.set_current_index(0);
+    one.set_shuffle(true);
+    one.repeat = RepeatMode::One;
+    assert!(matches!(
+        one.play_next(false),
+        NavigationAction::PlayIndex(_)
+    ));
+    assert_eq!(one.play_next(false), NavigationAction::None);
+    assert!(matches!(
+        one.play_next(false),
+        NavigationAction::PlayIndex(_)
+    ));
 }

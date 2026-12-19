@@ -10,20 +10,27 @@ use std::ffi::c_void;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
 use windows::core::{Interface, GUID, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_PIPE_CONNECTED, HANDLE, HWND,
-    PROPERTYKEY, STILL_ACTIVE,
+    CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, ERROR_IO_PENDING,
+    ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, HWND, PROPERTYKEY, STILL_ACTIVE, WAIT_OBJECT_0,
 };
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+    TOKEN_USER,
+};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ,
-    FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
+    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL,
+    FILE_FLAG_OVERLAPPED, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
 };
 use windows::Win32::System::Com::StructuredStorage::{
     PropVariantClear, PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
@@ -33,17 +40,19 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READWRITE,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE,
     REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::System::Threading::{
-    CreateMutexW, GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateEventW, CreateMutexW, GetCurrentProcess, GetExitCodeProcess, OpenProcess,
+    OpenProcessToken, ResetEvent, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::System::Variant::VT_LPWSTR;
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::{
     IShellLinkW, SHChangeNotify, SHFileOperationW, SetCurrentProcessExplicitAppUserModelID,
@@ -106,43 +115,139 @@ pub fn set_display_sleep_inhibited(inhibit: bool) -> bool {
     unsafe { SetThreadExecutionState(flags) != 0 }
 }
 
-/// Stateful RAII helper that inhibits Windows display sleep/screensaver only while active
-/// and restores `ES_CONTINUOUS` automatically on drop.
+/// Stateful RAII helper that inhibits Windows display sleep/screensaver only while active.
+///
+/// Uses a kernel power request (`PowerCreateRequest` / `PowerSetRequest`) rather than the
+/// thread-affine `SetThreadExecutionState`, so the inhibitor can be moved, toggled, or dropped
+/// from any thread without leaving stale execution-state flags on the creating thread.
 #[derive(Debug, Default)]
 pub struct DisplaySleepInhibitor {
-    active: bool,
+    request: Option<isize>,
 }
 
 impl DisplaySleepInhibitor {
     pub fn new() -> Self {
-        Self { active: false }
+        Self { request: None }
     }
 
     pub fn set_inhibited(&mut self, inhibit: bool) {
-        if self.active != inhibit {
-            self.active = inhibit;
-            let _ = set_display_sleep_inhibited(inhibit);
+        if inhibit {
+            if self.request.is_none() {
+                self.request = acquire_display_sleep_request();
+            }
+        } else {
+            release_display_sleep_request(self.request.take());
         }
     }
 
     pub fn is_inhibited(&self) -> bool {
-        self.active
+        self.request.is_some()
     }
 }
 
 impl Drop for DisplaySleepInhibitor {
     fn drop(&mut self) {
-        if self.active {
-            self.active = false;
-            let _ = set_display_sleep_inhibited(false);
+        release_display_sleep_request(self.request.take());
+    }
+}
+
+fn acquire_display_sleep_request() -> Option<isize> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Power::{
+        PowerCreateRequest, PowerRequestDisplayRequired, PowerRequestSystemRequired,
+        PowerSetRequest,
+    };
+    use windows_sys::Win32::System::Threading::{
+        POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0,
+    };
+
+    let mut reason: Vec<u16> = "Hybrid Player playback"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let context = REASON_CONTEXT {
+        Version: 0,
+        Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+        Reason: REASON_CONTEXT_0 {
+            SimpleReasonString: reason.as_mut_ptr(),
+        },
+    };
+    unsafe {
+        let handle = PowerCreateRequest(&context);
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return None;
         }
+        let display_ok = PowerSetRequest(handle, PowerRequestDisplayRequired) != 0;
+        let system_ok = PowerSetRequest(handle, PowerRequestSystemRequired) != 0;
+        if !display_ok || !system_ok {
+            let _ = CloseHandle(handle);
+            return None;
+        }
+        Some(handle as isize)
+    }
+}
+
+fn release_display_sleep_request(request: Option<isize>) {
+    use windows_sys::Win32::System::Power::{
+        PowerClearRequest, PowerRequestDisplayRequired, PowerRequestSystemRequired,
+    };
+
+    let Some(request) = request else {
+        return;
+    };
+    let handle = request as windows_sys::Win32::Foundation::HANDLE;
+    unsafe {
+        // Closing the request handle also releases any outstanding requests; the explicit
+        // clears keep the intent obvious and are harmless if the process is exiting.
+        let _ = PowerClearRequest(handle, PowerRequestDisplayRequired);
+        let _ = PowerClearRequest(handle, PowerRequestSystemRequired);
+        let _ = windows_sys::Win32::Foundation::CloseHandle(handle);
     }
 }
 
 // ─── High-Resolution Timer (timeBeginPeriod(1)) ──────────────────────────────
 
-static HIGH_RES_REFCOUNT: AtomicUsize = AtomicUsize::new(0);
-static HIGH_RES_ACTIVE_FLAG: AtomicBool = AtomicBool::new(false);
+#[derive(Debug, Default)]
+struct HighResTimerState {
+    /// Number of active holders (RAII guards plus the imperative toggle).
+    holders: usize,
+    /// Whether the imperative `set_high_res_timer(true)` hold is active.
+    toggle_active: bool,
+}
+
+/// One lock protects both the holder count and the Win32 timer calls, so
+/// `timeBeginPeriod` / `timeEndPeriod` can never be reordered across threads.
+static HIGH_RES_TIMER: Mutex<HighResTimerState> = Mutex::new(HighResTimerState {
+    holders: 0,
+    toggle_active: false,
+});
+
+fn high_res_lock() -> std::sync::MutexGuard<'static, HighResTimerState> {
+    HIGH_RES_TIMER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn high_res_acquire_locked(state: &mut HighResTimerState) {
+    if state.holders == 0 {
+        unsafe {
+            timeBeginPeriod(1);
+        }
+    }
+    state.holders += 1;
+}
+
+fn high_res_release_locked(state: &mut HighResTimerState) {
+    if state.holders == 0 {
+        return;
+    }
+    state.holders -= 1;
+    if state.holders == 0 {
+        unsafe {
+            timeEndPeriod(1);
+        }
+    }
+}
 
 /// RAII guard calling `timeBeginPeriod(1)` on creation and `timeEndPeriod(1)` on drop.
 #[derive(Debug)]
@@ -152,41 +257,28 @@ pub struct HighResTimerGuard {
 
 impl HighResTimerGuard {
     pub fn acquire() -> Self {
-        if HIGH_RES_REFCOUNT.fetch_add(1, Ordering::AcqRel) == 0 {
-            unsafe {
-                timeBeginPeriod(1);
-            }
-        }
+        high_res_acquire_locked(&mut high_res_lock());
         Self { _private: () }
     }
 }
 
 impl Drop for HighResTimerGuard {
     fn drop(&mut self) {
-        if HIGH_RES_REFCOUNT.fetch_sub(1, Ordering::AcqRel) == 1 {
-            unsafe {
-                timeEndPeriod(1);
-            }
-        }
+        high_res_release_locked(&mut high_res_lock());
     }
 }
 
 /// Imperative toggle matching `setHighResTimer(active)` in `ipc-handlers.js:462-473`.
 pub fn set_high_res_timer(active: bool) {
+    let mut state = high_res_lock();
     if active {
-        if !HIGH_RES_ACTIVE_FLAG.swap(true, Ordering::AcqRel)
-            && HIGH_RES_REFCOUNT.fetch_add(1, Ordering::AcqRel) == 0
-        {
-            unsafe {
-                timeBeginPeriod(1);
-            }
+        if !state.toggle_active {
+            state.toggle_active = true;
+            high_res_acquire_locked(&mut state);
         }
-    } else if HIGH_RES_ACTIVE_FLAG.swap(false, Ordering::AcqRel)
-        && HIGH_RES_REFCOUNT.fetch_sub(1, Ordering::AcqRel) == 1
-    {
-        unsafe {
-            timeEndPeriod(1);
-        }
+    } else if state.toggle_active {
+        state.toggle_active = false;
+        high_res_release_locked(&mut state);
     }
 }
 
@@ -236,6 +328,252 @@ pub fn decode_pipe_args(bytes: &[u8]) -> Option<Vec<String>> {
     Some(out)
 }
 
+struct PipeSecurityAttributes {
+    sd: PSECURITY_DESCRIPTOR,
+    sa: SECURITY_ATTRIBUTES,
+}
+
+impl Drop for PipeSecurityAttributes {
+    fn drop(&mut self) {
+        if !self.sd.0.is_null() {
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(self.sd.0)));
+            }
+        }
+    }
+}
+
+/// Reads the `TokenUser` SID buffer for `token` into an aligned allocation.
+unsafe fn token_user_buffer(token: HANDLE) -> Option<Vec<u64>> {
+    let mut needed = 0u32;
+    let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+    if needed == 0 {
+        return None;
+    }
+    let mut buf: Vec<u64> = vec![0; (needed as usize).div_ceil(8).max(1)];
+    GetTokenInformation(
+        token,
+        TokenUser,
+        Some(buf.as_mut_ptr() as *mut c_void),
+        needed,
+        &mut needed,
+    )
+    .ok()?;
+    Some(buf)
+}
+
+fn current_process_user_token_buffer() -> Option<Vec<u64>> {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let buf = token_user_buffer(token);
+        let _ = CloseHandle(token);
+        buf
+    }
+}
+
+fn current_user_sid_string() -> Option<String> {
+    let buf = current_process_user_token_buffer()?;
+    unsafe {
+        let sid = (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid;
+        let mut sid_string = PWSTR::null();
+        ConvertSidToStringSidW(sid, &mut sid_string).ok()?;
+        let result = sid_string.to_string().ok();
+        let _ = LocalFree(Some(HLOCAL(sid_string.0 as *mut c_void)));
+        result
+    }
+}
+
+/// Builds an explicit DACL that grants full control only to the current user and SYSTEM
+/// (`D:P` = protected DACL, no inherited ACEs).
+fn build_pipe_security_attributes() -> Option<PipeSecurityAttributes> {
+    let sid = current_user_sid_string().unwrap_or_else(|| "OW".to_string());
+    let sddl = format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)");
+    let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(wide.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+        .ok()?;
+    }
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: false.into(),
+    };
+    Some(PipeSecurityAttributes { sd, sa })
+}
+
+const PIPE_TOKEN_LEN: usize = 32;
+
+fn generate_pipe_token() -> [u8; PIPE_TOKEN_LEN] {
+    let mut token = [0u8; PIPE_TOKEN_LEN];
+    let mut filled_by_os = false;
+    unsafe {
+        let mut first = windows_sys::core::GUID::from_u128(0);
+        let mut second = windows_sys::core::GUID::from_u128(0);
+        if windows_sys::Win32::System::Com::CoCreateGuid(&mut first) == 0
+            && windows_sys::Win32::System::Com::CoCreateGuid(&mut second) == 0
+        {
+            let b1 = std::slice::from_raw_parts(&first as *const _ as *const u8, 16);
+            let b2 = std::slice::from_raw_parts(&second as *const _ as *const u8, 16);
+            token[..16].copy_from_slice(b1);
+            token[16..].copy_from_slice(b2);
+            filled_by_os = true;
+        }
+    }
+    if !filled_by_os {
+        // Extremely unlikely fallback: mix time, pid, and stack address.
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id() as u128;
+        let stack_marker = &token as *const _ as usize as u128;
+        let mut state = nanos ^ (pid << 64) ^ stack_marker.rotate_left(17);
+        for chunk in token.chunks_mut(8) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            chunk.copy_from_slice(&(state as u64).to_le_bytes()[..chunk.len()]);
+        }
+    }
+    token
+}
+
+fn single_instance_token_path(pipe_name: &str) -> Option<PathBuf> {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in pipe_name.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("TEMP").map(PathBuf::from))
+        .unwrap_or_else(std::env::temp_dir);
+    Some(
+        base.join("hybrid-player")
+            .join(format!("single-instance-{hash:016x}.token")),
+    )
+}
+
+fn write_pipe_token_file(path: &Path, token: &[u8; PIPE_TOKEN_LEN]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    fs::write(&tmp, token)?;
+    match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = fs::remove_file(&tmp);
+            Err(err)
+        }
+    }
+}
+
+fn read_pipe_token_file(path: &Path) -> Option<[u8; PIPE_TOKEN_LEN]> {
+    let bytes = fs::read(path).ok()?;
+    if bytes.len() != PIPE_TOKEN_LEN {
+        return None;
+    }
+    let mut token = [0u8; PIPE_TOKEN_LEN];
+    token.copy_from_slice(&bytes);
+    Some(token)
+}
+
+fn tokens_equal_constant_time(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn encode_authenticated_pipe_packet(token: &[u8; PIPE_TOKEN_LEN], args: &[String]) -> Vec<u8> {
+    let args_packet = encode_pipe_args(args);
+    let mut packet = Vec::with_capacity(PIPE_TOKEN_LEN + args_packet.len());
+    packet.extend_from_slice(token);
+    packet.extend_from_slice(&args_packet);
+    packet
+}
+
+fn decode_authenticated_pipe_packet(
+    payload: &[u8],
+    expected_token: &[u8; PIPE_TOKEN_LEN],
+) -> Option<Vec<String>> {
+    if payload.len() < PIPE_TOKEN_LEN {
+        return None;
+    }
+    if !tokens_equal_constant_time(&payload[..PIPE_TOKEN_LEN], expected_token) {
+        return None;
+    }
+    decode_pipe_args(&payload[PIPE_TOKEN_LEN..]).and_then(sanitize_forwarded_args)
+}
+
+fn is_allowed_forwarded_arg(arg: &str) -> bool {
+    if arg.is_empty() || arg.len() > 4096 || arg.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    if arg == "--focus" || arg == "--focus-only" {
+        return true;
+    }
+    // Reject arbitrary flag injection; forwarded inputs are only URLs or file paths.
+    if arg.starts_with('-') {
+        return false;
+    }
+    let lower = arg.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("rtsp://")
+        || lower.starts_with("rtmp://")
+        || lower.starts_with("rtmps://")
+        || lower.starts_with("srt://")
+        || !lower.contains("://")
+}
+
+fn sanitize_forwarded_args(args: Vec<String>) -> Option<Vec<String>> {
+    if args.is_empty() || args.len() > 32 {
+        return None;
+    }
+    if args.iter().all(|a| is_allowed_forwarded_arg(a)) {
+        Some(args)
+    } else {
+        None
+    }
+}
+
+/// Waits for an overlapped pipe operation to complete while remaining responsive to `stop`.
+/// Returns the transferred byte count on success, or `None` on error/cancellation/stop.
+fn wait_overlapped_operation(pipe: HANDLE, ov: &mut OVERLAPPED, stop: &AtomicBool) -> Option<u32> {
+    loop {
+        let wait = unsafe { WaitForSingleObject(ov.hEvent, 50) };
+        if wait == WAIT_OBJECT_0 {
+            let mut bytes = 0u32;
+            return unsafe {
+                GetOverlappedResult(pipe, ov as *const OVERLAPPED, &mut bytes, false)
+            }
+            .ok()
+            .map(|_| bytes);
+        }
+        if stop.load(Ordering::Acquire) {
+            unsafe {
+                let _ = CancelIoEx(pipe, Some(ov as *const OVERLAPPED));
+                let mut bytes = 0u32;
+                let _ = GetOverlappedResult(pipe, ov as *const OVERLAPPED, &mut bytes, true);
+            }
+            return None;
+        }
+    }
+}
+
 /// Role returned by [`SingleInstance::acquire`].
 pub enum SingleInstanceOutcome {
     /// This process acquired the mutex and now owns the named-pipe server.
@@ -248,6 +586,8 @@ pub enum SingleInstanceOutcome {
 pub struct SingleInstanceServer {
     mutex_handle: isize,
     pipe_name: String,
+    token: [u8; PIPE_TOKEN_LEN],
+    token_path: PathBuf,
     stop: Arc<AtomicBool>,
     listener_thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -294,9 +634,25 @@ impl SingleInstanceServer {
             return Ok(SingleInstanceOutcome::SecondaryForwarded);
         }
 
+        let token = generate_pipe_token();
+        let token_path = single_instance_token_path(&effective_pipe).ok_or_else(|| {
+            Win32ShellError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                "failed to resolve single-instance token path",
+            ))
+        })?;
+        if let Err(err) = write_pipe_token_file(&token_path, &token) {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            return Err(Win32ShellError::Io(err));
+        }
+
         Ok(SingleInstanceOutcome::Primary(Self {
             mutex_handle: handle.0 as isize,
             pipe_name: effective_pipe,
+            token,
+            token_path,
             stop: Arc::new(AtomicBool::new(false)),
             listener_thread: Mutex::new(None),
         }))
@@ -309,25 +665,35 @@ impl SingleInstanceServer {
         F: FnMut(Vec<String>) + Send + 'static,
     {
         let pipe_name = self.pipe_name.clone();
+        let expected_token = self.token;
         let stop = Arc::clone(&self.stop);
         let raw_hwnd = focus_hwnd.map(|h| h.0 as isize).unwrap_or(0);
 
         let handle = std::thread::spawn(move || {
             let wide_pipe = to_wide_null(&pipe_name);
+            let Some(security) = build_pipe_security_attributes() else {
+                eprintln!(
+                    "[hybrid-shell] single-instance pipe disabled: failed to build security descriptor"
+                );
+                return;
+            };
+            let Ok(io_event) = (unsafe { CreateEventW(None, true, false, PCWSTR::null()) }) else {
+                return;
+            };
             while !stop.load(Ordering::Acquire) {
                 let pipe = unsafe {
                     CreateNamedPipeW(
                         PCWSTR(wide_pipe.as_ptr()),
-                        PIPE_ACCESS_INBOUND,
+                        PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED,
                         PIPE_TYPE_BYTE
                             | PIPE_READMODE_BYTE
                             | PIPE_WAIT
-                            | windows::Win32::System::Pipes::PIPE_REJECT_REMOTE_CLIENTS,
+                            | PIPE_REJECT_REMOTE_CLIENTS,
                         PIPE_UNLIMITED_INSTANCES,
                         4096,
                         4096,
                         0,
-                        None,
+                        Some(&security.sa as *const SECURITY_ATTRIBUTES),
                     )
                 };
                 if pipe.is_invalid() {
@@ -335,9 +701,8 @@ impl SingleInstanceServer {
                     continue;
                 }
 
-                // Close the race where shutdown sets `stop` (and pokes) after the
-                // loop condition was checked but before this pipe existed: without
-                // this check the thread could block forever in ConnectNamedPipe.
+                // Close the race where shutdown sets `stop` after the loop condition
+                // was checked but before this pipe existed.
                 if stop.load(Ordering::Acquire) {
                     unsafe {
                         let _ = CloseHandle(pipe);
@@ -345,9 +710,20 @@ impl SingleInstanceServer {
                     break;
                 }
 
-                let connected = match unsafe { ConnectNamedPipe(pipe, None) } {
+                unsafe {
+                    let _ = ResetEvent(io_event);
+                }
+                let mut connect_ov = OVERLAPPED {
+                    hEvent: io_event,
+                    ..Default::default()
+                };
+                let connected = match unsafe { ConnectNamedPipe(pipe, Some(&mut connect_ov)) } {
                     Ok(()) => true,
-                    Err(e) => e.code().0 as u32 == ERROR_PIPE_CONNECTED.0,
+                    Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => true,
+                    Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
+                        wait_overlapped_operation(pipe, &mut connect_ov, &stop).is_some()
+                    }
+                    Err(_) => false,
                 };
 
                 if stop.load(Ordering::Acquire) {
@@ -362,21 +738,47 @@ impl SingleInstanceServer {
                     let mut payload = Vec::new();
                     let mut chunk = [0u8; 4096];
                     loop {
-                        let mut read_bytes = 0u32;
-                        let ok = unsafe {
-                            ReadFile(pipe, Some(&mut chunk), Some(&mut read_bytes), None)
-                        };
-                        if ok.is_err() || read_bytes == 0 {
+                        if stop.load(Ordering::Acquire) {
                             break;
                         }
-                        payload.extend_from_slice(&chunk[..read_bytes as usize]);
+                        unsafe {
+                            let _ = ResetEvent(io_event);
+                        }
+                        let mut read_ov = OVERLAPPED {
+                            hEvent: io_event,
+                            ..Default::default()
+                        };
+                        let mut read_bytes = 0u32;
+                        let bytes = match unsafe {
+                            ReadFile(
+                                pipe,
+                                Some(&mut chunk),
+                                Some(&mut read_bytes),
+                                Some(&mut read_ov),
+                            )
+                        } {
+                            Ok(()) => read_bytes,
+                            Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
+                                match wait_overlapped_operation(pipe, &mut read_ov, &stop) {
+                                    Some(n) => n,
+                                    None => break,
+                                }
+                            }
+                            Err(_) => break,
+                        };
+                        if bytes == 0 {
+                            break;
+                        }
+                        payload.extend_from_slice(&chunk[..bytes as usize]);
                         if payload.len() > 256 * 1024 {
                             break;
                         }
                     }
 
                     if !payload.is_empty() && !stop.load(Ordering::Acquire) {
-                        if let Some(args) = decode_pipe_args(&payload) {
+                        if let Some(args) =
+                            decode_authenticated_pipe_packet(&payload, &expected_token)
+                        {
                             if raw_hwnd != 0 {
                                 let hwnd = HWND(raw_hwnd as *mut c_void);
                                 unsafe {
@@ -399,6 +801,9 @@ impl SingleInstanceServer {
                     let _ = CloseHandle(pipe);
                 }
             }
+            unsafe {
+                let _ = CloseHandle(io_event);
+            }
         });
 
         if let Ok(mut guard) = self.listener_thread.lock() {
@@ -410,15 +815,15 @@ impl SingleInstanceServer {
 impl Drop for SingleInstanceServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        // Poke the pipe so blocking ConnectNamedPipe wakes immediately. A single
-        // attempt is enough: if the listener has not created the pipe yet it
-        // will exit on its own after observing `stop`.
-        poke_pipe_once(&self.pipe_name);
+        // The listener uses overlapped I/O and polls `stop` while waiting, so it
+        // wakes and cancels any pending connect/read within ~50 ms without needing
+        // a self-connect poke (which could block when the only pipe instance is busy).
         if let Ok(mut guard) = self.listener_thread.lock() {
             if let Some(handle) = guard.take() {
                 let _ = handle.join();
             }
         }
+        let _ = fs::remove_file(&self.token_path);
         if self.mutex_handle != 0 {
             unsafe {
                 let _ = CloseHandle(HANDLE(self.mutex_handle as *mut c_void));
@@ -440,13 +845,6 @@ pub fn send_args_over_pipe(pipe_name: &str, args: &[String]) -> Result<()> {
     send_args_over_pipe_with_retries(&effective, args, 60, 100)
 }
 
-/// Single-attempt variant used to wake a listener during shutdown. If the pipe
-/// does not exist yet the listener will observe `stop` at the top of its loop
-/// and exit on its own, so retrying only adds latency to fast shutdowns.
-fn poke_pipe_once(pipe_name: &str) {
-    let _ = send_args_over_pipe_with_retries(pipe_name, &[], 1, 0);
-}
-
 fn send_args_over_pipe_with_retries(
     pipe_name: &str,
     args: &[String],
@@ -454,8 +852,28 @@ fn send_args_over_pipe_with_retries(
     retry_delay_ms: u64,
 ) -> Result<()> {
     let wide_pipe = to_wide_null(pipe_name);
+    let token_path = single_instance_token_path(pipe_name).ok_or_else(|| {
+        Win32ShellError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            "failed to resolve single-instance token path",
+        ))
+    })?;
     let mut last_err = None;
     for attempt in 0..attempts {
+        // The primary writes the per-session secret immediately after creating the
+        // mutex, so a racing secondary may need to retry until the file exists.
+        let Some(token) = read_pipe_token_file(&token_path) else {
+            if attempt + 1 < attempts {
+                if retry_delay_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(retry_delay_ms));
+                }
+                continue;
+            }
+            return Err(Win32ShellError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                "single-instance authentication token was not available",
+            )));
+        };
         let handle = unsafe {
             CreateFileW(
                 PCWSTR(wide_pipe.as_ptr()),
@@ -469,7 +887,7 @@ fn send_args_over_pipe_with_retries(
         };
         match handle {
             Ok(h) => {
-                let packet = encode_pipe_args(args);
+                let packet = encode_authenticated_pipe_packet(&token, args);
                 let mut written = 0u32;
                 let write_res = unsafe { WriteFile(h, Some(&packet), Some(&mut written), None) };
                 unsafe {
@@ -503,12 +921,6 @@ fn send_args_over_pipe_with_retries(
             "failed to connect to single-instance pipe",
         )),
     })
-}
-
-/// Read-only helper check matching `FILE_GENERIC_READ` usage if needed.
-#[allow(dead_code)]
-fn _keep_read_import_used() {
-    let _ = FILE_GENERIC_READ;
 }
 
 // ─── AppUserModelId, HKCU Registry, and Start Menu .lnk ──────────────────────
@@ -877,12 +1289,13 @@ pub fn cleanup_temp_files(temp_dir: &Path, current_pid: u32, is_shutting_down: b
             .strip_prefix("hybrid-player-thumbs-")
             .or_else(|| name.strip_prefix("hybrid-player-input-"))
         {
+            // Only remove strict PID-owned directories. Non-PID entries are never
+            // touched so user/backup directories that happen to share the prefix
+            // (e.g. `hybrid-player-thumbs-backup`) cannot be recursively deleted.
             if let Some(owner_pid) = parse_pid_prefix(rest) {
                 if should_clean_pid(owner_pid) {
                     let _ = fs::remove_dir_all(&full_path);
                 }
-            } else {
-                let _ = fs::remove_dir_all(&full_path);
             }
         } else if name.starts_with("hybrid_screenshot_undo") {
             let pid_opt = name

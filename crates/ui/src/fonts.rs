@@ -1,7 +1,9 @@
 //! Embedded brand & UI fonts (`Sora Local`, `IBM Plex Sans Local`) and
 //! `cosmic-text` shaping, measurement, and glyph rasterization.
 
-use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap};
+use cosmic_text::{
+    Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, SwashCache, Weight, Wrap,
+};
 
 use crate::tokens::FontConfig;
 
@@ -100,6 +102,7 @@ impl TextEngine {
         weight: u16,
         cfg: FontConfig,
         letter_spacing_em: f32,
+        italic: bool,
     ) -> Attrs<'static> {
         let family = match role {
             FontRole::Display => {
@@ -124,7 +127,10 @@ impl TextEngine {
                 }
             }
         };
-        let attrs = Attrs::new().family(family).weight(Weight(weight));
+        let mut attrs = Attrs::new().family(family).weight(Weight(weight));
+        if italic {
+            attrs = attrs.style(Style::Italic);
+        }
         if letter_spacing_em.abs() > 1e-4 {
             attrs.letter_spacing(letter_spacing_em)
         } else {
@@ -142,10 +148,17 @@ impl TextEngine {
         weight: u16,
         cfg: FontConfig,
         letter_spacing_px: f32,
+        italic: bool,
     ) -> TextMetrics {
         let metrics = Metrics::new(font_size.max(1.0), line_height.max(1.0));
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
-        let attrs = self.resolve_attrs(role, weight, cfg, letter_spacing_px / font_size.max(1.0));
+        let attrs = self.resolve_attrs(
+            role,
+            weight,
+            cfg,
+            letter_spacing_px / font_size.max(1.0),
+            italic,
+        );
         let mut borrowed = buffer.borrow_with(&mut self.font_system);
         borrowed.set_wrap(Wrap::None);
         borrowed.set_size(None, None);
@@ -180,6 +193,32 @@ impl TextEngine {
         cfg: FontConfig,
         letter_spacing_px: f32,
     ) -> String {
+        self.truncate_with_ellipsis_italic(
+            text,
+            font_size,
+            line_height,
+            max_width,
+            role,
+            weight,
+            cfg,
+            letter_spacing_px,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn truncate_with_ellipsis_italic(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        line_height: f32,
+        max_width: f32,
+        role: FontRole,
+        weight: u16,
+        cfg: FontConfig,
+        letter_spacing_px: f32,
+        italic: bool,
+    ) -> String {
         let clean: std::borrow::Cow<'_, str> = if text.contains(['\n', '\r']) {
             std::borrow::Cow::Owned(text.replace("\r\n", " ").replace(['\n', '\r'], " "))
         } else {
@@ -196,6 +235,7 @@ impl TextEngine {
             weight,
             cfg,
             letter_spacing_px,
+            italic,
         );
         if full.width <= max_width + 0.5 {
             return clean.into_owned();
@@ -225,6 +265,7 @@ impl TextEngine {
                 weight,
                 cfg,
                 letter_spacing_px,
+                italic,
             );
             if m.width <= max_width + 0.25 {
                 best = mid;
@@ -306,9 +347,38 @@ impl TextEngine {
         letter_spacing_px: f32,
         allow_wrap: bool,
     ) -> TextMetrics {
+        self.measure_with_options_styled(
+            text,
+            font_size,
+            line_height,
+            max_width,
+            role,
+            weight,
+            cfg,
+            letter_spacing_px,
+            allow_wrap,
+            false,
+        )
+    }
+
+    /// Same as [`Self::measure_with_options`] with an optional italic style.
+    #[allow(clippy::too_many_arguments)]
+    pub fn measure_with_options_styled(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        line_height: f32,
+        max_width: Option<f32>,
+        role: FontRole,
+        weight: u16,
+        cfg: FontConfig,
+        letter_spacing_px: f32,
+        allow_wrap: bool,
+        italic: bool,
+    ) -> TextMetrics {
         if !allow_wrap {
             if let Some(mw) = max_width {
-                let truncated = self.truncate_with_ellipsis(
+                let truncated = self.truncate_with_ellipsis_italic(
                     text,
                     font_size,
                     line_height,
@@ -317,6 +387,7 @@ impl TextEngine {
                     weight,
                     cfg,
                     letter_spacing_px,
+                    italic,
                 );
                 return self.measure_single_line_raw(
                     &truncated,
@@ -326,6 +397,7 @@ impl TextEngine {
                     weight,
                     cfg,
                     letter_spacing_px,
+                    italic,
                 );
             }
             return self.measure_single_line_raw(
@@ -336,12 +408,19 @@ impl TextEngine {
                 weight,
                 cfg,
                 letter_spacing_px,
+                italic,
             );
         }
 
         let metrics = Metrics::new(font_size.max(1.0), line_height.max(1.0));
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
-        let attrs = self.resolve_attrs(role, weight, cfg, letter_spacing_px / font_size.max(1.0));
+        let attrs = self.resolve_attrs(
+            role,
+            weight,
+            cfg,
+            letter_spacing_px / font_size.max(1.0),
+            italic,
+        );
         let mut borrowed = buffer.borrow_with(&mut self.font_system);
         borrowed.set_wrap(if max_width.is_some() {
             Wrap::WordOrGlyph
@@ -435,9 +514,40 @@ impl TextEngine {
         letter_spacing_px: f32,
         allow_wrap: bool,
     ) -> Vec<RasterizedGlyph> {
+        self.rasterize_with_options_styled(
+            text,
+            font_size,
+            line_height,
+            max_width,
+            role,
+            weight,
+            color_rgba,
+            cfg,
+            letter_spacing_px,
+            allow_wrap,
+            false,
+        )
+    }
+
+    /// Same as [`Self::rasterize_with_options`] with an optional italic style.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rasterize_with_options_styled(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        line_height: f32,
+        max_width: Option<f32>,
+        role: FontRole,
+        weight: u16,
+        color_rgba: [u8; 4],
+        cfg: FontConfig,
+        letter_spacing_px: f32,
+        allow_wrap: bool,
+        italic: bool,
+    ) -> Vec<RasterizedGlyph> {
         let effective_text: std::borrow::Cow<'_, str> = if !allow_wrap {
             if let Some(mw) = max_width {
-                std::borrow::Cow::Owned(self.truncate_with_ellipsis(
+                std::borrow::Cow::Owned(self.truncate_with_ellipsis_italic(
                     text,
                     font_size,
                     line_height,
@@ -446,6 +556,7 @@ impl TextEngine {
                     weight,
                     cfg,
                     letter_spacing_px,
+                    italic,
                 ))
             } else {
                 std::borrow::Cow::Borrowed(text)
@@ -456,7 +567,13 @@ impl TextEngine {
 
         let metrics = Metrics::new(font_size.max(1.0), line_height.max(1.0));
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
-        let attrs = self.resolve_attrs(role, weight, cfg, letter_spacing_px / font_size.max(1.0));
+        let attrs = self.resolve_attrs(
+            role,
+            weight,
+            cfg,
+            letter_spacing_px / font_size.max(1.0),
+            italic,
+        );
         {
             let mut borrowed = buffer.borrow_with(&mut self.font_system);
             borrowed.set_wrap(if allow_wrap && max_width.is_some() {

@@ -117,8 +117,8 @@ impl Default for MpvStartupConfig {
             screenshot_dir,
             screenshot_format: ScreenshotFormat::Jpg,
             auto_organize_screenshots: true,
-            hwdec: "d3d11va-zero-copy".to_owned(),
-            hwdec_codecs: "h264,h265,vp9,av1".to_owned(),
+            hwdec: "nvdec,auto-copy".to_owned(),
+            hwdec_codecs: "h264,hevc,vp9,av1".to_owned(),
             sub_ass_override: "scale".to_owned(),
             mute_audio_output: false,
             hdr_output: false,
@@ -157,6 +157,16 @@ impl MpvStartupConfig {
         push(&mut opts, "idle", "yes");
         push(&mut opts, "keep-open", "yes");
         push(&mut opts, "msg-level", "all=warn");
+        if std::env::var_os("HYBRID_PERF_PROBE").is_some() {
+            let mpv_log = std::env::temp_dir().join("hybrid-mpv-perf.log");
+            push(&mut opts, "log-file", &mpv_log.to_string_lossy());
+            push(
+                &mut opts,
+                "msg-level",
+                "all=info,vo=v,cplayer=v",
+            );
+            push(&mut opts, "mute", "yes");
+        }
         push(&mut opts, "ytdl", "yes");
         push(&mut opts, "sub-auto", "fuzzy");
         push(&mut opts, "sub-file-paths", "subs:subtitles");
@@ -191,32 +201,15 @@ impl MpvStartupConfig {
         push(&mut opts, "demuxer-max-bytes", "150MiB");
         push(&mut opts, "demuxer-max-back-bytes", "50MiB");
 
-        // High quality scaling & sharp downscaling (prevents 4K looking blurry on 1080p/1440p displays)
-        push(&mut opts, "scale", "spline36");
-        push(&mut opts, "dscale", "mitchell");
-        push(&mut opts, "cscale", "spline36");
-
+        // Video scaling/tone-mapping/dithering options are intentionally left at mpv
+        // defaults to match the Electron oracle (`mpv-process.js` sets none of them).
         if self.hdr_output {
             push(&mut opts, "target-prim", "bt.2020");
             push(&mut opts, "target-trc", "pq");
-            push(&mut opts, "tone-mapping", "auto");
-            push(&mut opts, "hdr-compute-peak", "yes");
-            push(&mut opts, "gamut-mapping-mode", "auto");
             if let Some(peak) = self.hdr_peak_nits.filter(|n| n.is_finite() && *n >= 100.0) {
                 let peak_str = format!("{}", peak.round() as u32);
                 push(&mut opts, "target-peak", &peak_str);
             }
-            push(&mut opts, "dither-depth", "10");
-            push(&mut opts, "dither", "fruit");
-        } else {
-            // High-fidelity HDR-to-SDR tone-mapping
-            push(&mut opts, "tone-mapping", "bt.2446a");
-            push(&mut opts, "hdr-compute-peak", "yes");
-            push(&mut opts, "gamut-mapping-mode", "auto");
-
-            // Dithering for 8-bit framebuffer (promoted dynamically to 10 when 10-bit DxBridge is active)
-            push(&mut opts, "dither-depth", "8");
-            push(&mut opts, "dither", "fruit");
         }
 
         push(&mut opts, "input-default-bindings", "no");
@@ -287,10 +280,11 @@ impl MpvStartupConfig {
             "no" | "yes" | "scale" | "force" | "strip" => self.sub_ass_override.as_str(),
             _ => "scale",
         };
-        let subprocess_hwdec = if self.hwdec == "d3d11va-zero-copy" {
-            "d3d11va"
-        } else {
-            &self.hwdec
+        // In `--vo=gpu` subprocess fallback mode on Windows, `d3d11va` provides native
+        // zero-copy decoding across NVIDIA, AMD, and Intel GPUs.
+        let subprocess_hwdec = match self.hwdec.as_str() {
+            "d3d11va-zero-copy" | "nvdec,auto-copy" => "d3d11va",
+            other => other,
         };
         let mut args = vec![
             "--idle=yes".to_owned(),
@@ -307,14 +301,6 @@ impl MpvStartupConfig {
             } else {
                 "--vo=null".to_owned()
             },
-            "--scale=spline36".to_owned(),
-            "--dscale=mitchell".to_owned(),
-            "--cscale=spline36".to_owned(),
-            "--tone-mapping=bt.2446a".to_owned(),
-            "--hdr-compute-peak=yes".to_owned(),
-            "--gamut-mapping-mode=auto".to_owned(),
-            "--dither-depth=8".to_owned(),
-            "--dither=fruit".to_owned(),
             "--ytdl=yes".to_owned(),
             "--sub-auto=fuzzy".to_owned(),
             "--sub-file-paths=subs:subtitles".to_owned(),
@@ -381,35 +367,15 @@ impl MpvStartupConfig {
     }
 }
 
-/// Escapes `ytdl-raw-options` key-value values for mpv using `[...]` sub-option escaping.
-///
-/// mpv key-value lists (like `ytdl-raw-options`) delimit pairs with commas (`,`) and keys
-/// with equals (`=`). Values containing commas or equals must be wrapped in square brackets
-/// (`[...]`), otherwise mpv's key-value parser treats the comma as the start of the next key
-/// and fails with `Expected '=' and a value` or `Invalid length`.
+/// Formats a `ytdl-raw-options` value exactly like Electron's `formatYtdlOptionValue`
+/// (`mpv-process.js:277-283`): values containing `,`, `=`, `"`, `[` or `]` are wrapped as
+/// `%<UTF-8 byte length>%<value>`; other values are passed through unchanged.
 pub fn format_ytdl_option_value(val: &str) -> String {
-    let trimmed = val.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    if trimmed.starts_with('[')
-        && trimmed.ends_with(']')
-        && trimmed.len() >= 2
-        && !trimmed[1..trimmed.len() - 1].contains(['[', ']'])
-    {
-        return trimmed.to_string();
-    }
-    // mpv's `[...]` wrapper cannot escape inner `[` or `]`; use `%<len>%<bytes>` length-prefix quoting.
-    if trimmed.contains(['[', ']']) {
-        return format!("%{}%{trimmed}", trimmed.len());
-    }
-    if trimmed
-        .bytes()
-        .any(|b| matches!(b, b',' | b'=' | b'"'))
-    {
-        format!("[{trimmed}]")
+    let s = String::from(val);
+    if s.contains([',', '=', '"', '[', ']']) {
+        format!("%{}%{s}", s.len())
     } else {
-        trimmed.to_string()
+        s
     }
 }
 
@@ -419,49 +385,25 @@ pub fn build_ytdl_raw_options(
     cookies_path: Option<&Path>,
 ) -> String {
     let mut parts = Vec::new();
-    if !extractor_args.trim().is_empty() {
+    if !extractor_args.is_empty() {
         parts.push(format!(
             "extractor-args={}",
             format_ytdl_option_value(extractor_args)
         ));
     }
-    // Do not force a desktop Chrome user-agent when ALL selected player clients are
-    // Safari or mobile (which require matching native client headers); mixed lists like
-    // `web_embedded,android_vr` include a web client and benefit from the desktop UA.
-    let is_safari_or_mobile = is_pure_safari_or_mobile_client_args(extractor_args);
-    if !user_agent.trim().is_empty() && !is_safari_or_mobile {
+    if !user_agent.is_empty() {
         parts.push(format!(
             "user-agent={}",
             format_ytdl_option_value(user_agent)
         ));
     }
     if let Some(cookies) = cookies_path {
-        if cookies.is_file() {
+        if cookies.exists() {
             let s = cookies.to_string_lossy();
             parts.push(format!("cookies={}", format_ytdl_option_value(&s)));
         }
     }
     parts.join(",")
-}
-
-fn is_pure_safari_or_mobile_client_args(extractor_args: &str) -> bool {
-    if let Some(idx) = extractor_args.find("player_client=") {
-        let rest = &extractor_args[idx + "player_client=".len()..];
-        let client_spec = rest.split([';', ' ']).next().unwrap_or("");
-        let clients: Vec<&str> = client_spec
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !clients.is_empty() {
-            return clients.iter().all(|c| {
-                *c == "web_safari" || c.starts_with("android") || c.starts_with("ios")
-            });
-        }
-    }
-    extractor_args.contains("web_safari")
-        || extractor_args.contains("android")
-        || extractor_args.contains("ios")
 }
 
 /// Resolves `libmpv-2.dll` / `mpv-2.dll` from explicit hint, executable directory,

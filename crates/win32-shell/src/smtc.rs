@@ -16,9 +16,9 @@ use windows::Media::{
     SystemMediaTransportControlsTimelineProperties,
 };
 use windows::Storage::Streams::RandomAccessStreamReference;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE};
 use windows::Win32::System::WinRT::{
-    ISystemMediaTransportControlsInterop, RoGetActivationFactory, RoInitialize,
+    ISystemMediaTransportControlsInterop, RoGetActivationFactory, RoInitialize, RoUninitialize,
     RO_INIT_MULTITHREADED,
 };
 
@@ -81,10 +81,43 @@ fn ms_to_timespan(ms: i64) -> TimeSpan {
     }
 }
 
+/// RAII guard balancing a successful `RoInitialize` with `RoUninitialize` on drop.
+struct RoApartmentGuard {
+    initialized: bool,
+}
+
+impl RoApartmentGuard {
+    fn init_mta() -> Result<Self> {
+        match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
+            Ok(()) => Ok(Self { initialized: true }),
+            // The thread is already in a different apartment; WinRT is still usable and
+            // no matching RoUninitialize must be called for this failed initialization.
+            Err(e) if e.code() == RPC_E_CHANGED_MODE => Ok(Self { initialized: false }),
+            Err(e) => Err(Win32ShellError::HResult {
+                api: "RoInitialize",
+                hr: e.code().0,
+                message: e.message(),
+            }),
+        }
+    }
+}
+
+impl Drop for RoApartmentGuard {
+    fn drop(&mut self) {
+        if self.initialized {
+            unsafe {
+                RoUninitialize();
+            }
+            self.initialized = false;
+        }
+    }
+}
+
 /// Windows 11 SMTC controller bound to a specific top-level `HWND`.
 pub struct SmtcController {
     controls: SystemMediaTransportControls,
     button_token: i64,
+    _ro_guard: RoApartmentGuard,
 }
 
 impl SmtcController {
@@ -94,8 +127,9 @@ impl SmtcController {
             return Err(Win32ShellError::InvalidHwnd);
         }
 
-        // Initialize WinRT if not already initialized on this thread; RPC_E_CHANGED_MODE is fine.
-        let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+        // Initialize WinRT if not already initialized on this thread; the guard balances
+        // RoUninitialize when attach/drop happens on a transient thread.
+        let ro_guard = RoApartmentGuard::init_mta()?;
 
         let class_id = HSTRING::from("Windows.Media.SystemMediaTransportControls");
         let interop: ISystemMediaTransportControlsInterop =
@@ -174,6 +208,7 @@ impl SmtcController {
             Self {
                 controls,
                 button_token,
+                _ro_guard: ro_guard,
             },
             rx,
         ))
@@ -274,20 +309,32 @@ impl Drop for SmtcController {
 
 /// Converts a local filesystem path into a properly percent-encoded `file:///` URI
 /// safe for `Windows.Foundation.Uri::CreateUri` (handling `#`, `%`, `?`, spaces, and UTF-8).
+/// UNC paths map to `file://server/share/...`; verbatim `\\?\UNC\server\share` paths
+/// are normalized to the same form before encoding.
 pub fn local_path_to_file_uri(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
     if raw.starts_with("file:///") {
         return raw;
     }
-    let stripped = raw.strip_prefix("//?/").unwrap_or(&raw);
-    let mut out = String::with_capacity(stripped.len() + 16);
-    out.push_str("file:///");
-    let bytes = stripped.as_bytes();
+    let mut normalized = raw.as_str();
+    let unc_verbatim;
+    let lower = normalized.to_ascii_lowercase();
+    if lower.starts_with("//?/unc/") {
+        unc_verbatim = format!("//{}", &normalized[8..]);
+        normalized = unc_verbatim.as_str();
+    } else if let Some(stripped) = normalized.strip_prefix("//?/") {
+        normalized = stripped;
+    }
+
+    let is_unc = normalized.starts_with("//");
+    let mut out = String::with_capacity(normalized.len() + 16);
+    out.push_str(if is_unc { "file:" } else { "file:///" });
+    let bytes = normalized.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
         // Preserve Windows drive colon (e.g. `C:`) and unreserved/path characters
-        let is_drive_colon = i == 1 && b == b':' && bytes[0].is_ascii_alphabetic();
+        let is_drive_colon = !is_unc && i == 1 && b == b':' && bytes[0].is_ascii_alphabetic();
         if b.is_ascii_alphanumeric()
             || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/')
             || is_drive_colon
@@ -311,5 +358,21 @@ mod tests {
     fn percent_encodes_special_chars_in_file_uri() {
         let uri = local_path_to_file_uri(Path::new(r"C:\My Videos\100% #1?clip.jpg"));
         assert_eq!(uri, "file:///C:/My%20Videos/100%25%20%231%3Fclip.jpg");
+    }
+
+    #[test]
+    fn maps_unc_and_verbatim_unc_paths_to_file_uris() {
+        assert_eq!(
+            local_path_to_file_uri(Path::new(r"\\server\share\thumb one.jpg")),
+            "file://server/share/thumb%20one.jpg"
+        );
+        assert_eq!(
+            local_path_to_file_uri(Path::new(r"\\?\UNC\server\share\thumb.jpg")),
+            "file://server/share/thumb.jpg"
+        );
+        assert_eq!(
+            local_path_to_file_uri(Path::new(r"\\?\C:\Music\a b.jpg")),
+            "file:///C:/Music/a%20b.jpg"
+        );
     }
 }

@@ -201,6 +201,7 @@ pub type FnMpvClientApiVersion = unsafe extern "C" fn() -> c_ulong;
 pub type FnMpvErrorString = unsafe extern "C" fn(error: c_int) -> *const c_char;
 pub type FnMpvFree = unsafe extern "C" fn(data: *mut c_void);
 pub type FnMpvFreeNodeContents = unsafe extern "C" fn(node: *mut mpv_node);
+pub type FnMpvGetTimeUs = unsafe extern "C" fn(ctx: *mut mpv_handle) -> i64;
 pub type FnMpvCreate = unsafe extern "C" fn() -> *mut mpv_handle;
 pub type FnMpvInitialize = unsafe extern "C" fn(ctx: *mut mpv_handle) -> c_int;
 pub type FnMpvDestroy = unsafe extern "C" fn(ctx: *mut mpv_handle);
@@ -297,6 +298,7 @@ pub struct MpvApi {
     pub error_string: FnMpvErrorString,
     pub free: FnMpvFree,
     pub free_node_contents: FnMpvFreeNodeContents,
+    pub get_time_us: FnMpvGetTimeUs,
     pub create: FnMpvCreate,
     pub initialize: FnMpvInitialize,
     pub destroy: FnMpvDestroy,
@@ -340,9 +342,79 @@ unsafe fn load_sym<T: Copy>(lib: &Library, name: &'static str, bytes: &[u8]) -> 
     Ok(*sym)
 }
 
+/// Choose the value to write into UCRT via `_putenv_s("MPV_HRT", value)`, or `None` if
+/// UCRT already has a non-blank value.
+///
+/// On Windows 10/11, `libmpv`'s default `MPV_HRT=auto` selects `perwait`, leaving
+/// `max_timer_res = 50_000_000 ns` (50 ms) and `timer_res = 1_000_000 ns` (1.0 ms;
+/// `NtSetTimerResolution(10000, TRUE/FALSE, ...)` unless overridden by `MPV_HRT_RES`) around
+/// all 65 inlined per-wait `SleepConditionVariableSRW` call sites. Under Windows 11 26H2,
+/// those per-wait `NtSetTimerResolution` calls can stall multiple threads (`core` and `vo`)
+/// simultaneously inside `ntdll!NtSetTimerResolution` for 120-330+ ms. Defaulting to `"never"`
+/// sets `max_timer_res = 0`, disabling every per-wait syscall while the host app's
+/// `HighResTimerGuard` (`timeBeginPeriod(1)`) maintains steady 1 ms timer resolution.
+///
+/// Note: callers invoking `MpvApi::load` directly without holding `timeBeginPeriod(1)` will
+/// run at Windows' default ~15.6 ms timer tick unless they acquire a timer guard or explicitly
+/// override `MPV_HRT`. Whitespace-only values are treated as unset because `libmpv`'s
+/// `mp_time_init()` falls through unknown strings into its `"always"` branch.
+///
+/// If a caller set `MPV_HRT` only via Win32 `SetEnvironmentVariableW` (e.g. `std::env::set_var`),
+/// UCRT `getenv()` cannot see it; return that value so it gets mirrored into UCRT.
+#[cfg(any(windows, test))]
+fn mpv_hrt_target_value(
+    ucrt_value: Option<&str>,
+    win32_value: Option<&str>,
+) -> Option<CString> {
+    if ucrt_value.is_some_and(|v| !v.trim().is_empty()) {
+        return None;
+    }
+    if let Some(v) = win32_value.filter(|v| !v.trim().is_empty()) {
+        if let Ok(c) = CString::new(v) {
+            return Some(c);
+        }
+    }
+    Some(CString::new("never").expect("static string has no NUL byte"))
+}
+
+/// Ensures `MPV_HRT` is visible to `libmpv-2.dll`'s UCRT `getenv("MPV_HRT")` before the DLL
+/// is loaded, defaulting to `"never"` when unset or blank.
+#[cfg(windows)]
+fn ensure_mpv_hrt_default() {
+    extern "C" {
+        fn getenv(name: *const c_char) -> *const c_char;
+        fn _putenv_s(name: *const c_char, value: *const c_char) -> c_int;
+    }
+
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let key = c"MPV_HRT";
+        let ucrt_ptr = unsafe { getenv(key.as_ptr()) };
+        if !ucrt_ptr.is_null() {
+            let bytes = unsafe { CStr::from_ptr(ucrt_ptr) }.to_bytes();
+            if !bytes.iter().all(|b| b.is_ascii_whitespace()) {
+                return;
+            }
+        }
+        let win32_value = std::env::var("MPV_HRT").ok();
+        if let Some(target) = mpv_hrt_target_value(None, win32_value.as_deref()) {
+            unsafe {
+                // `_putenv_s` updates both UCRT `_environ` (read by libmpv-2.dll) and the
+                // Win32 environment block (inherited by child processes and visible to `std::env`).
+                let _ = _putenv_s(key.as_ptr(), target.as_ptr());
+            }
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn ensure_mpv_hrt_default() {}
+
 impl MpvApi {
     /// Load `libmpv-2.dll` from an explicit path or DLL search path.
     pub fn load(dll_path: &Path) -> Result<Arc<Self>> {
+        // Must run before `Library::new` / `mpv_create` so libmpv's `mp_time_init()` sees MPV_HRT.
+        ensure_mpv_hrt_default();
         let lib = unsafe { Library::new(dll_path) }
             .map_err(|e| MpvError::LibraryLoad(format!("{}: {e}", dll_path.display())))?;
 
@@ -360,6 +432,7 @@ impl MpvApi {
                     "mpv_free_node_contents",
                     b"mpv_free_node_contents\0",
                 )?,
+                get_time_us: load_sym(&lib, "mpv_get_time_us", b"mpv_get_time_us\0")?,
                 create: load_sym(&lib, "mpv_create", b"mpv_create\0")?,
                 initialize: load_sym(&lib, "mpv_initialize", b"mpv_initialize\0")?,
                 destroy: load_sym(&lib, "mpv_destroy", b"mpv_destroy\0")?,
@@ -558,5 +631,100 @@ pub unsafe fn mpv_node_to_json(node: &mpv_node) -> Value {
             Value::Array(bytes.iter().map(|b| Value::from(*b)).collect())
         }
         _ => Value::Null,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mpv_hrt_target_defaults_to_never_when_unset_or_empty() {
+        assert_eq!(mpv_hrt_target_value(None, None).as_deref(), Some(c"never"));
+        assert_eq!(
+            mpv_hrt_target_value(Some(""), None).as_deref(),
+            Some(c"never")
+        );
+        assert_eq!(
+            mpv_hrt_target_value(Some("   \t"), None).as_deref(),
+            Some(c"never")
+        );
+        assert_eq!(
+            mpv_hrt_target_value(Some(""), Some("")).as_deref(),
+            Some(c"never")
+        );
+        assert_eq!(
+            mpv_hrt_target_value(Some("  "), Some("\t ")).as_deref(),
+            Some(c"never")
+        );
+        assert_eq!(
+            mpv_hrt_target_value(None, Some("bad\0val")).as_deref(),
+            Some(c"never")
+        );
+    }
+
+    #[test]
+    fn mpv_hrt_target_preserves_ucrt_and_syncs_win32_override() {
+        assert_eq!(mpv_hrt_target_value(Some("perwait"), None), None);
+        assert_eq!(mpv_hrt_target_value(Some("always"), Some("never")), None);
+        assert_eq!(
+            mpv_hrt_target_value(None, Some("always")).as_deref(),
+            Some(c"always")
+        );
+        assert_eq!(
+            mpv_hrt_target_value(Some(""), Some("perwait")).as_deref(),
+            Some(c"perwait")
+        );
+        assert_eq!(
+            mpv_hrt_target_value(Some("   "), Some("always")).as_deref(),
+            Some(c"always")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ensure_mpv_hrt_default_is_visible_to_ucrt_and_win32() {
+        extern "C" {
+            fn getenv(name: *const c_char) -> *const c_char;
+        }
+
+        let before_ucrt = unsafe {
+            let p = getenv(c"MPV_HRT".as_ptr());
+            if p.is_null() {
+                None
+            } else {
+                Some(
+                    CStr::from_ptr(p)
+                        .to_str()
+                        .expect("initial MPV_HRT should be valid UTF-8")
+                        .to_owned(),
+                )
+            }
+        };
+        let before_ucrt_blank = before_ucrt.as_deref().is_none_or(|v| v.trim().is_empty());
+        let before_win32 = std::env::var("MPV_HRT").ok();
+        let before_win32_blank = before_win32.as_deref().is_none_or(|v| v.trim().is_empty());
+
+        ensure_mpv_hrt_default();
+        let ucrt_ptr = unsafe { getenv(c"MPV_HRT".as_ptr()) };
+        assert!(!ucrt_ptr.is_null(), "MPV_HRT must be visible to UCRT getenv");
+        let ucrt_val = unsafe { CStr::from_ptr(ucrt_ptr) }
+            .to_str()
+            .expect("MPV_HRT should be valid UTF-8");
+        assert!(!ucrt_val.trim().is_empty(), "MPV_HRT must be non-blank");
+        if before_ucrt_blank && before_win32_blank {
+            assert_eq!(ucrt_val, "never", "unset/blank MPV_HRT must default to never");
+        } else if !before_ucrt_blank {
+            assert_eq!(
+                Some(ucrt_val),
+                before_ucrt.as_deref(),
+                "explicit UCRT MPV_HRT must be preserved"
+            );
+        }
+        assert_eq!(
+            std::env::var("MPV_HRT").ok().as_deref(),
+            Some(ucrt_val),
+            "Win32 and UCRT MPV_HRT values should match"
+        );
     }
 }

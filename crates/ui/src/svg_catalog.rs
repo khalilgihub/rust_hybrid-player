@@ -62,6 +62,14 @@ pub enum SvgId {
     CtrlFullscreenEnter,
     /// #btnFullscreen .icon-fullscreen-exit
     CtrlFullscreenExit,
+    /// #btnMiniPlayer enter Picture-in-Picture
+    CtrlMiniPlayerEnter,
+    /// Mini-player topbar back-to-tab / exit Picture-in-Picture
+    CtrlMiniPlayerExit,
+    /// Mini-player center rewind 10s
+    MiniPlayerRewind10,
+    /// Mini-player center forward 10s
+    MiniPlayerForward10,
     /// #btnClosePlaylist
     PlaylistClose,
     /// #btnAddToPlaylist
@@ -420,6 +428,18 @@ impl SvgId {
             }
             Self::AuthStepDoneCheck => {
                 r###"<svg viewBox="0 0 16 16" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 8 6.5 11.5 13 4.5"/></svg>"###
+            }
+            Self::CtrlMiniPlayerEnter => {
+                r###"<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><rect x="11" y="11" width="8" height="6" rx="1" fill="currentColor" stroke="none"/></svg>"###
+            }
+            Self::CtrlMiniPlayerExit => {
+                r###"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 9V6a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4"/><rect x="12" y="13" width="9" height="7" rx="1.5" fill="currentColor" stroke="none"/><path d="M11 12L6.5 7.5"/><polyline points="6.5 11 6.5 7.5 10 7.5"/></svg>"###
+            }
+            Self::MiniPlayerRewind10 => {
+                r###"<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a7 7 0 1 1-6.2 3.8"/><polyline points="8.5 5 12 2.5 12 7.5"/><path d="M9.6 15.2V10.6l-1.3.9" stroke-width="1.6"/><rect x="12.2" y="10.6" width="3.2" height="4.6" rx="1.6" stroke-width="1.6"/></svg>"###
+            }
+            Self::MiniPlayerForward10 => {
+                r###"<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a7 7 0 1 0 6.2 3.8"/><polyline points="15.5 5 12 2.5 12 7.5"/><path d="M9.6 15.2V10.6l-1.3.9" stroke-width="1.6"/><rect x="12.2" y="10.6" width="3.2" height="4.6" rx="1.6" stroke-width="1.6"/></svg>"###
             }
         }
     }

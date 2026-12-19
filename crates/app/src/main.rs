@@ -82,7 +82,8 @@ fn main() {
     };
 
     let user_data_dir = resolve_user_data_dir(args.app_data_dir.as_deref());
-    if let Err(err) = run_desktop_app_with_runtime(args, single, user_data_dir, Arc::clone(&tokio_rt))
+    if let Err(err) =
+        run_desktop_app_with_runtime(args, single, user_data_dir, Arc::clone(&tokio_rt))
     {
         lifecycle(&format!("[exit] runtime error: {err}"));
         eprintln!("hybrid-app runtime error: {err}");

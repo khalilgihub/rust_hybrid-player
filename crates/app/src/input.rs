@@ -120,6 +120,7 @@ pub enum InputAction {
     CarouselConfirmAction,
     DismissModalOrPopover,
     TogglePlaylistDrawer,
+    ExitMiniPlayer,
     ExitFullscreen,
     AdjustVolumeDelta(i32),
 }
@@ -130,6 +131,7 @@ pub struct InputContext {
     pub has_active_media: bool,
     pub is_playing: bool,
     pub is_fullscreen: bool,
+    pub mini_player: bool,
     pub prevent_exit_fullscreen: bool,
     pub is_locked: bool,
     pub modal_open: bool,
@@ -419,7 +421,8 @@ impl InputController {
                 || ctx.dropdown_open
                 || ctx.modal_open
                 || ctx.bg_accordion_open
-                || ctx.playlist_open)
+                || ctx.playlist_open
+                || ctx.mini_player)
         {
             return vec![self.resolve_escape_action(ctx)];
         }
@@ -429,7 +432,10 @@ impl InputController {
         };
 
         // Modal guard (`shortcuts.js:635-640`)
-        if ctx.modal_open && (action_id != "toggle-play" || ctx.interactive_control_focused) {
+        if ctx.modal_open
+            && action_id != "toggle-mini-player"
+            && (action_id != "toggle-play" || ctx.interactive_control_focused)
+        {
             if self.burst_active {
                 self.cancel_burst();
                 return vec![InputAction::StopBurstCapture];
@@ -651,8 +657,15 @@ impl InputController {
         self.last_burst_tick = None;
     }
 
-    /// Escape priority: carousel -> dropdown/modal/bgPopover -> playlist -> exit fullscreen.
+    /// Escape priority: mini-player (dropdown -> exit mini player) -> carousel -> dropdown/modal/bgPopover -> playlist -> exit fullscreen.
     pub fn resolve_escape_action(&self, ctx: &InputContext) -> InputAction {
+        if ctx.mini_player {
+            return if ctx.dropdown_open {
+                InputAction::DismissModalOrPopover
+            } else {
+                InputAction::ExitMiniPlayer
+            };
+        }
         if ctx.carousel_open {
             InputAction::CarouselClose
         } else if ctx.dropdown_open || ctx.modal_open || ctx.bg_accordion_open {
@@ -677,10 +690,12 @@ impl InputController {
         if let Some((_, started_at)) = self.active_hold {
             if !self.burst_active {
                 push_candidate(started_at + BURST_HOLD_THRESHOLD);
-            } else if let Some(last) = self.last_burst_tick {
-                push_candidate(last + self.burst_interval);
-            } else {
-                push_candidate(now);
+            } else if !self.burst_in_flight && (self.burst_seq == 0 || ctx.is_playing) {
+                if let Some(last) = self.last_burst_tick {
+                    push_candidate(last + self.burst_interval);
+                } else {
+                    push_candidate(now);
+                }
             }
         }
         if ctx.is_playing
@@ -742,5 +757,67 @@ mod tests {
             ..Default::default()
         };
         assert!(ctrl.next_wake_deadline(now, &modal_ctx).is_none());
+    }
+
+    #[test]
+    fn mini_player_escape_and_modal_guards() {
+        let mut ctrl = InputController::new(BTreeMap::new(), 3);
+        let now = Instant::now();
+
+        // Escape exits mini player even when prevent_exit_fullscreen is true
+        let mini_prevent_ctx = InputContext {
+            has_active_media: true,
+            mini_player: true,
+            prevent_exit_fullscreen: true,
+            ..Default::default()
+        };
+        let actions = ctrl.on_key_down(
+            now,
+            "Escape",
+            0,
+            KeyModifiers::default(),
+            false,
+            &mini_prevent_ctx,
+        );
+        assert_eq!(actions, vec![InputAction::ExitMiniPlayer]);
+
+        // Escape dismisses open dropdown before exiting mini player
+        let mini_dropdown_ctx = InputContext {
+            has_active_media: true,
+            mini_player: true,
+            dropdown_open: true,
+            ..Default::default()
+        };
+        let actions = ctrl.on_key_down(
+            now,
+            "Escape",
+            0,
+            KeyModifiers::default(),
+            false,
+            &mini_dropdown_ctx,
+        );
+        assert_eq!(actions, vec![InputAction::DismissModalOrPopover]);
+
+        // toggle-mini-player shortcut is not blocked when a modal is open
+        let mut bindings = BTreeMap::new();
+        bindings.insert("toggle-mini-player".to_string(), "KeyI".to_string());
+        let mut ctrl_with_binding = InputController::new(bindings, 3);
+        let modal_ctx = InputContext {
+            has_active_media: true,
+            modal_open: true,
+            ..Default::default()
+        };
+        let actions = ctrl_with_binding.on_key_down(
+            now,
+            "KeyI",
+            0,
+            KeyModifiers::default(),
+            false,
+            &modal_ctx,
+        );
+        assert_eq!(
+            actions,
+            vec![InputAction::ShortcutAction("toggle-mini-player".to_string())]
+        );
     }
 }
