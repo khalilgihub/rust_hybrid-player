@@ -87,6 +87,8 @@ struct TextCacheKey {
 const MAX_TEXT_TEXTURES: usize = 256;
 const MAX_SVG_TEXTURES: usize = 128;
 
+type CachedTextTexture = (Option<(UiTextureId, u32, u32)>, u64);
+
 /// Bridges `HybridUi` primitives (`TextEngine`, `SvgRasterizer`, `UiFrameOutput`) onto
 /// `hybrid_shaders::FrameCompositor` (`SdfGlassRect` + `UiTexturedQuad`).
 pub struct UiGpuBridge {
@@ -94,7 +96,7 @@ pub struct UiGpuBridge {
     pub text_engine: TextEngine,
     pub svg_rasterizer: SvgRasterizer,
     svg_textures: HashMap<SvgCacheKey, (UiTextureId, u64)>,
-    text_textures: HashMap<TextCacheKey, (Option<(UiTextureId, u32, u32)>, u64)>,
+    text_textures: HashMap<TextCacheKey, CachedTextTexture>,
     cache_frame_tick: u64,
     image_textures: HashMap<String, (UiTextureId, u32, u32)>,
     image_key_order: VecDeque<String>,
@@ -1471,6 +1473,7 @@ struct DesktopApp {
     active_slider_drag: Option<(HitTarget, RectPx)>,
     last_left_release: Option<(Instant, (f32, f32))>,
     last_mini_drag_press: Option<(Instant, (f32, f32))>,
+    suppress_next_left_release: bool,
     pending_video_click: Option<Instant>,
     pending_drop_paths: Vec<PathBuf>,
     drop_flush_at: Option<Instant>,
@@ -1550,6 +1553,7 @@ impl DesktopApp {
         self.bridge.ui.active_dropdown = None;
         self.bridge.ui.dropdown_scroll_y = 0.0;
         self.last_mini_drag_press = None;
+        self.pending_video_click = None;
         if entering {
             if self.bridge.ui.playlist.open {
                 self.bridge.toggle_playlist();
@@ -1568,21 +1572,44 @@ impl DesktopApp {
         if enabled && self.bridge.ui.welcome_active {
             return;
         }
-        self.clear_mini_player_overlays(enabled);
         if let Some(st) = &self.state {
-            let _ = st.subclass.set_mini_player(enabled);
+            match st.subclass.set_mini_player(enabled) {
+                Ok(actual) => {
+                    self.bridge.ui.mini_player = actual;
+                    self.clear_mini_player_overlays(actual);
+                }
+                Err(err) => {
+                    eprintln!("[hybrid-app] set_mini_player({enabled}) failed: {err}");
+                    self.bridge.ui.mini_player = st.subclass.is_mini_player();
+                }
+            }
+        } else {
+            self.bridge.ui.mini_player = enabled;
+            self.clear_mini_player_overlays(enabled);
         }
-        self.bridge.ui.mini_player = enabled;
         self.sync_window_maximize_state();
         self.ui_dirty = true;
     }
 
     fn exit_mini_player_to_fullscreen(&mut self) {
-        self.clear_mini_player_overlays(false);
         if let Some(st) = &self.state {
-            let _ = st.subclass.exit_mini_player_to_fullscreen();
+            match st.subclass.exit_mini_player_to_fullscreen() {
+                Ok(_) => {
+                    let is_mini = st.subclass.is_mini_player();
+                    self.bridge.ui.mini_player = is_mini;
+                    if !is_mini {
+                        self.clear_mini_player_overlays(false);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[hybrid-app] exit_mini_player_to_fullscreen failed: {err}");
+                    self.bridge.ui.mini_player = st.subclass.is_mini_player();
+                }
+            }
+        } else {
+            self.bridge.ui.mini_player = false;
+            self.clear_mini_player_overlays(false);
         }
-        self.bridge.ui.mini_player = false;
         self.sync_window_maximize_state();
         self.ui_dirty = true;
     }
@@ -1607,11 +1634,15 @@ impl DesktopApp {
                         }
                     }
                     "exit-fullscreen" => {
-                        if let Some(st) = &self.state {
-                            let _ = st.subclass.set_fullscreen(false);
+                        if self.bridge.ui.mini_player {
+                            self.set_mini_player(false);
+                        } else {
+                            if let Some(st) = &self.state {
+                                let _ = st.subclass.set_fullscreen(false);
+                            }
+                            self.sync_window_maximize_state();
+                            self.ui_dirty = true;
                         }
-                        self.sync_window_maximize_state();
-                        self.ui_dirty = true;
                     }
                     "quit" => {
                         self.bridge.shutdown_for_exit();
@@ -1700,11 +1731,25 @@ impl DesktopApp {
                 self.set_mini_player(!self.bridge.ui.mini_player);
             }
             HitTarget::MiniPlayerRewind10 => {
-                self.bridge.seek_relative(-10.0);
+                let step = self.bridge.ui.seek_step_secs as f64;
+                self.bridge.seek_relative(-step);
                 self.ui_dirty = true;
             }
             HitTarget::MiniPlayerForward10 => {
-                self.bridge.seek_relative(10.0);
+                let step = self.bridge.ui.seek_step_secs as f64;
+                self.bridge.seek_relative(step);
+                self.ui_dirty = true;
+            }
+            HitTarget::MiniPlayerScreenshot => {
+                self.bridge.take_single_screenshot(None);
+                self.ui_dirty = true;
+            }
+            HitTarget::MiniPlayerDeleteScreenshot => {
+                self.bridge.delete_latest_screenshot();
+                self.ui_dirty = true;
+            }
+            HitTarget::MiniPlayerRestoreScreenshot => {
+                self.bridge.restore_latest_screenshot();
                 self.ui_dirty = true;
             }
             HitTarget::SubtitlesButton if self.bridge.ui.mini_player => {
@@ -1773,6 +1818,7 @@ impl DesktopApp {
 
     fn sync_window_maximize_state(&mut self) {
         if let Some(st) = &self.state {
+            self.bridge.ui.mini_player = st.subclass.is_mini_player();
             self.bridge.ui.window_maximize_state = if st.subclass.is_fullscreen() {
                 WindowMaximizeState::Fullscreen
             } else if st.subclass.is_maximized() {
@@ -1843,12 +1889,7 @@ impl DesktopApp {
                 self.bridge.ui.focused_target = Some(first);
             }
         }
-        sync_hit_test_regions(
-            &st.subclass,
-            &frame,
-            self.bridge.ui.viewport_w,
-            self.bridge.ui.viewport_h,
-        );
+        sync_hit_test_regions(&st.subclass, &frame);
 
         let a11y_dpr = dpr as f64;
         st.accesskit
@@ -2296,7 +2337,7 @@ impl DesktopApp {
 }
 
 fn load_app_window_icon() -> Option<winit::window::Icon> {
-    let bytes = include_bytes!("../../../hybrid-player/assets/icons/icon.png");
+    let bytes = include_bytes!("../../../assets/icons/icon.png");
     let img = image::load_from_memory(bytes).ok()?.into_rgba8();
     let (w, h) = img.dimensions();
     winit::window::Icon::from_rgba(img.into_raw(), w, h).ok()
@@ -2678,7 +2719,7 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
             });
         }
 
-        if !self.cli.media_inputs.is_empty() {
+        if !self.cli.focus_only && !self.cli.media_inputs.is_empty() {
             let first_url = self
                 .cli
                 .media_inputs
@@ -2745,7 +2786,6 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                     let trimmed = raw.trim();
                     if trimmed.is_empty()
                         || trimmed == "--focus"
-                        || trimmed == "--focus-only"
                         || (trimmed.starts_with("--") && !std::path::Path::new(trimmed).exists())
                     {
                         continue;
@@ -2878,6 +2918,7 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                                 HitTarget::TitlebarMinimize
                                     | HitTarget::TitlebarMaximize
                                     | HitTarget::TitlebarClose
+                                    | HitTarget::MiniPlayerToggle
                                     | HitTarget::FullscreenToggle
                             ) {
                                 self.handle_hit_action(&target, None, None, event_loop);
@@ -3217,6 +3258,7 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                 }
 
                 if button == MouseButton::Left && state == ElementState::Pressed {
+                    self.suppress_next_left_release = false;
                     let hit = self
                         .state
                         .as_ref()
@@ -3249,9 +3291,11 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                                         && (self.cursor_dip.1 - py).abs() <= 6.0
                                 });
                             if is_double_click {
+                                self.suppress_next_left_release = true;
                                 self.set_mini_player(false);
                             } else {
                                 self.last_mini_drag_press = Some((now, self.cursor_dip));
+                                self.suppress_next_left_release = true;
                                 if let Some(st) = &self.state {
                                     let pos_before = st.window.outer_position().ok();
                                     let _ = st.window.drag_window();
@@ -3315,9 +3359,11 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                                     && (self.cursor_dip.1 - py).abs() <= 6.0
                             });
                         if is_double_click {
+                            self.suppress_next_left_release = true;
                             self.set_mini_player(false);
                         } else {
                             self.last_mini_drag_press = Some((now, self.cursor_dip));
+                            self.suppress_next_left_release = true;
                             if let Some(st) = &self.state {
                                 let pos_before = st.window.outer_position().ok();
                                 let _ = st.window.drag_window();
@@ -3329,6 +3375,15 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                         self.mouse_down = false;
                     }
                 } else if button == MouseButton::Left && state == ElementState::Released {
+                    if self.suppress_next_left_release {
+                        self.suppress_next_left_release = false;
+                        self.pending_video_click = None;
+                        self.ui_dirty = true;
+                        if let Some(st) = &self.state {
+                            st.window.request_redraw();
+                        }
+                        return;
+                    }
                     if let Some((slider_target, rect)) = self.active_slider_drag.take() {
                         if slider_target == HitTarget::ProgressSeek {
                             self.bridge.is_dragging_progress = false;
@@ -3456,7 +3511,10 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                             }
                         } else {
                             self.last_left_release = Some((now, self.cursor_dip));
-                            if !self.bridge.ui.locked && self.bridge.ui.active_modal.is_none() {
+                            if !self.bridge.ui.mini_player
+                                && !self.bridge.ui.locked
+                                && self.bridge.ui.active_modal.is_none()
+                            {
                                 if self.bridge.ui.playlist.open {
                                     self.bridge.toggle_playlist();
                                 } else if !self.bridge.ui.welcome_active
@@ -4198,7 +4256,9 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
 
         if self.bridge.pending_fullscreen_toggle {
             self.bridge.pending_fullscreen_toggle = false;
-            if let Some(st) = self.state.as_mut() {
+            if self.bridge.ui.mini_player {
+                self.exit_mini_player_to_fullscreen();
+            } else if let Some(st) = self.state.as_mut() {
                 let next = !st.subclass.is_fullscreen();
                 log_fullscreen_event(
                     "native_mpv_toggle_fullscreen",
@@ -4211,7 +4271,9 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
         }
         if self.bridge.pending_fullscreen_exit {
             self.bridge.pending_fullscreen_exit = false;
-            if let Some(st) = self.state.as_mut() {
+            if self.bridge.ui.mini_player {
+                self.set_mini_player(false);
+            } else if let Some(st) = self.state.as_mut() {
                 if st.subclass.is_fullscreen() {
                     log_fullscreen_event(
                         "native_mpv_exit_fullscreen",
@@ -4402,7 +4464,7 @@ fn is_slider_target(target: &HitTarget) -> bool {
     }
 }
 
-fn scale_a11y_tree_for_window(tree: &accesskit::TreeUpdate, dpr: f64) -> accesskit::TreeUpdate {
+pub fn scale_a11y_tree_for_window(tree: &accesskit::TreeUpdate, dpr: f64) -> accesskit::TreeUpdate {
     let mut scaled = tree.clone();
     if dpr.is_finite() && (dpr - 1.0).abs() > 1e-3 && dpr > 0.0 {
         for (_, node) in &mut scaled.nodes {
@@ -4651,12 +4713,7 @@ fn rects_overlap(a: DipRect, b: DipRect) -> bool {
     a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
 }
 
-fn sync_hit_test_regions(
-    subclass: &WindowSubclass,
-    frame: &UiFrameOutput,
-    viewport_w: f32,
-    viewport_h: f32,
-) {
+fn sync_hit_test_regions(subclass: &WindowSubclass, frame: &UiFrameOutput) {
     let is_fullscreen = subclass.is_fullscreen();
     let is_mini_player = subclass.is_mini_player();
     let mut max_rect_with_z: Option<(i32, DipRect)> = None;
@@ -4904,6 +4961,7 @@ pub fn run_desktop_app_with_runtime(
         active_slider_drag: None,
         last_left_release: None,
         last_mini_drag_press: None,
+        suppress_next_left_release: false,
         pending_video_click: None,
         pending_drop_paths: Vec::new(),
         drop_flush_at: None,

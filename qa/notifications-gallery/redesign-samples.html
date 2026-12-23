@@ -1,0 +1,1842 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Hybrid Player — Notification &amp; OSD Redesign Samples (Before vs After)</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --page-bg: #0a0c10;
+      --panel-bg: #11141c;
+      --panel-elev: #181d28;
+      --border-1: rgba(255, 255, 255, 0.07);
+      --border-2: rgba(255, 255, 255, 0.14);
+      --ink-1: #eef2f9;
+      --ink-2: #9aa5ba;
+      --ink-3: #647087;
+      --ui-accent: #e50914;
+      --ui-accent-rgb: 229, 9, 20;
+      --emerald: #34d399;
+      --amber: #f59e0b;
+      --rose: #f43f5e;
+      --font-display: "Space Grotesk", "Segoe UI", system-ui, sans-serif;
+      --font-ui: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+      --font-mono: "IBM Plex Mono", ui-monospace, Consolas, monospace;
+
+      /* ─── Dynamic Redesign Style Tokens (Switched by Style A / B / C) ─── */
+      --hud-bg: rgba(14, 17, 24, 0.72);
+      --hud-bg-strong: rgba(12, 15, 22, 0.80);
+      --hud-blur: 22px;
+      --hud-sat: 165%;
+      --hud-border: rgba(255, 255, 255, 0.12);
+      --hud-top-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+      /* Clean erfc-like soft shadow (NO muddy 20px black cloud) */
+      --hud-shadow: 0 4px 14px -2px rgba(0, 0, 0, 0.34), 0 1px 3px rgba(0, 0, 0, 0.24);
+      --hud-shadow-notch: 0 3px 10px -2px rgba(0, 0, 0, 0.28);
+      --hud-radius-pill: 999px;
+      --hud-radius-card: 12px;
+      --hud-radius-toast: 999px;
+      --hud-accent-stripe: 0px;
+    }
+
+    /* Style B: Stealth Minimal (IINA / macOS HUD) */
+    body[data-style="minimal"] {
+      --hud-bg: rgba(10, 12, 16, 0.62);
+      --hud-bg-strong: rgba(10, 12, 16, 0.70);
+      --hud-blur: 28px;
+      --hud-sat: 180%;
+      --hud-border: rgba(255, 255, 255, 0.08);
+      --hud-top-highlight: inset 0 0.5px 0 rgba(255, 255, 255, 0.10);
+      --hud-shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
+      --hud-shadow-notch: 0 2px 6px rgba(0, 0, 0, 0.18);
+      --hud-radius-pill: 999px;
+      --hud-radius-card: 10px;
+      --hud-radius-toast: 10px;
+      --hud-accent-stripe: 0px;
+    }
+
+    /* Style C: Broadcast Pro HUD */
+    body[data-style="pro"] {
+      --hud-bg: rgba(12, 14, 19, 0.84);
+      --hud-bg-strong: rgba(10, 12, 17, 0.90);
+      --hud-blur: 14px;
+      --hud-sat: 130%;
+      --hud-border: rgba(255, 255, 255, 0.14);
+      --hud-top-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      --hud-shadow: 0 3px 10px rgba(0, 0, 0, 0.36);
+      --hud-shadow-notch: 0 2px 8px rgba(0, 0, 0, 0.30);
+      --hud-radius-pill: 8px;
+      --hud-radius-card: 8px;
+      --hud-radius-toast: 8px;
+      --hud-accent-stripe: 3px;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html {
+      background: var(--page-bg);
+      color: var(--ink-1);
+      font-family: var(--font-ui);
+      -webkit-font-smoothing: antialiased;
+    }
+    body {
+      min-height: 100vh;
+      background:
+        radial-gradient(1000px 440px at 80% -10%, rgba(var(--ui-accent-rgb), 0.10), transparent 60%),
+        var(--page-bg);
+    }
+
+    /* ─── Sticky Studio Control Header ─── */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 60;
+      background: rgba(10, 12, 16, 0.88);
+      backdrop-filter: blur(18px);
+      border-bottom: 1px solid var(--border-1);
+    }
+    .topbar-inner {
+      max-width: 1520px;
+      margin: 0 auto;
+      padding: 12px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand-link {
+      text-decoration: none;
+      color: var(--ink-2);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      padding: 5px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border-1);
+      background: var(--panel-bg);
+      transition: all 140ms ease;
+    }
+    .brand-link:hover {
+      color: var(--ink-1);
+      border-color: var(--border-2);
+    }
+    .brand-title {
+      font-family: var(--font-display);
+      font-size: 15.5px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .brand-sub {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-3);
+    }
+
+    .controls-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .control-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      background: var(--panel-bg);
+      border: 1px solid var(--border-1);
+      border-radius: 9px;
+      padding: 3px;
+    }
+    .control-group button {
+      border: 0;
+      background: transparent;
+      color: var(--ink-2);
+      font-family: var(--font-ui);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 6px 11px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: all 140ms ease;
+    }
+    .control-group button.active {
+      background: var(--panel-elev);
+      color: var(--ink-1);
+      box-shadow: inset 0 0 0 1px var(--border-2);
+    }
+
+    .swatches {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--panel-bg);
+      border: 1px solid var(--border-1);
+      border-radius: 9px;
+      padding: 6px 10px;
+    }
+    .swatch {
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      border: 2px solid transparent;
+      cursor: pointer;
+      transition: transform 140ms ease;
+    }
+    .swatch:hover { transform: scale(1.15); }
+    .swatch.active {
+      border-color: #fff;
+      box-shadow: 0 0 0 2px rgba(255,255,255,0.22);
+    }
+
+    .btn-copy-spec {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      border: 1px solid rgba(52, 211, 153, 0.4);
+      background: rgba(52, 211, 153, 0.14);
+      color: #a7f3d0;
+      font-family: var(--font-ui);
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 7px 13px;
+      border-radius: 9px;
+      cursor: pointer;
+      transition: background 140ms ease;
+    }
+    .btn-copy-spec:hover { background: rgba(52, 211, 153, 0.24); }
+    .btn-copy-spec .cnt {
+      background: var(--emerald);
+      color: #052e16;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 99px;
+    }
+
+    /* ─── Page Body ─── */
+    .container {
+      max-width: 1520px;
+      margin: 0 auto;
+      padding: 26px 24px 80px;
+    }
+
+    .intro-banner {
+      background: linear-gradient(180deg, rgba(24, 29, 40, 0.72), rgba(17, 20, 28, 0.88));
+      border: 1px solid var(--border-1);
+      border-radius: 16px;
+      padding: 22px 26px;
+      margin-bottom: 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 20px;
+      flex-wrap: wrap;
+    }
+    .intro-banner h1 {
+      font-family: var(--font-display);
+      font-size: clamp(22px, 2.4vw, 30px);
+      letter-spacing: -0.025em;
+      margin-bottom: 6px;
+    }
+    .intro-banner p {
+      color: var(--ink-2);
+      font-size: 13.5px;
+      line-height: 1.55;
+      max-width: 72ch;
+    }
+    .style-desc-pill {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--ink-2);
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--border-2);
+      border-radius: 10px;
+      padding: 10px 14px;
+      max-width: 390px;
+      line-height: 1.5;
+    }
+    .style-desc-pill strong { color: var(--ink-1); }
+
+    /* ─── Before / After Comparison Row Cards ─── */
+    .samples-list {
+      display: flex;
+      flex-direction: column;
+      gap: 22px;
+    }
+
+    .sample-card {
+      background: var(--panel-bg);
+      border: 1px solid var(--border-1);
+      border-radius: 16px;
+      overflow: hidden;
+      transition: border-color 160ms ease;
+    }
+    .sample-card.approved {
+      border-color: rgba(52, 211, 153, 0.38);
+    }
+
+    .sample-header {
+      padding: 14px 20px;
+      border-bottom: 1px solid var(--border-1);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+      background: rgba(255, 255, 255, 0.015);
+    }
+    .sample-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .sample-num {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ink-3);
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--border-1);
+      padding: 2px 7px;
+      border-radius: 6px;
+    }
+    .sample-title {
+      font-family: var(--font-display);
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+    }
+    .tag-bug {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: rgba(244, 63, 94, 0.14);
+      border: 1px solid rgba(244, 63, 94, 0.32);
+      color: #fda4af;
+    }
+    .tag-redesign {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: rgba(56, 189, 248, 0.13);
+      border: 1px solid rgba(56, 189, 248, 0.30);
+      color: #bae6fd;
+    }
+    .sample-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .approve-btn {
+      border: 1px solid var(--border-2);
+      background: var(--panel-elev);
+      color: var(--ink-2);
+      font-family: var(--font-ui);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 5px 11px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: all 140ms ease;
+    }
+    .sample-card.approved .approve-btn {
+      background: rgba(52, 211, 153, 0.18);
+      border-color: rgba(52, 211, 153, 0.5);
+      color: #6ee7b7;
+    }
+
+    .compare-grid {
+      display: grid;
+      grid-template-columns: 1fr 1.15fr;
+      gap: 0;
+    }
+
+    .col-before, .col-after {
+      padding: 18px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .col-before {
+      border-right: 1px solid var(--border-1);
+      background: rgba(0, 0, 0, 0.16);
+    }
+
+    .col-label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+    }
+    .col-label.before { color: #fda4af; }
+    .col-label.after { color: #6ee7b7; }
+    .col-label .sub {
+      color: var(--ink-3);
+      text-transform: none;
+      letter-spacing: 0;
+    }
+
+    .before-img-box {
+      border-radius: 11px;
+      overflow: hidden;
+      border: 1px solid var(--border-1);
+      background: #07090d;
+      min-height: 170px;
+      max-height: 240px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .before-img-box img {
+      width: 100%;
+      height: 100%;
+      max-height: 240px;
+      object-fit: contain;
+      display: block;
+    }
+
+    /* ─── Live Simulated Video Stage for "After" Redesigns ─── */
+    .stage {
+      position: relative;
+      border-radius: 11px;
+      overflow: hidden;
+      border: 1px solid var(--border-2);
+      min-height: 170px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      transition: background 240ms ease;
+    }
+    /* Scene brightness presets */
+    body[data-scene="sunset"] .stage {
+      background:
+        radial-gradient(280px 150px at 66% 58%, rgba(235, 138, 68, 0.65), transparent 65%),
+        radial-gradient(240px 140px at 22% 24%, rgba(56, 120, 175, 0.40), transparent 65%),
+        linear-gradient(180deg, #121b2c 0%, #2b293b 52%, #4e3429 60%, #141c29 100%);
+    }
+    body[data-scene="dark"] .stage {
+      background:
+        radial-gradient(240px 120px at 72% 40%, rgba(56, 98, 150, 0.25), transparent 65%),
+        linear-gradient(180deg, #090c12 0%, #101520 55%, #0c1018 100%);
+    }
+    body[data-scene="bright"] .stage {
+      background:
+        radial-gradient(320px 160px at 55% 28%, rgba(255, 250, 232, 0.85), transparent 65%),
+        linear-gradient(180deg, #8ec5eb 0%, #cce2f2 48%, #e4d5bc 62%, #7c90a0 100%);
+    }
+
+    .stage.top-flush {
+      align-items: flex-start;
+      padding-top: 0;
+    }
+    .stage.top-right-stage {
+      align-items: flex-start;
+      justify-content: flex-end;
+      padding: 18px 20px;
+    }
+    .stage.top-left-stage {
+      align-items: flex-start;
+      justify-content: flex-start;
+      padding: 18px 20px;
+    }
+    .stage.bottom-bar-stage {
+      flex-direction: column;
+      justify-content: flex-end;
+      padding: 20px 20px 0;
+    }
+
+    .diff-notes {
+      font-size: 12.5px;
+      line-height: 1.55;
+      color: var(--ink-2);
+    }
+    .diff-notes strong { color: var(--ink-1); }
+
+    .interactive-strip {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .mini-btn {
+      border: 1px solid var(--border-2);
+      background: var(--panel-elev);
+      color: var(--ink-1);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 5px 10px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: all 120ms ease;
+    }
+    .mini-btn:hover {
+      border-color: var(--ui-accent);
+      color: #fff;
+    }
+    .mini-btn.active-tab {
+      background: rgba(var(--ui-accent-rgb), 0.20);
+      border-color: rgba(var(--ui-accent-rgb), 0.65);
+      color: #fff;
+    }
+    .mini-slider {
+      accent-color: var(--ui-accent);
+      width: 130px;
+      cursor: pointer;
+    }
+
+    /* ===================================================================== */
+    /* ─── REDESIGNED HUD COMPONENT STYLES (All map 1-to-1 to Rust wgpu!) ─── */
+    /* ===================================================================== */
+
+    .hud-glass {
+      background: var(--hud-bg);
+      backdrop-filter: blur(var(--hud-blur)) saturate(var(--hud-sat));
+      -webkit-backdrop-filter: blur(var(--hud-blur)) saturate(var(--hud-sat));
+      border: 1px solid var(--hud-border);
+      box-shadow: var(--hud-shadow), var(--hud-top-highlight);
+      color: rgba(255, 255, 255, 0.96);
+    }
+
+    /* 1. Skip Forward / Backward Pill */
+    .rd-skip-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      height: 40px;
+      padding: 0 14px 0 8px;
+      border-radius: var(--hud-radius-pill);
+      transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    .rd-skip-pill.pop {
+      transform: scale(1.07);
+    }
+    .rd-skip-icon-wrap {
+      width: 26px;
+      height: 26px;
+      border-radius: 50%;
+      background: rgba(255, 255, 255, 0.10);
+      display: grid;
+      place-items: center;
+    }
+    .rd-skip-text {
+      font-family: var(--font-mono);
+      font-size: 14.5px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* 2. Volume OSD Pill */
+    .rd-vol-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      height: 36px;
+      padding: 0 13px;
+      border-radius: var(--hud-radius-pill);
+    }
+    .rd-vol-track {
+      width: 72px;
+      height: 4px;
+      border-radius: 99px;
+      background: rgba(255, 255, 255, 0.16);
+      overflow: hidden;
+      position: relative;
+    }
+    .rd-vol-fill {
+      height: 100%;
+      border-radius: 99px;
+      background: #fff;
+      transition: width 120ms ease, background 120ms ease;
+    }
+    .rd-vol-fill.boost { background: var(--amber); }
+    .rd-vol-fill.muted { background: var(--rose); }
+    .rd-vol-val {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      font-weight: 700;
+      min-width: 36px;
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* 3. Seek Indicator */
+    .rd-seek-pill {
+      display: inline-flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 16px 7px;
+      border-radius: var(--hud-radius-card);
+    }
+    .rd-seek-row {
+      display: flex;
+      align-items: baseline;
+      gap: 5px;
+      font-family: var(--font-mono);
+      font-size: 13.5px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+    }
+    .rd-seek-row .dim { color: rgba(255, 255, 255, 0.48); font-weight: 500; }
+    .rd-seek-bar {
+      width: 116px;
+      height: 2.5px;
+      border-radius: 99px;
+      background: rgba(255, 255, 255, 0.16);
+      overflow: hidden;
+    }
+    .rd-seek-bar > div {
+      width: 24%;
+      height: 100%;
+      background: var(--ui-accent);
+      border-radius: 99px;
+    }
+
+    /* 4 & 5. Unified Toasts (Info, Error, Warning, Success) */
+    .rd-toast-stack {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+    }
+    .rd-toast {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      min-height: 36px;
+      max-width: 440px;
+      padding: 7px 14px;
+      border-radius: var(--hud-radius-toast);
+      font-size: 13px;
+      font-weight: 500;
+      line-height: 1.38;
+      position: relative;
+      border-left-width: calc(1px + var(--hud-accent-stripe));
+    }
+    .rd-toast.info {
+      border-left-color: rgba(255, 255, 255, 0.24);
+    }
+    body[data-style="pro"] .rd-toast.info {
+      border-left-color: var(--ui-accent);
+    }
+    .rd-toast.error {
+      background: rgba(34, 13, 18, 0.84);
+      border-color: rgba(244, 63, 94, 0.42);
+      border-left-color: #fb7185;
+    }
+    .rd-toast.warning {
+      background: rgba(34, 24, 10, 0.82);
+      border-color: rgba(245, 158, 11, 0.38);
+      border-left-color: #fbbf24;
+    }
+    .rd-toast.success {
+      background: rgba(11, 30, 22, 0.82);
+      border-color: rgba(52, 211, 153, 0.38);
+      border-left-color: #34d399;
+    }
+    .rd-toast-icon {
+      width: 16px;
+      height: 16px;
+      flex-shrink: 0;
+      display: grid;
+      place-items: center;
+    }
+    .rd-toast-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      margin-left: 4px;
+      flex-shrink: 0;
+    }
+    .rd-btn-primary {
+      border: 0;
+      background: var(--ui-accent);
+      color: #fff;
+      font-family: var(--font-ui);
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 999px;
+      cursor: pointer;
+    }
+    .rd-btn-ghost {
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      background: rgba(255, 255, 255, 0.08);
+      color: rgba(255, 255, 255, 0.92);
+      font-family: var(--font-ui);
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 3.5px 9px;
+      border-radius: 999px;
+      cursor: pointer;
+    }
+    .rd-toast-close {
+      border: 0;
+      background: transparent;
+      color: rgba(255, 255, 255, 0.52);
+      width: 20px;
+      height: 20px;
+      border-radius: 50%;
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+      flex-shrink: 0;
+      margin-left: 2px;
+    }
+    .rd-toast-close:hover {
+      background: rgba(255, 255, 255, 0.12);
+      color: #fff;
+    }
+    .rd-ver-chip {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.09);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      color: rgba(255, 255, 255, 0.84);
+    }
+
+    /* 7. Burst Dynamic Island */
+    .rd-burst-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      height: 32px;
+      padding: 0 7px 0 12px;
+      border-radius: var(--hud-radius-pill);
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .rec-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #ff3b30;
+      box-shadow: 0 0 8px rgba(255, 59, 48, 0.8);
+      animation: recBreath 1.4s ease-in-out infinite;
+    }
+    @keyframes recBreath {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.86); }
+    }
+    .rd-burst-chip {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2.5px 9px;
+      border-radius: 99px;
+      background: rgba(255, 255, 255, 0.10);
+      border: 1px solid rgba(255, 255, 255, 0.10);
+      color: #fff;
+    }
+    .rd-burst-chip.saved {
+      background: rgba(52, 211, 153, 0.16);
+      border-color: rgba(52, 211, 153, 0.36);
+      color: #6ee7b7;
+    }
+
+    /* 8. Clip Recording Flush Bezel Notch (Zero muddy shadow, dynamic width!) */
+    .rd-clip-notch {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      height: 30px;
+      padding: 0 8px 0 12px;
+      border-radius: 0 0 11px 11px;
+      border-top: none !important;
+      box-shadow: var(--hud-shadow-notch) !important;
+      background: var(--hud-bg-strong);
+      backdrop-filter: blur(var(--hud-blur)) saturate(var(--hud-sat));
+      border: 1px solid var(--hud-border);
+      transition: all 180ms ease;
+    }
+    .rd-clip-notch.saved {
+      border-color: rgba(52, 211, 153, 0.45);
+    }
+    .rd-clip-timer {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .rd-clip-divider {
+      width: 1px;
+      height: 12px;
+      background: rgba(255, 255, 255, 0.16);
+    }
+    .rd-clip-stop {
+      width: 20px;
+      height: 20px;
+      border-radius: 6px;
+      background: #e11d48;
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+    }
+    .rd-clip-stop.folder {
+      background: #10b981;
+    }
+
+    /* 9 & 10. Screenshot Preview / Carousel / Notice */
+    .rd-shot-card {
+      width: 236px;
+      padding: 5px;
+      border-radius: var(--hud-radius-card);
+      position: relative;
+    }
+    .rd-shot-card.deleted {
+      border-color: rgba(244, 63, 94, 0.75);
+      box-shadow: 0 4px 16px rgba(244, 63, 94, 0.22), var(--hud-top-highlight);
+    }
+    .rd-shot-card.restored {
+      border-color: rgba(52, 211, 153, 0.75);
+      box-shadow: 0 4px 16px rgba(52, 211, 153, 0.20), var(--hud-top-highlight);
+    }
+    .rd-shot-thumb {
+      height: 124px;
+      border-radius: calc(var(--hud-radius-card) - 4px);
+      background:
+        radial-gradient(120px 60px at 60% 58%, rgba(235, 138, 68, 0.72), transparent 70%),
+        linear-gradient(180deg, #162238 0%, #372d3d 55%, #161d29 100%);
+      position: relative;
+      overflow: hidden;
+    }
+    .rd-shot-badge {
+      position: absolute;
+      top: 8px;
+      left: 8px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      padding: 3px 8px;
+      border-radius: 6px;
+      backdrop-filter: blur(10px);
+    }
+    .rd-shot-badge.count {
+      background: rgba(10, 12, 18, 0.68);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      color: #fff;
+    }
+    .rd-shot-badge.deleted {
+      background: rgba(185, 28, 28, 0.88);
+      border: 1px solid rgba(252, 165, 165, 0.45);
+      color: #fff;
+    }
+    .rd-shot-badge.restored {
+      background: rgba(6, 78, 59, 0.88);
+      border: 1px solid rgba(52, 211, 153, 0.55);
+      color: #6ee7b7;
+    }
+    .rd-shot-nav {
+      position: absolute;
+      top: 50%;
+      transform: translateY(-50%);
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      background: rgba(10, 12, 18, 0.62);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      display: grid;
+      place-items: center;
+      color: #fff;
+      font-size: 12px;
+    }
+    .rd-shot-nav.prev { left: 8px; }
+    .rd-shot-nav.next { right: 8px; }
+
+    /* 11. A-B Loop Pill */
+    .rd-ab-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      height: 30px;
+      padding: 0 11px;
+      border-radius: var(--hud-radius-pill);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 600;
+    }
+    .rd-ab-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--ui-accent);
+      box-shadow: 0 0 8px rgba(var(--ui-accent-rgb), 0.7);
+    }
+
+    /* 12. Unlock Pill */
+    .rd-unlock-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      height: 34px;
+      padding: 0 12px;
+      border-radius: var(--hud-radius-pill);
+      font-size: 12.5px;
+      font-weight: 600;
+    }
+    .rd-kbd {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      padding: 1.5px 5px;
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.10);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      color: rgba(255, 255, 255, 0.72);
+    }
+
+    /* 13. Smooth SVG Arc Spinners */
+    @keyframes spinSmooth {
+      to { transform: rotate(360deg); }
+    }
+    .rd-spinner-svg {
+      animation: spinSmooth 0.85s linear infinite;
+    }
+
+    /* 14. Tooltip Properly Cleared Above Scrub Bar */
+    .rd-fake-bar {
+      width: 100%;
+      padding: 10px 14px 12px;
+      background: linear-gradient(180deg, transparent, rgba(6, 8, 12, 0.88));
+      position: relative;
+    }
+    .rd-scrub {
+      height: 4px;
+      border-radius: 99px;
+      background: rgba(255, 255, 255, 0.22);
+      margin-bottom: 12px;
+      overflow: hidden;
+    }
+    .rd-scrub > div {
+      width: 34%;
+      height: 100%;
+      background: var(--ui-accent);
+    }
+    .rd-tooltip-clean {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 26px;
+      padding: 0 9px;
+      border-radius: 7px;
+      font-size: 11.5px;
+      font-weight: 500;
+      margin-bottom: 8px;
+      margin-left: 14px;
+    }
+
+    /* 15. Smooth Diagonal Shimmer Thumb */
+    .rd-hover-thumb {
+      width: 192px;
+      height: 108px;
+      border-radius: 10px;
+      position: relative;
+      overflow: hidden;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      box-shadow: var(--hud-shadow);
+      background:
+        radial-gradient(110px 55px at 56% 58%, rgba(235, 138, 68, 0.55), transparent 72%),
+        linear-gradient(180deg, #172236 0%, #342c3b 54%, #151c27 100%);
+    }
+    .rd-hover-thumb::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(
+        112deg,
+        transparent 22%,
+        rgba(255, 255, 255, 0.16) 46%,
+        rgba(255, 255, 255, 0.22) 50%,
+        rgba(255, 255, 255, 0.16) 54%,
+        transparent 78%
+      );
+      animation: diagShimmer 1.6s ease-in-out infinite;
+    }
+    @keyframes diagShimmer {
+      0% { transform: translateX(-100%); }
+      100% { transform: translateX(100%); }
+    }
+    .rd-thumb-time {
+      position: absolute;
+      bottom: 7px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 2;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 5px;
+      background: rgba(10, 12, 18, 0.78);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      backdrop-filter: blur(8px);
+    }
+
+    /* 16. Stats Overlay */
+    .rd-stats-card {
+      width: 268px;
+      padding: 12px 14px;
+      border-radius: var(--hud-radius-card);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .rd-stats-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .rd-stats-row .k { color: rgba(255, 255, 255, 0.56); }
+    .rd-stats-row .v { color: rgba(255, 255, 255, 0.96); font-weight: 600; }
+    .rd-stats-row .v.ok { color: #34d399; }
+
+    /* Shadow comparison demo */
+    .shadow-demo-row {
+      display: flex;
+      gap: 28px;
+      align-items: center;
+      justify-content: center;
+      flex-wrap: wrap;
+    }
+    .shadow-box-old {
+      padding: 8px 16px;
+      border-radius: 999px;
+      background: rgba(14, 17, 24, 0.92);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      font-size: 12px;
+      font-weight: 600;
+      /* Replicates the broken exp() 100%-at-edge muddy shadow */
+      box-shadow: 0 4px 26px 8px rgba(0, 0, 0, 0.65);
+    }
+    .shadow-box-new {
+      padding: 8px 16px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    .toast-copied {
+      position: fixed;
+      bottom: 24px;
+      right: 24px;
+      z-index: 120;
+      background: var(--panel-elev);
+      border: 1px solid rgba(52, 211, 153, 0.5);
+      color: #6ee7b7;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      padding: 10px 16px;
+      border-radius: 10px;
+      opacity: 0;
+      transform: translateY(8px);
+      pointer-events: none;
+      transition: all 180ms ease;
+    }
+    .toast-copied.show { opacity: 1; transform: translateY(0); }
+
+    @media (max-width: 980px) {
+      .compare-grid { grid-template-columns: 1fr; }
+      .col-before { border-right: none; border-bottom: 1px solid var(--border-1); }
+    }
+  </style>
+</head>
+<body data-style="cinema" data-scene="sunset">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <a class="brand-link" href="index.html">← All 56 Current Captures</a>
+        <div>
+          <div class="brand-title">Hybrid Player — Redesign Samples (Before vs After)</div>
+          <div class="brand-sub">Interactive live preview • 100% buildable in Rust wgpu + HybridUi</div>
+        </div>
+      </div>
+
+      <div class="controls-row">
+        <div class="control-group" id="styleSwitch" role="group" aria-label="Design direction">
+          <button type="button" data-style="cinema" class="active">A. Frosted Cinema</button>
+          <button type="button" data-style="minimal">B. Stealth Minimal</button>
+          <button type="button" data-style="pro">C. Broadcast Pro</button>
+        </div>
+
+        <div class="control-group" id="sceneSwitch" role="group" aria-label="Video scene brightness">
+          <button type="button" data-scene="sunset" class="active">Sunset</button>
+          <button type="button" data-scene="dark">Night</button>
+          <button type="button" data-scene="bright">Bright Sky</button>
+        </div>
+
+        <div class="swatches" id="accentSwatches" title="Test with your accent color">
+          <button class="swatch active" data-hex="#e50914" data-rgb="229, 9, 20" style="background:#e50914" aria-label="Red"></button>
+          <button class="swatch" data-hex="#38bdf8" data-rgb="56, 189, 248" style="background:#38bdf8" aria-label="Cyan"></button>
+          <button class="swatch" data-hex="#10b981" data-rgb="16, 185, 129" style="background:#10b981" aria-label="Emerald"></button>
+          <button class="swatch" data-hex="#8b5cf6" data-rgb="139, 92, 246" style="background:#8b5cf6" aria-label="Violet"></button>
+          <button class="swatch" data-hex="#f59e0b" data-rgb="245, 158, 11" style="background:#f59e0b" aria-label="Amber"></button>
+        </div>
+
+        <button class="btn-copy-spec" id="copyPlanBtn" type="button">
+          <span>Copy Approved Plan</span>
+          <span class="cnt" id="approvedCount">12/12</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="intro-banner">
+      <div>
+        <h1>Every notification &amp; OSD redesigned side-by-side</h1>
+        <p>
+          Left is your <strong>real current GPU render</strong>; right is a <strong>live interactive redesign</strong> built strictly with primitives your Rust <code>wgpu</code> compositor already supports (proper soft <code>erfc</code> shadows, Dual-Kawase frosted glass, monochrome SVG icons, dynamic sizing). Switch between <strong>Styles A / B / C</strong>, <strong>Scene Brightness</strong>, and <strong>Accent Colors</strong> above to see which direction feels right!
+        </p>
+      </div>
+      <div class="style-desc-pill" id="styleDesc">
+        <strong>Style A — Frosted Cinema:</strong> Translucent smoked glass pills with crisp 1px top specular highlight, clean soft shadows (zero black halo), and balanced icons.
+      </div>
+    </section>
+
+    <div class="samples-list">
+
+      <!-- 01. SHADOW SHADER FIX (SHOWN DIRECTLY ON BURST CAPTURING) -->
+      <article class="sample-card approved" data-id="shadow_shader_fix" data-title="Global Glass Shadow Shader Fix (sdf_glass.wgsl)">
+        <div class="sample-header">
+          <div class="sample-title-wrap">
+            <span class="sample-num">01</span>
+            <h2 class="sample-title">Global Glass Shadow Fix — Shown on Burst Capturing</h2>
+            <span class="tag-bug">Shader Math Bug</span>
+          </div>
+          <div class="sample-actions">
+            <button class="approve-btn" type="button">Approved ✓</button>
+          </div>
+        </div>
+        <div class="compare-grid">
+          <div class="col-before">
+            <div class="col-label before"><span>Current Render (Broken exp() Muddy Halo)</span><span class="sub">sdf_glass.wgsl:290</span></div>
+            <div class="before-img-box"><img src="images/recording_burst_active_crop.png" alt="Current Burst Capturing with muddy shadow" /></div>
+            <p class="diff-notes"><code>exp(-d²/2σ²)</code> starts at <strong>100% alpha</strong> at the border and stays 61% opaque at 1σ, creating that thick black smoke cloud around <code>Burst Capturing</code> and every other glass pill.</p>
+          </div>
+          <div class="col-after">
+            <div class="col-label after"><span>Proposed Redesign (Same Burst Pill, Clean erfc Shadow)</span><span class="sub">Click below to compare</span></div>
+            <div class="stage" style="background: linear-gradient(135deg, #10192b 0%, #1d2f4d 55%, #121c2e 100%);">
+              <div class="rd-burst-pill hud-glass" id="demoShadowBurstPill" style="transition: box-shadow 220ms ease;">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#ff3b30" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+                <span>Burst Capturing</span>
+                <span style="font-family:var(--font-mono);font-size:11px;color:rgba(255,255,255,0.58);">(01:23.4)</span>
+                <span class="rd-burst-chip">12 frames</span>
+              </div>
+            </div>
+            <div class="interactive-strip">
+              <button class="mini-btn active-tab" data-shadow-demo="clean" type="button">Clean Soft Shadow (Fixed)</button>
+              <button class="mini-btn" data-shadow-demo="muddy" type="button">Old Muddy Halo (Current Bug)</button>
+              <button class="mini-btn" data-shadow-demo="none" type="button">No Shadow (Hairline Only)</button>
+            </div>
+            <p class="diff-notes"><strong>Fix:</strong> Replace Gaussian formula in <code>sdf_glass.wgsl</code> with true <code>erfc</code> box-shadow falloff (50% alpha at border, rapid clean taper) and lower default HUD shadow alpha from <code>0.50 → 0.28</code> — or remove shadow entirely for a crisp hairline-only look.</p>
+          </div>
+        </div>
+      </article>
+
+      <!-- 02. SKIP FORWARD / BACKWARD -->
+      <article class="sample-card approved" data-id="skip_indicator" data-title="Skip Forward / Backward (+5s / -5s)">
+        <div class="sample-header">
+          <div class="sample-title-wrap">
+            <span class="sample-num">02</span>
+            <h2 class="sample-title">Skip Forward &amp; Backward (+5s / -5s / Accumulated)</h2>
+            <span class="tag-bug">Oversized + Dead Space</span>
+          </div>
+          <div class="sample-actions">
+            <button class="approve-btn" type="button">Approved ✓</button>
+          </div>
+        </div>
+        <div class="compare-grid">
+          <div class="col-before">
+            <div class="col-label before"><span>Current Render (134×52px Fixed)</span><span class="sub">layout.rs:4324</span></div>
+            <div class="before-img-box"><img src="images/skip_forward_5s_crop.png" alt="Current skip pill" /></div>
+            <p class="diff-notes">Hardcoded <code>134×52px</code> flat opaque box leaves ~40% empty black void on the right side of <code>+5s</code>.</p>
+          </div>
+          <div class="col-after">
+            <div class="col-label after"><span>Proposed Redesign (Content-Hugging Compact Glass)</span><span class="sub">Click buttons to test pop</span></div>
+            <div class="stage">
+              <div class="rd-skip-pill hud-glass" id="demoSkipPill">
+                <div class="rd-skip-icon-wrap" id="demoSkipIcon">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M4 18l8.5-6L4 6v12zm9-12v12l8.5-6L13 6z"/></svg>
+                </div>
+                <span class="rd-skip-text" id="demoSkipText">+5s</span>
+              </div>
+            </div>
+            <div class="interactive-strip">
+              <button class="mini-btn" id="btnSkipBack" type="button">← Tap -5s</button>
+              <button class="mini-btn" id="btnSkipFwd" type="button">Tap +5s →</button>
+              <button class="mini-btn" id="btnSkipReset" type="button">Reset</button>
+            </div>
+            <p class="diff-notes"><strong>Fix:</strong> Auto-measure width (<code>~86×40px</code> for <code>+5s</code>, expands smoothly to <code>~96px</code> for <code>+15s</code>), balanced <code>8px/14px</code> padding, compact <code>26px</code> badge, translucent frosted glass.</p>
+          </div>
+        </div>
+      </article>
+
+      <!-- 03. VOLUME OSD (VLC STYLE) -->
+      <article class="sample-card approved" data-id="volume_osd" data-title="Volume OSD (VLC Style: 'Volume 85%' Crisp White Text)">
+        <div class="sample-header">
+          <div class="sample-title-wrap">
+            <span class="sample-num">03</span>
+            <h2 class="sample-title">Volume OSD — VLC Style (Volume 85% / 150% / 0%)</h2>
+            <span class="tag-redesign">VLC Clean Text OSD</span>
+          </div>
+          <div class="sample-actions">
+            <button class="approve-btn" type="button">Approved ✓</button>
+          </div>
+        </div>
+        <div class="compare-grid">
+          <div class="col-before">
+            <div class="col-label before"><span>Current Render (Bare 85 + Cyan %)</span><span class="sub">layout.rs:4109</span></div>
+            <div class="before-img-box"><img src="images/volume_osd_85_crop.png" alt="Current volume OSD" /></div>
+            <p class="diff-notes">Bare digits with clashing cyan <code>%</code> and no <code>Volume</code> label.</p>
+          </div>
+          <div class="col-after">
+            <div class="col-label after"><span>Proposed Redesign (VLC-Style Clean White Text)</span><span class="sub">Drag slider</span></div>
+            <div class="stage top-right-stage">
+              <div id="demoVolVlc" style="font-family:var(--font-ui);font-size:28px;font-weight:500;letter-spacing:-0.01em;color:#ffffff;text-shadow:0 0 2px rgba(0,0,0,0.95), 0 1px 4px rgba(0,0,0,0.85), 1px 0 2px rgba(0,0,0,0.8), -1px 0 2px rgba(0,0,0,0.8);font-variant-numeric:tabular-nums;">Volume 85%</div>
+            </div>
+            <div class="interactive-strip">
+              <input type="range" min="0" max="150" value="85" class="mini-slider" id="volSlider" />
+              <button class="mini-btn" data-vol="0" type="button">Volume 0%</button>
+              <button class="mini-btn" data-vol="10" type="button">Volume 10%</button>
+              <button class="mini-btn" data-vol="85" type="button">Volume 85%</button>
+              <button class="mini-btn" data-vol="150" type="button">Volume 150%</button>
+            </div>
+            <p class="diff-notes"><strong>Fix:</strong> Clean VLC-style top-right text (<code>Volume 85%</code>) in pure white with crisp dark outline shadow for legibility on dark or bright scenes — no clashing cyan <code>%</code>, no pill clutter.</p>
+          </div>
+        </div>
+      </article>
+
+      <!-- 04. CLIP RECORDING BEZEL TAB -->
+      <article class="sample-card approved" data-id="clip_bezel" data-title="Clip Recording Flush Bezel Tab (Active / Saving / Saved)">
+        <div class="sample-header">
+          <div class="sample-title-wrap">
+            <span class="sample-num">04</span>
+            <h2 class="sample-title">Clip Recording Top Bezel Notch (Active / Saving / Saved)</h2>
+            <span class="tag-bug">Muddy Shadow + Text Cramped</span>
+          </div>
+          <div class="sample-actions">
+            <button class="approve-btn" type="button">Approved ✓</button>
+          </div>
+        </div>
+        <div class="compare-grid">
+          <div class="col-before">
+            <div class="col-label before"><span>Current Render (110px Fixed + Black Smudge)</span><span class="sub">layout.rs:4745-4930</span></div>
+            <div class="before-img-box"><img src="images/recording_clip_saving_crop.png" alt="Current clip saving bezel" /></div>
+            <p class="diff-notes">Double-layered solid+glass causes giant muddy dark shadow, and hardcoded <code>110px</code> width makes <code>Saving clip...</code> collide with the red stop button.</p>
+          </div>
+          <div class="col-after">
+            <div class="col-label after"><span>Proposed Redesign (Auto-Width Clean Notch + Zero Smudge)</span><span class="sub">Switch states</span></div>
+            <div class="stage top-flush">
+              <div class="rd-clip-notch" id="demoClipNotch">
+                <span class="rec-dot" id="demoClipDot"></span>
+                <span class="rd-clip-timer" id="demoClipText">00:14.7</span>
+                <span class="rd-clip-divider"></span>
+                <div class="rd-clip-stop" id="demoClipBtn" title="Stop / Open folder">
+                  <svg width="9" height="9" viewBox="0 0 10 10" fill="#fff"><rect x="1" y="1" width="8" height="8" rx="1.5"/></svg>
+                </div>
+              </div>
+            </div>
+            <div class="interactive-strip">
+              <button class="mini-btn active-tab" data-clip="active" type="button">Recording (00:14.7)</button>
+              <button class="mini-btn" data-clip="saving" type="button">Saving clip...</button>
+              <button class="mini-btn" data-clip="saved" type="button">Saved ↗</button>
+            </div>
+            <p class="diff-notes"><strong>Fix:</strong> Single clean glass surface (no double-stacked opaque box), ultra-tight <code>3px</code> shadow, auto-expanding width (<code>126px</code> recording → <code>152px</code> saving → <code>114px</code> saved) + pulsing REC dot.</p>
+          </div>
+        </div>
+      </article>
+
+      <!-- 05. BURST SCREENSHOT PILL -->
+      <article class="sample-card approved" data-id="burst_pill" data-title="Burst Screenshot Dynamic Island (Capturing & Saved with Left Folder Icon)">
+        <div class="sample-header">
+          <div class="sample-title-wrap">
+            <span class="sample-num">05</span>
+            <h2 class="sample-title">Burst Screenshot Pill (Saved Folder Logo Left + Capturing)</h2>
+            <span class="tag-bug">Heavy Muddy Shadow</span>
+          </div>
+          <div class="sample-actions">
+            <button class="approve-btn" type="button">Approved ✓</button>
+          </div>
+        </div>
+        <div class="compare-grid">
+          <div class="col-before">
+            <div class="col-label before"><span>Current Render</span><span class="sub">layout.rs:4577-5013</span></div>
+            <div class="before-img-box"><img src="images/recording_burst_saved_crop.png" alt="Current burst pill" /></div>
+            <p class="diff-notes">Heavy <code>20px</code> broken Gaussian halo makes the top-center pill look smudged and dirty against the video.</p>
+          </div>
+          <div class="col-after">
+            <div class="col-label after"><span>Proposed Redesign (Folder Logo on Left + Clean Shadow)</span><span class="sub">Toggle state</span></div>
+            <div class="stage top-flush" style="padding-top: 24px;">
+              <div class="rd-burst-pill hud-glass" id="demoBurstPill">
+                <span id="demoBurstIcon" style="display:grid;place-items:center;color:#34d399;">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                </span>
+                <span id="demoBurstLabel">Saved to Screenshots</span>
+                <span id="demoBurstPts" style="display:none;font-family:var(--font-mono);font-size:11px;color:rgba(255,255,255,0.55);">(01:23.4)</span>
+                <span class="rd-burst-chip saved" id="demoBurstChip">12 Frames</span>
+              </div>
+            </div>
+            <div class="interactive-strip">
+              <button class="mini-btn active-tab" data-burst="saved" type="button">Saved to Screenshots</button>
+              <button class="mini-btn" data-burst="active" type="button">Capturing</button>
+            </div>
+            <p class="diff-notes"><strong>Fix:</strong> Keeps the emerald <strong>folder logo on the left</strong> for <code>Saved to Screenshots</code> (and red camera icon while <code>Burst Capturing</code>), inside a crisp <code>32px</code> frosted pill with clean shadow.</p>
+          </div>
+        </div>
+      </article>
+
+      <!-- 06. INFO TOASTS (SVG ICONS + AUTO HEIGHT) -->
+      <article class="sample-card approved" data-id="info_toasts" data-title="Info Toasts (Monochrome SVGs + Auto-Height Wrapping)">
+        <div class="sample-header">
+          <div class="sample-title-wrap">
+            <span class="sample-num">06</span>
+            <h2 class="sample-title">Info Toasts (Mute, Speed, Frame Step &amp; Long Messages)</h2>
+            <span class="tag-bug">Emoji + Crushed 2-Line Wrap</span>
+          </div>
+          <div class="sample-actions">
+            <button class="approve-btn" type="button">Approved ✓</button>
+          </div>
+        </div>
+        <div class="compare-grid">
+          <div class="col-before">
+            <div class="col-label before"><span>Current Render (Raw Emoji &amp; 40px Clamp)</span><span class="sub">layout.rs:5788, media_bridge:4027</span></div>
+            <div class="before-img-box"><img src="images/toast_info_yt_linked_overflow_crop.png" alt="Current overflow toast" /></div>
+            <p class="diff-notes">Uses raw Windows emojis (<code>🔇</code>/<code>🔊</code>) instead of SVGs, has zero icons for speed/repeat/lock, and crushes 2-line messages inside a fixed <code>320×40px</code> box.</p>
+          </div>
+          <div class="col-after">
+            <div class="col-label after"><span>Proposed Redesign (Unified Frosted Pill + SVG Icons + Auto Height)</span><span class="sub">Preview variants</span></div>
+            <div class="stage">
+              <div class="rd-toast-stack" id="demoInfoToastWrap">
+                <div class="rd-toast info hud-glass">
+                  <span class="rd-toast-icon" style="color:var(--rose);">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>
+                  </span>
+                  <span>Muted</span>
+                </div>
+                <div class="rd-toast info hud-glass">
+                  <span class="rd-toast-icon" style="color:rgba(255,255,255,0.75);">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>
+                  </span>
+                  <span>Speed <strong style="font-family:var(--font-mono);">1.5×</strong></span>
+                </div>
+                <div class="rd-toast success hud-glass" style="border-radius: 12px;">
+                  <span class="rd-toast-icon" style="color:#34d399;">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+                  </span>
+                  <span>YouTube account linked — cookies saved and auto-refresh enabled</span>
+                </div>
+              </div>
+            </div>
+            <p class="diff-notes"><strong>Fix:</strong> Replace OS emojis with crisp monochrome app SVGs, widen max toast width to <code>440px</code>, compute dynamic height for multi-line messages (switching from full-pill to <code>12px</code> radius when wrapped), and keep dark frosted glass over video even in Light Theme.</p>
+          </div>
+        </div>
+      </article>
+
+      <!-- 07. ERROR TOASTS -->
+      <article class="sample-card approved" data-id="error_toasts" data-title="Error Toasts (Semantic Crimson Style + Fixed Button Order)">
+        <div class="sample-header">
+          <div class="sample-title-wrap">
+            <span class="sample-num">07</span>
+            <h2 class="sample-title">Error Toasts (Simple &amp; With Action Buttons)</h2>
+            <span class="tag-bug">Backwards Buttons + No Error Style</span>
+          </div>
+          <div class="sample-actions">
+            <button class="approve-btn" type="button">Approved ✓</button>
+          </div>
+        </div>
+        <div class="compare-grid">
+          <div class="col-before">
+            <div class="col-label before"><span>Current Render (Reversed Actions, Plain Box)</span><span class="sub">layout.rs:6039-6108</span></div>
+            <div class="before-img-box"><img src="images/toast_error_actions_crop.png" alt="Current error toast" /></div>
+            <p class="diff-notes">Simple errors look identical to Info toasts, and action buttons render backwards (<code>Update yt-dlp</code> left of <code>Retry</code>).</p>
+          </div>
+          <div class="col-after">
+            <div class="col-label after"><span>Proposed Redesign (Crimson Alert Icon + Correct Button Order)</span></div>
+            <div class="stage">
+              <div class="rd-toast-stack">
+                <div class="rd-toast error hud-glass">
+                  <span class="rd-toast-icon" style="color:#fb7185;">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+                  </span>
+                  <span>File not found: sample_video.mkv</span>
+                  <button class="rd-toast-close" type="button" aria-label="Close">✕</button>
+                </div>
+                <div class="rd-toast error hud-glass">
+                  <span class="rd-toast-icon" style="color:#fb7185;">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+                  </span>
+                  <span>YouTube stream failed</span>
+                  <div class="rd-toast-actions">
+                    <button class="rd-btn-primary" type="button">Retry</button>
+                    <button class="rd-btn-ghost" type="button">Update yt-dlp</button>
+                  </div>
+                  <button class="rd-toast-close" type="button" aria-label="Close">✕</button>
+                </div>
+              </div>
+            </div>
+            <p class="diff-notes"><strong>Fix:</strong> Subtle crimson-tinted frosted glass + alert icon immediately signals an error; primary action (<code>Retry</code>) is first left-to-right and highlighted, secondary action (<code>Update yt-dlp</code>) is a clean ghost pill.</p>
+          </div>
+        </div>
+      </article>
+
+      <!-- 08. UPDATE TOASTS -->
+      <article class="sample-card approved" data-id="update_toasts" data-title="Update Toasts (No Clashing Blue Dot, Smooth Spinner)">
+        <div class="sample-header">
+          <div class="sample-title-wrap">
+            <span class="sample-num">08</span>
+            <h2 class="sample-title">yt-dlp Update Toasts (Available / Updating / Success)</h2>
+            <span class="tag-redesign">Clashing Blue Dot + Muddy Shadow</span>
+          </div>
+          <div class="sample-actions">
+            <button class="approve-btn" type="button">Approved ✓</button>
+          </div>
+        </div>
+        <div class="compare-grid">
+          <div class="col-before">
+            <div class="col-label before"><span>Current Render (Blue Dot on Red Theme)</span><span class="sub">layout.rs:5823-6038</span></div>
+            <div class="before-img-box"><img src="images/toast_update_available_crop.png" alt="Current update toast" /></div>
+            <p class="diff-notes">Hardcoded sky-blue <code>#38bdf8</code> pulse dot clashes with the red accent badge, plus heavy muddy drop shadow.</p>
+          </div>
+          <div class="col-after">
+            <div class="col-label after"><span>Proposed Redesign (Accent-Harmonized + Smooth Arc Spinner)</span></div>
+            <div class="stage">
+              <div class="rd-toast-stack">
+                <div class="rd-toast info hud-glass" style="padding: 6px 10px 6px 12px;">
+                  <span class="rd-toast-icon" style="color:var(--ui-accent);">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                  </span>
+                  <span>yt-dlp update</span>
+                  <span class="rd-ver-chip">v2026.12.20</span>
+                  <button class="rd-btn-primary" type="button">Update</button>
+                  <button class="rd-toast-close" type="button" aria-label="Close">✕</button>
+                </div>
+                <div class="rd-toast success hud-glass">
+                  <span class="rd-toast-icon" style="color:#34d399;">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+                  </span>
+                  <span>yt-dlp updated to <span style="font-family:var(--font-mono);color:#a7f3d0;">v2026.12.20</span></span>
+                  <button class="rd-toast-close" type="button" aria-label="Close">✕</button>
+                </div>
+              </div>
+            </div>
+            <p class="diff-notes"><strong>Fix:</strong> Drop the random sky-blue dot, tighten copy &amp; padding so the pill is sleeker, use a smooth vector arc spinner during download, and align the Success state with the unified green toast palette.</p>
+          </div>
+        </div>
+      </article>
+
+      <!-- 09. SEEK INDICATOR (NO PROGRESS BAR) -->
+      <article class="sample-card approved" data-id="seek_indicator" data-title="Seek Position Indicator (01:23 / 12:45 — Clean Frosted Pill, No Bar)">
+        <div class="sample-header">
+          <div class="sample-title-wrap">
+            <span class="sample-num">09</span>
+            <h2 class="sample-title">Seek Position Indicator (01:23 / 12:45)</h2>
+            <span class="tag-bug">Heavy Black Halo</span>
+          </div>
+          <div class="sample-actions">
+            <button class="approve-btn" type="button">Approved ✓</button>
+          </div>
+        </div>
+        <div class="compare-grid">
+          <div class="col-before">
+            <div class="col-label before"><span>Current Render</span><span class="sub">layout.rs:4277-4313</span></div>
+            <div class="before-img-box"><img src="images/seek_indicator_crop.png" alt="Current seek indicator" /></div>
+            <p class="diff-notes">Plain fixed <code>160×40px</code> box with massive black shadow cloud and flat monochrome text.</p>
+          </div>
+          <div class="col-after">
+            <div class="col-label after"><span>Proposed Redesign (Clean Frosted Pill, No Progress Bar)</span></div>
+            <div class="stage">
+              <div class="rd-seek-pill hud-glass" style="padding: 9px 16px; border-radius: var(--hud-radius-pill);">
+                <div class="rd-seek-row">
+                  <span>01:23</span>
+                  <span class="dim">/ 12:45</span>
+                </div>
+              </div>
+            </div>
+            <p class="diff-notes"><strong>Fix:</strong> Compact content-hugging frosted pill (no progress bar), crisp 100% white current timestamp paired with dimmed <code>/ 12:45</code> total duration, and clean soft shadow.</p>
+          </div>
+        </div>
+      </article>
+
+      <!-- 10. A-B LOOP + VOLUME HARMONY -->
+      <article class="sample-card approved" data-id="ab_loop" data-title="A-B Loop Indicator (Harmonized With Volume OSD)">
+        <div class="sample-header">
+          <div class="sample-title-wrap">
+            <span class="sample-num">10</span>
+            <h2 class="sample-title">A-B Loop Indicator + Top-Right Stack Harmony</h2>
+            <span class="tag-redesign">Visual Style Clash</span>
+          </div>
+          <div class="sample-actions">
+            <button class="approve-btn" type="button">Approved ✓</button>
+          </div>
+        </div>
+        <div class="compare-grid">
+          <div class="col-before">
+            <div class="col-label before"><span>Current Render (Red Candy Pill + Bare Cyan %)</span><span class="sub">layout.rs:4508-4567</span></div>
+            <div class="before-img-box"><img src="images/ab_loop_active_crop.png" alt="Current A-B loop" /></div>
+            <p class="diff-notes">Loud solid red pill directly above bare floating cyan <code>85%</code> — completely clashing aesthetics.</p>
+          </div>
+          <div class="col-after">
+            <div class="col-label after"><span>Proposed Redesign (Unified Frosted Top-Right Stack)</span></div>
+            <div class="stage top-right-stage">
+              <div style="display:flex;flex-direction:column;align-items:flex-end;gap:8px;">
+                <div class="rd-ab-pill hud-glass">
+                  <span class="rd-ab-dot"></span>
+                  <span style="color:rgba(255,255,255,0.6);">A–B</span>
+                  <span>0:42 → 1:35</span>
+                </div>
+                <div style="font-family:var(--font-ui);font-size:26px;font-weight:500;letter-spacing:-0.01em;color:#ffffff;text-shadow:0 0 2px rgba(0,0,0,0.95), 0 1px 4px rgba(0,0,0,0.85);">Volume 85%</div>
+              </div>
+            </div>
+            <p class="diff-notes"><strong>Fix:</strong> Dark frosted glass pill with a subtle glowing accent dot and crisp tabular range <code>0:42 → 1:35</code> — stays unobtrusive over movies and stacks cleanly with the redesigned Volume pill.</p>
+          </div>
+        </div>
+      </article>
+
+      <!-- 11. SCREENSHOT NOTICES (NO SCREENSHOTS TO DELETE / RESTORE) -->
+      <article class="sample-card approved" data-id="screenshot_notice" data-title="Screenshot Notices (No Screenshots to Delete / Restore)">
+        <div class="sample-header">
+          <div class="sample-title-wrap">
+            <span class="sample-num">11</span>
+            <h2 class="sample-title">Screenshot Notices (No Screenshots to Delete / Restore)</h2>
+            <span class="tag-redesign">Pick Delete Icon</span>
+          </div>
+          <div class="sample-actions">
+            <button class="approve-btn" type="button">Approved ✓</button>
+          </div>
+        </div>
+        <div class="compare-grid">
+          <div class="col-before">
+            <div class="col-label before"><span>Current Render</span><span class="sub">layout.rs:5649-5719</span></div>
+            <div class="before-img-box"><img src="images/screenshot_notice_restore_crop.png" alt="Current screenshot notice" /></div>
+            <p class="diff-notes">Plain flat dark box with no icon, <code>9px</code> radius, and slightly different background/border opacity from every other notification.</p>
+          </div>
+          <div class="col-after">
+            <div class="col-label after"><span>Proposed Redesign (Undo Icon Kept • Switch Delete Icon Below)</span></div>
+            <div class="stage top-left-stage">
+              <div style="display:flex;flex-direction:column;gap:8px;">
+                <div class="rd-toast info hud-glass" style="min-height:32px;padding:5px 12px;font-size:12px;">
+                  <span class="rd-toast-icon" style="color:rgba(255,255,255,0.72);">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
+                  </span>
+                  <span>No screenshots to restore</span>
+                </div>
+                <div class="rd-toast info hud-glass" style="min-height:32px;padding:5px 12px;font-size:12px;">
+                  <span class="rd-toast-icon" id="demoDeleteNoticeIcon" style="color:rgba(255,255,255,0.72);">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="1" y1="1" x2="23" y2="23"/><path d="M21 21H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h3m3-3h6l2 3h4a2 2 0 0 1 2 2v9.34m-7.72-2.06a4 4 0 1 1-5.56-5.56"/></svg>
+                  </span>
+                  <span>No screenshots to delete</span>
+                </div>
+              </div>
+            </div>
+            <div class="interactive-strip">
+              <button class="mini-btn" data-del-icon="image-off" type="button">A. Image-Off</button>
+              <button class="mini-btn active-tab" data-del-icon="camera-off" type="button">B. Camera-Off ✓</button>
+              <button class="mini-btn" data-del-icon="circle-x" type="button">C. Circle-X</button>
+              <button class="mini-btn" data-del-icon="none" type="button">D. No Icon</button>
+            </div>
+            <p class="diff-notes"><strong>Fix:</strong> Keep the clean undo icon for <code>No screenshots to restore</code>, and pick your favorite icon above for <code>No screenshots to delete</code> (no trash can!).</p>
+          </div>
+        </div>
+      </article>
+
+      <!-- 12. UNLOCK CONTROLS PILL SAMPLES -->
+      <article class="sample-card approved" data-id="unlock_pill" data-title="Unlock Controls Pill (Locked Mode)">
+        <div class="sample-header">
+          <div class="sample-title-wrap">
+            <span class="sample-num">12</span>
+            <h2 class="sample-title">Unlock Controls Pill — 4 Redesign Samples</h2>
+            <span class="tag-redesign">Pick Your Favorite</span>
+          </div>
+          <div class="sample-actions">
+            <button class="approve-btn" type="button">Approved ✓</button>
+          </div>
+        </div>
+        <div class="compare-grid">
+          <div class="col-before">
+            <div class="col-label before"><span>Current Render (Flat Opaque Pill)</span><span class="sub">layout.rs:932-988</span></div>
+            <div class="before-img-box"><img src="images/unlock_controls_pill_crop.png" alt="Current unlock pill" /></div>
+            <p class="diff-notes">Flat opaque dark pill <code>rgba(8,8,10,0.88)</code> with 1px white border and no glass blur or hover feedback.</p>
+          </div>
+          <div class="col-after">
+            <div class="col-label after"><span>Proposed Samples (Compare 4 Options Live • Hover Option C!)</span></div>
+            <div class="stage" style="padding: 22px 18px;">
+              <div style="display:grid;grid-template-columns:repeat(2, minmax(175px, 1fr));gap:18px 20px;width:100%;max-width:460px;">
+                <!-- Option A -->
+                <div style="display:flex;flex-direction:column;align-items:center;gap:8px;">
+                  <div class="rd-unlock-pill hud-glass" style="cursor:pointer;">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>
+                    <span>Unlock</span>
+                    <span class="rd-kbd">Ctrl+L</span>
+                  </div>
+                  <span style="font-family:var(--font-mono);font-size:10.5px;color:rgba(255,255,255,0.72);">A. Frosted + Keycap</span>
+                </div>
+
+                <!-- Option B (Selected) -->
+                <div style="display:flex;flex-direction:column;align-items:center;gap:8px;padding:10px;border-radius:10px;background:rgba(52,211,153,0.08);border:1px solid rgba(52,211,153,0.45);">
+                  <div class="rd-unlock-pill hud-glass" style="cursor:pointer;padding:0 14px;">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>
+                    <span>Unlock</span>
+                  </div>
+                  <span style="font-family:var(--font-mono);font-size:10.5px;color:#6ee7b7;font-weight:600;">B. Clean Minimal Pill ✓</span>
+                </div>
+
+                <!-- Option C: Hover Expandable Circle -> Pill -->
+                <div style="display:flex;flex-direction:column;align-items:center;gap:8px;">
+                  <div class="rd-unlock-expand hud-glass" id="unlockExpandDemo" title="Hover me!" style="cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:0;height:34px;min-width:34px;padding:0 9px;border-radius:999px;font-size:12.5px;font-weight:600;transition:all 200ms cubic-bezier(0.16,1,0.3,1);overflow:hidden;">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>
+                    <span class="expand-lbl" style="max-width:0;opacity:0;white-space:nowrap;overflow:hidden;transition:all 200ms cubic-bezier(0.16,1,0.3,1);">Unlock</span>
+                  </div>
+                  <span style="font-family:var(--font-mono);font-size:10.5px;color:rgba(255,255,255,0.72);">C. Icon → Hover Expand</span>
+                </div>
+
+                <!-- Option D: Accent Padlock Badge -->
+                <div style="display:flex;flex-direction:column;align-items:center;gap:8px;">
+                  <div class="rd-unlock-pill hud-glass" style="cursor:pointer;padding:0 13px 0 6px;gap:8px;">
+                    <span style="width:22px;height:22px;border-radius:50%;background:rgba(var(--ui-accent-rgb),0.20);color:var(--ui-accent);display:grid;place-items:center;">
+                      <svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>
+                    </span>
+                    <span>Unlock</span>
+                  </div>
+                  <span style="font-family:var(--font-mono);font-size:10.5px;color:rgba(255,255,255,0.72);">D. Accent Icon Badge</span>
+                </div>
+              </div>
+            </div>
+            <p class="diff-notes"><strong>Options:</strong> <strong>A</strong> reminds you of your lock shortcut, <strong>B</strong> keeps it pure minimal frosted glass, <strong>C</strong> stays a tiny 34px circle until hovered, and <strong>D</strong> ties into your accent color badge style.</p>
+          </div>
+        </div>
+      </article>
+
+      <!-- KEPT AS-IS NOTE -->
+      <div style="padding: 14px 20px; border-radius: 12px; border: 1px dashed var(--border-2); background: rgba(255,255,255,0.02); font-family: var(--font-mono); font-size: 12px; color: var(--ink-2); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+        <span><strong>Kept As-Is (Unchanged per your request):</strong> #12 Screenshot Preview/Carousel, #13 Loading Spinners, #14 Control Hover Tooltip, #15 Hover Thumb Shimmer, #16 Nerd Stats Overlay</span>
+        <span style="color: var(--ink-3);">Will not be touched</span>
+      </div>
+
+    </div>
+  </main>
+
+  <div class="toast-copied" id="copiedToast">Copied approved redesign plan to clipboard</div>
+
+  <script>
+    const STYLE_DESCS = {
+      cinema: "<strong>Style A — Frosted Cinema:</strong> Translucent smoked glass pills with crisp 1px top specular highlight, clean soft shadows (zero black halo), and balanced icons.",
+      minimal: "<strong>Style B — Stealth Minimal (IINA / macOS):</strong> Ultra-lightweight smoked glass, razor-thin 0.5px borders, featherlight shadow, zero visual clutter over movies.",
+      pro: "<strong>Style C — Broadcast Pro HUD:</strong> Crisp 8px technical corners, higher-contrast smoked glass, and semantic left-edge accent bars on toasts."
+    };
+
+    let currentStyle = "cinema";
+
+    // Style Switcher
+    document.querySelectorAll("#styleSwitch button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        currentStyle = btn.dataset.style;
+        document.body.dataset.style = currentStyle;
+        document.querySelectorAll("#styleSwitch button").forEach((b) => b.classList.toggle("active", b === btn));
+        document.getElementById("styleDesc").innerHTML = STYLE_DESCS[currentStyle];
+      });
+    });
+
+    // Scene Switcher
+    document.querySelectorAll("#sceneSwitch button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.body.dataset.scene = btn.dataset.scene;
+        document.querySelectorAll("#sceneSwitch button").forEach((b) => b.classList.toggle("active", b === btn));
+      });
+    });
+
+    // Accent Color Swatches
+    document.querySelectorAll("#accentSwatches .swatch").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.documentElement.style.setProperty("--ui-accent", btn.dataset.hex);
+        document.documentElement.style.setProperty("--ui-accent-rgb", btn.dataset.rgb);
+        document.querySelectorAll("#accentSwatches .swatch").forEach((b) => b.classList.toggle("active", b === btn));
+      });
+    });
+
+    // Interactive Card 01 Shadow Toggle on Burst Capturing Pill
+    document.querySelectorAll("[data-shadow-demo]").forEach((b) => {
+      b.addEventListener("click", () => {
+        document.querySelectorAll("[data-shadow-demo]").forEach((x) => x.classList.toggle("active-tab", x === b));
+        const pill = document.getElementById("demoShadowBurstPill");
+        const mode = b.dataset.shadowDemo;
+        if (mode === "clean") {
+          pill.style.boxShadow = "";
+        } else if (mode === "muddy") {
+          pill.style.boxShadow = "0 4px 26px 8px rgba(0, 0, 0, 0.72)";
+        } else {
+          pill.style.boxShadow = "inset 0 1px 0 rgba(255, 255, 255, 0.14)";
+        }
+      });
+    });
+
+    // Interactive Skip Pill
+    let skipAccum = 5;
+    let skipFwd = true;
+    const skipPill = document.getElementById("demoSkipPill");
+    const skipText = document.getElementById("demoSkipText");
+    const skipIcon = document.getElementById("demoSkipIcon");
+    function updateSkip(forward, step) {
+      if (skipFwd === forward) skipAccum += step;
+      else { skipFwd = forward; skipAccum = step; }
+      skipText.textContent = (skipFwd ? "+" : "-") + skipAccum + "s";
+      skipIcon.innerHTML = skipFwd
+        ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M4 18l8.5-6L4 6v12zm9-12v12l8.5-6L13 6z"/></svg>'
+        : '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M11 18V6l-8.5 6 8.5 6zm.5-6l8.5 6V6l-8.5 6z"/></svg>';
+      skipPill.classList.remove("pop");
+      void skipPill.offsetWidth;
+      skipPill.classList.add("pop");
+      setTimeout(() => skipPill.classList.remove("pop"), 170);
+    }
+    document.getElementById("btnSkipFwd").addEventListener("click", () => updateSkip(true, 5));
+    document.getElementById("btnSkipBack").addEventListener("click", () => updateSkip(false, 5));
+    document.getElementById("btnSkipReset").addEventListener("click", () => { skipFwd = true; skipAccum = 0; updateSkip(true, 5); });
+
+    // Interactive Volume OSD (VLC Style)
+    const volSlider = document.getElementById("volSlider");
+    const volVlc = document.getElementById("demoVolVlc");
+    function setVol(v) {
+      const n = Number(v);
+      volSlider.value = n;
+      volVlc.textContent = `Volume ${n}%`;
+    }
+    volSlider.addEventListener("input", (e) => setVol(e.target.value));
+    document.querySelectorAll("[data-vol]").forEach((b) => b.addEventListener("click", () => setVol(b.dataset.vol)));
+
+    // Interactive Clip Notch States
+    document.querySelectorAll("[data-clip]").forEach((b) => {
+      b.addEventListener("click", () => {
+        document.querySelectorAll("[data-clip]").forEach((x) => x.classList.toggle("active-tab", x === b));
+        const mode = b.dataset.clip;
+        const notch = document.getElementById("demoClipNotch");
+        const dot = document.getElementById("demoClipDot");
+        const txt = document.getElementById("demoClipText");
+        const btn = document.getElementById("demoClipBtn");
+        notch.classList.toggle("saved", mode === "saved");
+        btn.classList.toggle("folder", mode === "saved");
+        if (mode === "active") {
+          dot.style.display = "inline-block";
+          txt.textContent = "00:14.7";
+          txt.style.color = "#fff";
+          btn.innerHTML = '<svg width="9" height="9" viewBox="0 0 10 10" fill="#fff"><rect x="1" y="1" width="8" height="8" rx="1.5"/></svg>';
+        } else if (mode === "saving") {
+          dot.style.display = "none";
+          txt.textContent = "Saving clip...";
+          txt.style.color = "rgba(255,255,255,0.9)";
+          btn.innerHTML = '<svg class="rd-spinner-svg" width="12" height="12" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="rgba(255,255,255,0.3)" stroke-width="3"/><path d="M12 3A9 9 0 0 1 21 12" stroke="#fff" stroke-width="3" stroke-linecap="round"/></svg>';
+        } else {
+          dot.style.display = "none";
+          txt.textContent = "Saved";
+          txt.style.color = "#6ee7b7";
+          btn.innerHTML = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>';
+        }
+      });
+    });
+
+    // Interactive Burst Pill (Folder logo on left for Saved, Camera logo on left for Capturing)
+    const BURST_FOLDER_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>';
+    const BURST_CAM_SVG = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>';
+    document.querySelectorAll("[data-burst]").forEach((b) => {
+      b.addEventListener("click", () => {
+        document.querySelectorAll("[data-burst]").forEach((x) => x.classList.toggle("active-tab", x === b));
+        const saved = b.dataset.burst === "saved";
+        const iconSlot = document.getElementById("demoBurstIcon");
+        iconSlot.style.color = saved ? "#34d399" : "#ff3b30";
+        iconSlot.innerHTML = saved ? BURST_FOLDER_SVG : BURST_CAM_SVG;
+        document.getElementById("demoBurstPts").style.display = saved ? "none" : "inline";
+        document.getElementById("demoBurstLabel").textContent = saved ? "Saved to Screenshots" : "Burst Capturing";
+        const chip = document.getElementById("demoBurstChip");
+        chip.textContent = saved ? "12 Frames" : "12 frames";
+        chip.classList.toggle("saved", saved);
+      });
+    });
+
+    // Interactive Delete Notice Icon Switcher (Card 11)
+    const DEL_ICONS = {
+      "image-off": '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="2" y1="2" x2="22" y2="22"/><path d="M10.41 10.41a2 2 0 1 1-2.83-2.83"/><line x1="13.5" y1="13.5" x2="6" y2="21"/><path d="M18 12l3 3v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5c0-.55.22-1.05.59-1.41"/><path d="M8.5 3H19a2 2 0 0 1 2 2v10.5"/></svg>',
+      "camera-off": '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="1" y1="1" x2="23" y2="23"/><path d="M21 21H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h3m3-3h6l2 3h4a2 2 0 0 1 2 2v9.34m-7.72-2.06a4 4 0 1 1-5.56-5.56"/></svg>',
+      "circle-x": '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>',
+      "none": ""
+    };
+    document.querySelectorAll("[data-del-icon]").forEach((b) => {
+      b.addEventListener("click", () => {
+        document.querySelectorAll("[data-del-icon]").forEach((x) => x.classList.toggle("active-tab", x === b));
+        const slot = document.getElementById("demoDeleteNoticeIcon");
+        const key = b.dataset.delIcon;
+        slot.style.display = key === "none" ? "none" : "grid";
+        slot.innerHTML = DEL_ICONS[key] || "";
+      });
+    });
+
+    // Interactive Unlock Option C Hover Expand (Card 12)
+    const unlockExp = document.getElementById("unlockExpandDemo");
+    if (unlockExp) {
+      const lbl = unlockExp.querySelector(".expand-lbl");
+      unlockExp.addEventListener("mouseenter", () => {
+        unlockExp.style.gap = "7px";
+        unlockExp.style.padding = "0 13px";
+        lbl.style.maxWidth = "70px";
+        lbl.style.opacity = "1";
+      });
+      unlockExp.addEventListener("mouseleave", () => {
+        unlockExp.style.gap = "0";
+        unlockExp.style.padding = "0 9px";
+        lbl.style.maxWidth = "0";
+        lbl.style.opacity = "0";
+      });
+    }
+
+    // Approval Toggles + Copy Spec
+    function updateApprovedCounter() {
+      const all = document.querySelectorAll(".sample-card").length;
+      const ok = document.querySelectorAll(".sample-card.approved").length;
+      document.getElementById("approvedCount").textContent = `${ok}/${all}`;
+    }
+    document.querySelectorAll(".sample-card .approve-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const card = btn.closest(".sample-card");
+        card.classList.toggle("approved");
+        btn.textContent = card.classList.contains("approved") ? "Approved ✓" : "Skipped";
+        updateApprovedCounter();
+      });
+    });
+
+    document.getElementById("copyPlanBtn").addEventListener("click", async () => {
+      const styleNames = { cinema: "Style A (Frosted Cinema)", minimal: "Style B (Stealth Minimal)", pro: "Style C (Broadcast Pro)" };
+      const approved = [...document.querySelectorAll(".sample-card.approved")].map((c) => `- ${c.dataset.title}`);
+      const skipped = [...document.querySelectorAll(".sample-card:not(.approved)")].map((c) => `- ${c.dataset.title}`);
+      let text = `Hybrid Player Notification Redesign Plan\nDirection: ${styleNames[currentStyle]}\n\nApproved (${approved.length}):\n${approved.join("\n")}`;
+      if (skipped.length) text += `\n\nKeep As-Is (${skipped.length}):\n${skipped.join("\n")}`;
+      try { await navigator.clipboard.writeText(text); } catch (_) {}
+      const toast = document.getElementById("copiedToast");
+      toast.classList.add("show");
+      setTimeout(() => toast.classList.remove("show"), 2400);
+    });
+  </script>
+</body>
+</html>

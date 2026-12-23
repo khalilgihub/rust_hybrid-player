@@ -291,7 +291,7 @@ pub const SHORTCUT_CATALOG: [ShortcutCatalogEntry; 53] = [
         category: "Audio & Subtitles",
         default_combo: "KeyH",
     },
-    // View & Interface (8)
+    // View & Interface (9)
     ShortcutCatalogEntry {
         id: "toggle-fullscreen",
         action: "toggle-fullscreen",

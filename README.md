@@ -62,6 +62,10 @@ cargo build --release -p hybrid-app
 
 # Run with a media file
 .\target\release\hybrid-app.exe "C:\path\to\video.mkv"
+
+# Print CLI options / version
+.\target\release\hybrid-app.exe --help
+.\target\release\hybrid-app.exe --version
 ```
 
 ### Windows Installer Packaging
@@ -96,7 +100,8 @@ cargo test -p hybrid-app --test live_hardware_resilience_tests
 |---|---|
 | `Space` / `K` | Play / Pause |
 | `F` | Toggle Fullscreen |
-| `Esc` | Dismiss modal/selector, or exit fullscreen |
+| `Alt+P` | Toggle Picture-in-Picture (Mini Player) |
+| `Esc` | Dismiss modal/selector, exit mini player, or exit fullscreen |
 | `←` / `→` | Seek backward / forward |
 | `↑` / `↓` | Volume up / down |
 | `M` | Mute |
@@ -123,7 +128,7 @@ cargo test -p hybrid-app --test live_hardware_resilience_tests
 - **`MPV_HRT=never` default (`crates/mpv-engine/src/ffi.rs`)**: Prevents `libmpv`'s 65 per-wait `NtSetTimerResolution` calls from stalling `core`/`vo` threads on Windows 11 while `HighResTimerGuard` holds a steady `timeBeginPeriod(1)`.
 - **Target-time pacing (`MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME = 1`)**: Keeps 24 fps → high-refresh frame pacing smooth inside `DxBridge`.
 - **Fullscreen DWM compositing (`crates/win32-shell/src/subclass.rs`)**: Uses a `1 px` shorter borderless fullscreen rect paired with `ITaskbarList2::MarkFullscreenWindow(hwnd, true)` to keep DXGI on `Composed: Flip` (eliminating cross-GPU Optimus corner pulsing on 144 Hz laptops) while hiding the taskbar and preserving `DxBridge` + `nvdec` + glass overlays.
-- **Diagnostics**: Set `HYBRID_PERF_PROBE=<log-path>` to capture frame timings, `mpv.sync.slow`, `hb.gap`, and stall thread stacks (`<log-path>.dx` and `%TEMP%\hybrid-mpv-perf.log`).
+- **Diagnostics (`HYBRID_PERF_PROBE`)**: Set `HYBRID_PERF_PROBE=<log-path>` (non-empty) to enable opt-in low-overhead frame/stall probes (`mpv.sync.slow`, `hb.gap`, and stall thread stacks in `<log-path>.dx` and `%TEMP%\hybrid-mpv-perf.log`). When set, the app also isolates its single-instance mutex/pipe (`Local\com.hybridplayer.app.perf-probe` / `\\.\pipe\hybrid-player-perf-probe`) so a probed diagnostic session can run alongside an active player window.
 
 ---
 

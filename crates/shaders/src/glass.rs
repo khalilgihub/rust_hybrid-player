@@ -372,9 +372,9 @@ impl GlassRect {
             border_color_2: border,
             border_angle_deg: 130.0,
             shadow_offset: [0.0, 4.0],
-            shadow_blur: 20.0,
-            shadow_spread: 0.0,
-            shadow_color: [0.0, 0.0, 0.0, 0.5],
+            shadow_blur: 14.0,
+            shadow_spread: -2.0,
+            shadow_color: [0.0, 0.0, 0.0, 0.28],
             inset_highlight: [0.0; 4],
             outer_ring_width: 0.0,
             outer_ring_color: [0.0; 4],
@@ -497,9 +497,9 @@ impl GlassRect {
                 self.border_color_1 = border;
                 self.border_color_2 = border;
                 self.shadow_offset = [0.0, 4.0];
-                self.shadow_blur = 20.0;
-                self.shadow_spread = 0.0;
-                self.shadow_color = [0.0, 0.0, 0.0, 0.5];
+                self.shadow_blur = 14.0;
+                self.shadow_spread = -2.0;
+                self.shadow_color = [0.0, 0.0, 0.0, 0.28];
                 self.inset_highlight = [0.0; 4];
             }
         }

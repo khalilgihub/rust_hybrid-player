@@ -1,7 +1,10 @@
-//! TEMPORARY low-overhead playback stall probes (remove after diagnosis).
+//! Opt-in low-overhead playback stall and frame-timing diagnostics.
 //!
-//! Enabled only when `HYBRID_PERF_PROBE` is set to a log file path. All probes
-//! check that before doing any work, so normal builds are unaffected.
+//! Enabled only when `HYBRID_PERF_PROBE` is set to a non-empty log file path.
+//! All probes check that `OnceLock` before doing any work, so normal runs incur
+//! only a single atomic read. When enabled, `cli::acquire_single_instance` also
+//! isolates the single-instance mutex/pipe so a diagnostic run can execute
+//! alongside an active player window.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -12,16 +15,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub fn enabled() -> bool {
     static EN: OnceLock<bool> = OnceLock::new();
-    let en = *EN.get_or_init(|| {
-        std::env::var_os("HYBRID_PERF_PROBE").is_some_and(|v| !v.is_empty())
-    });
-    if en {
-        start_heartbeat();
-    }
-    en
+    *EN.get_or_init(|| {
+        let en = std::env::var_os("HYBRID_PERF_PROBE")
+            .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+        if en {
+            start_heartbeat();
+        }
+        en
+    })
 }
 
-/// Lightweight process-wide scheduling-pause detector (temporary probe).
+/// Lightweight process-wide scheduling-pause detector (active only when `HYBRID_PERF_PROBE` is set).
 fn start_heartbeat() {
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
@@ -52,7 +56,7 @@ fn start_heartbeat() {
                     }
                     last = now;
                     last_wall = now_us();
-                    if ticks % 6000 == 0 {
+                    if ticks.is_multiple_of(6000) {
                         log(
                             "hb.summary",
                             &format!("ticks={ticks} max_gap_us={max_gap_us}"),
@@ -138,14 +142,10 @@ pub fn stats_due() -> bool {
     }
     let now = now_ms();
     let prev = LAST_STATS_MS.load(Ordering::Relaxed);
-    if now.saturating_sub(prev) >= 1000
+    now.saturating_sub(prev) >= 1000
         && LAST_STATS_MS
             .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
-    {
-        return true;
-    }
-    false
 }
 
 static TIMELINE_N: AtomicU64 = AtomicU64::new(0);
@@ -170,7 +170,7 @@ pub fn timeline_sample(us: u64) {
     if us >= 8_000 {
         log("smtc.timeline.slow", &format!("{us}us"));
     }
-    if n % 1000 == 0 {
+    if n.is_multiple_of(1000) {
         log(
             "smtc.timeline.summary",
             &format!("calls={n} max_us={}", TIMELINE_MAX_US.load(Ordering::Relaxed)),
@@ -190,7 +190,7 @@ pub fn save_db_sample(us: u64) {
     if us >= 5_000 {
         log("db.save.slow", &format!("{us}us n={n}"));
     }
-    if n % 20 == 0 {
+    if n.is_multiple_of(20) {
         log(
             "db.save.summary",
             &format!("calls={n} max_us={}", SAVE_MAX_US.load(Ordering::Relaxed)),

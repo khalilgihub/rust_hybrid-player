@@ -471,8 +471,10 @@ fn taffy_layouts_across_three_viewports_osds_bezel_carousel_and_7_modals() {
         .find(|g| g.id == "recording-clip-bezel-tab")
         .unwrap();
     assert_eq!(clip_glass.z_index, ZIndex::MODAL_OVERLAY);
-    assert_eq!(clip_glass.glass.y, 0.0);
-    assert_eq!(clip_glass.glass.height, 28.0);
+    // Single glass notch shifted y=-1 with clip_rect.y=0 so no top border draws
+    assert_eq!(clip_glass.glass.y, -1.0);
+    assert_eq!(clip_glass.glass.height, 31.0);
+    assert_eq!(clip_glass.clip_rect.unwrap().y, 0.0);
     let stop_hit = clip_f
         .hit_regions
         .iter()
@@ -498,13 +500,13 @@ fn taffy_layouts_across_three_viewports_osds_bezel_carousel_and_7_modals() {
         .iter()
         .any(|g| g.id == "screenshot-carousel" && g.z_index == ZIndex::SCREENSHOT_CAROUSEL));
     assert!(cf
-        .solid_rects
+        .glass_panels
         .iter()
-        .any(|r| r.id == "screenshot-notice" && r.z_index == ZIndex::SCREENSHOT_NOTICE));
+        .any(|g| g.id == "screenshot-notice" && g.z_index == ZIndex::SCREENSHOT_NOTICE));
 
-    // 4. All 7 Modals + #bgAccordionPopover + 27 welcome controls + 52 shortcuts + AccessKit modal inertness
+    // 4. All 7 Modals + #bgAccordionPopover + 27 welcome controls + 53 shortcuts + AccessKit modal inertness
     assert_eq!(BG_CONTROLS_CATALOG.len(), 27);
-    assert_eq!(SHORTCUT_CATALOG.len(), 52);
+    assert_eq!(SHORTCUT_CATALOG.len(), 53);
     assert_eq!(VALID_SCREENSHOT_MOUSE_BUTTONS, [-1, 1, 3, 4]);
 
     let mut ms = UiState {
@@ -563,7 +565,34 @@ fn taffy_layouts_across_three_viewports_osds_bezel_carousel_and_7_modals() {
         }
 
         if modal == ModalId::Settings {
-            assert_eq!(ms.filtered_shortcuts().len(), 52);
+            assert_eq!(ms.filtered_shortcuts().len(), 53);
+            // Verify AccessKit exposes the 53rd shortcut when scrolled to the bottom
+            // (regression guard against legacy `.take(52)` truncation in `a11y.rs`).
+            let mut scrolled_settings = ms.clone();
+            scrolled_settings.viewport_h = 1600.0;
+            scrolled_settings.modal_scroll_y = 10_000.0;
+            scrolled_settings.shortcut_scroll_y = 10_000.0;
+            let scrolled_f = ui.build_frame(&scrolled_settings);
+            let last_shortcut = SHORTCUT_CATALOG.last().expect("catalog non-empty");
+            assert!(
+                scrolled_f
+                    .a11y_tree
+                    .nodes
+                    .iter()
+                    .any(|(_, n)| n.label().is_some_and(|l| l.starts_with(last_shortcut.label))),
+                "Settings AccessKit tree must include the 53rd shortcut '{}'",
+                last_shortcut.label
+            );
+            ms.shortcut_search_query = "mini player".into();
+            let filtered_f = ui.build_frame(&ms);
+            assert!(
+                filtered_f
+                    .hit_regions
+                    .iter()
+                    .any(|h| h.target == HitTarget::ShortcutRebind("toggle-mini-player".into()))
+                    || ms.filtered_shortcuts().iter().any(|(id, _, _, _)| *id == "toggle-mini-player"),
+                "filtered_shortcuts must find toggle-mini-player"
+            );
             ms.shortcut_search_query = "fullscreen".into();
             assert!(!ms.filtered_shortcuts().is_empty());
             ms.shortcut_search_query.clear();
@@ -768,12 +797,16 @@ fn golden_parity_welcome_controls_modals_playlist_and_overlays() {
 
     ov.recording_indicator = RecordingIndicatorMode::ClipActive { elapsed_ds: 35 };
     let clipf = ui.build_frame(&ov);
-    let bezel_bg = clipf
-        .solid_rects
+    let bezel_tab = clipf
+        .glass_panels
         .iter()
-        .find(|r| r.id == "recording-clip-bezel-bg")
+        .find(|g| g.id == "recording-clip-bezel-tab")
         .unwrap();
-    assert_eq!(bezel_bg.corner_radii, [0.0, 0.0, 10.0, 10.0]);
+    assert_eq!(bezel_tab.glass.corner_radii, [0.0, 0.0, 11.0, 11.0]);
+    assert!(
+        !clipf.solid_rects.iter().any(|r| r.id == "recording-clip-bezel-bg"),
+        "clip bezel must use a single glass surface without double-stacked opaque box"
+    );
     assert!(clipf
         .text_runs
         .iter()
@@ -808,11 +841,11 @@ fn golden_parity_welcome_controls_modals_playlist_and_overlays() {
         .text_runs
         .iter()
         .any(|t| t.id == "btnSpeed-label" && t.text == "1x"));
-    let toast_r = pbf.solid_rects.iter().find(|r| r.id == "toast-7").unwrap();
-    assert!(((toast_r.rect.x + toast_r.rect.width * 0.5) - 640.0).abs() < 1.0);
-    assert!((toast_r.rect.y + toast_r.rect.height - (720.0 - 80.0)).abs() < 1.0);
+    let toast_r = pbf.glass_panels.iter().find(|g| g.id == "toast-7").unwrap();
+    assert!(((toast_r.glass.x + toast_r.glass.width * 0.5) - 640.0).abs() < 1.0);
+    assert!((toast_r.glass.y + toast_r.glass.height - (720.0 - 80.0)).abs() < 1.0);
     assert!(!pbf.svg_quads.iter().any(|q| q.id == "toast-close-7"));
-    // Info toast text must be vertically centered inside the 40px pill.
+    // Info toast text must be vertically centered inside the frosted pill.
     let toast_msg = pbf
         .text_runs
         .iter()
@@ -820,7 +853,7 @@ fn golden_parity_welcome_controls_modals_playlist_and_overlays() {
         .unwrap();
     assert!(
         ((toast_msg.rect.y + toast_msg.rect.height * 0.5)
-            - (toast_r.rect.y + toast_r.rect.height * 0.5))
+            - (toast_r.glass.y + toast_r.glass.height * 0.5))
             .abs()
             < 0.5
     );
@@ -1016,7 +1049,11 @@ fn visual_parity_tasks_1_to_8() {
     assert!(ovf
         .text_runs
         .iter()
-        .any(|t| t.id == "ab-loop-indicator-label" && t.text == "A-B: 0:12 - 0:45"));
+        .any(|t| t.id == "ab-loop-indicator-prefix" && t.text == "A–B"));
+    assert!(ovf
+        .text_runs
+        .iter()
+        .any(|t| t.id == "ab-loop-indicator-label" && t.text == "0:12 → 0:45"));
     assert!(ovf
         .image_slots
         .iter()
@@ -1030,7 +1067,7 @@ fn visual_parity_tasks_1_to_8() {
         .iter()
         .find(|g| g.id == "recording-burst-pill")
         .unwrap();
-    assert_eq!(burst.glass.height, 30.0);
+    assert_eq!(burst.glass.height, 32.0);
 
     // Task 5: Opaque playlist sidebar + flat 39px active row with left accent bar
     pb.playlist.items.push(PlaylistItemEntry {
@@ -1447,24 +1484,24 @@ fn workstream_b_titlebar_live_time_chapters_thumb_osd_eq_and_tracks() {
         "volume OSD must not draw a glass background pill"
     );
     let ab_ind = osd_frame
-        .solid_rects
+        .glass_panels
         .iter()
-        .find(|r| r.id == "ab-loop-indicator")
+        .find(|g| g.id == "ab-loop-indicator")
         .expect("ab-loop-indicator");
     let vol_val = osd_frame
         .text_runs
         .iter()
         .find(|t| t.id == "top-right-volume-osd-val")
         .expect("top-right-volume-osd-val");
-    assert!(vol_val.rect.y >= ab_ind.rect.y + ab_ind.rect.height);
-    assert_eq!(vol_val.text.as_str(), "85");
-    assert_eq!(
-        osd_frame
+    assert!(vol_val.rect.y >= ab_ind.glass.y + ab_ind.glass.height);
+    assert_eq!(vol_val.text.as_str(), "Volume 85%");
+    assert_eq!(vol_val.color, [1.0, 1.0, 1.0, 1.0]);
+    assert!(
+        !osd_frame
             .text_runs
             .iter()
-            .find(|t| t.id == "top-right-volume-osd-pct")
-            .map(|t| t.text.as_str()),
-        Some("%")
+            .any(|t| t.id == "top-right-volume-osd-pct"),
+        "VLC-style Volume OSD must not emit separate cyan % run"
     );
 
     // B.6: EQ 0.5 dB formatting & Custom option in EqPreset dropdown
@@ -1766,7 +1803,7 @@ fn workstream_c_welcome_playlist_recording_preview_settings_and_toasts() {
         .iter()
         .any(|slot| slot.key == "bg-thumb:1"));
 
-    // C.1: Light theme toast uses light background, UpdateAvailable pill exposes Update Now button
+    // C.1: Over video, toasts keep dark Frosted Cinema glass even in Light theme; UpdateAvailable pill exposes Update button
     s.close_modals();
     s.theme = ThemeMode::Light;
     s.toasts.push(ToastItem {
@@ -1786,8 +1823,8 @@ fn workstream_c_welcome_playlist_recording_preview_settings_and_toasts() {
         ..Default::default()
     });
     let tf = ui.build_frame(&s);
-    let info_toast = tf.solid_rects.iter().find(|r| r.id == "toast-1").unwrap();
-    assert!(info_toast.color[0] > 0.8);
+    let info_toast = tf.glass_panels.iter().find(|g| g.id == "toast-1").unwrap();
+    assert!(info_toast.glass.fill_color_0[0] < 0.15);
     assert!(tf
         .hit_regions
         .iter()
@@ -1805,8 +1842,6 @@ fn all_toast_variants_vertically_center_their_message_in_the_pill() {
         welcome_active: false,
         ..Default::default()
     };
-    // 1280x720 frame: pill sits at y = 720 - 80 - 40 = 600, so its center is 620.
-    const PILL_CENTER_Y: f32 = 620.0;
     let cases = [
         (1u64, ToastKind::Info, "Loaded 1 file(s)"),
         (2, ToastKind::Error, "Failed to load media"),
@@ -1827,6 +1862,12 @@ fn all_toast_variants_vertically_center_their_message_in_the_pill() {
             ..Default::default()
         });
         let f = ui.build_frame(&s);
+        let pill = f
+            .glass_panels
+            .iter()
+            .find(|g| g.id == format!("toast-{id}"))
+            .unwrap_or_else(|| panic!("missing toast-{id} glass ({kind:?})"));
+        let pill_center_y = pill.glass.y + pill.glass.height * 0.5;
         let text = f
             .text_runs
             .iter()
@@ -1834,8 +1875,8 @@ fn all_toast_variants_vertically_center_their_message_in_the_pill() {
             .unwrap_or_else(|| panic!("missing toast-msg-{id} ({kind:?})"));
         let text_center_y = text.rect.y + text.rect.height * 0.5;
         assert!(
-            (text_center_y - PILL_CENTER_Y).abs() < 0.5,
-            "{kind:?} message center {text_center_y} != pill center {PILL_CENTER_Y}"
+            (text_center_y - pill_center_y).abs() < 0.5,
+            "{kind:?} message center {text_center_y} != pill center {pill_center_y}"
         );
     }
 }
@@ -2086,26 +2127,30 @@ fn parity_fixes_1_to_7_ui_animations_previews_toasts_notices() {
         "error toast should expire after 12s + 250ms fade"
     );
 
-    // Bug 7 (UI): #screenshotNotice is top-left (`left: 24px`, `max-width: 260px`, radius 9px).
+    // Bug 7 (UI): #screenshotNotice is top-left Frosted Cinema pill (`left: 24px`, `max-width: 280px`, full pill radius).
     vid.screenshot_notice = Some("No screenshots to delete".into());
     let nf = ui.build_frame(&vid);
-    let notice_rect = nf
-        .solid_rects
+    let notice_glass = nf
+        .glass_panels
         .iter()
-        .find(|r| r.id == "screenshot-notice")
+        .find(|g| g.id == "screenshot-notice")
         .unwrap();
-    assert!((notice_rect.rect.x - 24.0).abs() < 1e-4);
-    assert!((notice_rect.rect.y - 86.0).abs() < 1e-4);
-    assert!(notice_rect.rect.width <= 260.0);
-    assert_eq!(notice_rect.corner_radii, [9.0; 4]);
+    assert!((notice_glass.glass.x - 24.0).abs() < 1e-4);
+    assert!((notice_glass.glass.y - 86.0).abs() < 1e-4);
+    assert!(notice_glass.glass.width <= 280.0);
+    assert_eq!(notice_glass.glass.corner_radii, [16.0; 4]);
+    assert!(nf
+        .svg_quads
+        .iter()
+        .any(|q| q.id == "screenshot-notice-icon" && q.svg == SvgId::NoticeCameraOff));
     vid.stats_overlay.visible = true;
     let nf_stats = ui.build_frame(&vid);
     let notice_stats = nf_stats
-        .solid_rects
+        .glass_panels
         .iter()
-        .find(|r| r.id == "screenshot-notice")
+        .find(|g| g.id == "screenshot-notice")
         .unwrap();
-    assert!((notice_stats.rect.y - 296.0).abs() < 1e-4);
+    assert!((notice_stats.glass.y - 296.0).abs() < 1e-4);
 }
 
 #[test]
@@ -2207,16 +2252,17 @@ fn item10_unlock_overlay_activity_hover_and_exact_geometry() {
     }
     let shown = ui.build_frame(&s);
     let bg = shown
-        .solid_rects
+        .glass_panels
         .iter()
-        .find(|r| r.id == "unlock-overlay")
+        .find(|g| g.id == "unlock-overlay")
         .unwrap();
-    assert_eq!(bg.rect.y, 54.0);
-    assert!((bg.rect.x + bg.rect.width - (1280.0 - 18.0)).abs() < 0.01);
+    assert_eq!(bg.glass.y, 54.0);
+    assert_eq!(bg.glass.height, 34.0);
+    assert!((bg.glass.x + bg.glass.width - (1280.0 - 18.0)).abs() < 0.01);
     assert!(shown
         .svg_quads
         .iter()
-        .any(|q| q.id == "unlock-icon" && q.rect.width == 18.0));
+        .any(|q| q.id == "unlock-icon" && q.rect.width == 14.0));
     assert!(shown
         .text_runs
         .iter()
@@ -2246,12 +2292,12 @@ fn item10_unlock_overlay_activity_hover_and_exact_geometry() {
     s.step_animations(0.1);
     let midway = ui.build_frame(&s);
     let midway_bg = midway
-        .solid_rects
+        .glass_panels
         .iter()
-        .find(|r| r.id == "unlock-overlay")
+        .find(|g| g.id == "unlock-overlay")
         .unwrap();
-    assert!(midway_bg.color[3] > 0.0 && midway_bg.color[3] < 0.88);
-    assert!(midway_bg.rect.y < 54.0);
+    assert!(midway_bg.glass.opacity > 0.0 && midway_bg.glass.opacity < 1.0);
+    assert!(midway_bg.glass.y < 54.0);
     s.show_unlock_button = false;
     s.step_animations(1.0 / 60.0);
     assert_eq!(s.anim.unlock_t, 0.0);
@@ -2339,12 +2385,12 @@ fn item32_clip_stop_save_morph_hold_and_exit() {
         .find(|r| r.id == "recording-stop-btn-bg")
         .unwrap();
     assert!(stop.color[0] > 0.7);
-    let square = start
+    let spinner = start
         .svg_quads
         .iter()
-        .find(|q| q.id == "recording-stop-square")
+        .find(|q| q.id == "recording-clip-saving-spinner" && q.svg == SvgId::ToastSpinnerArc)
         .unwrap();
-    assert_eq!(square.tint_rgba[3], 255);
+    assert_eq!(spinner.tint_rgba[3], 255);
 
     for _ in 0..25 {
         s.step_animations(1.0 / 60.0);
@@ -2422,31 +2468,25 @@ fn item39_error_toast_actions_close_and_item40_updating_spinner() {
         ..Default::default()
     });
     let updating = ui.build_frame(&s);
-    assert!(updating
-        .solid_rects
+    let spinner = updating
+        .svg_quads
         .iter()
-        .any(|r| r.id == "toast-spinner-88"));
+        .find(|q| q.id == "toast-spinner-88" && q.svg == SvgId::ToastSpinnerArc)
+        .expect("smooth vector arc spinner SVG");
+    let start_rot = spinner.rotation_deg;
     assert!(updating
         .text_runs
         .iter()
         .any(|t| t.id == "toast-update-lbl-88" && t.text == "Updating..."));
-    let head = updating
-        .solid_rects
-        .iter()
-        .find(|r| r.id == "toast-spinner-head-88")
-        .unwrap()
-        .rect;
     s.step_animations(0.1);
     let moved = ui.build_frame(&s);
-    assert_ne!(
-        moved
-            .solid_rects
-            .iter()
-            .find(|r| r.id == "toast-spinner-head-88")
-            .unwrap()
-            .rect,
-        head
-    );
+    let moved_rot = moved
+        .svg_quads
+        .iter()
+        .find(|q| q.id == "toast-spinner-88")
+        .unwrap()
+        .rotation_deg;
+    assert_ne!(moved_rot, start_rot, "arc spinner must rotate continuously");
 }
 
 #[test]
@@ -2562,26 +2602,26 @@ fn ab_loop_badge_pulses_opacity_without_scaling_or_shifting_text() {
         rest.anim.ab_pulse_phase = 0.0;
         let rest_frame = ui.build_frame(&rest);
         let rest_pill = rest_frame
-            .solid_rects
+            .glass_panels
             .iter()
-            .find(|r| r.id == "ab-loop-indicator")
+            .find(|g| g.id == "ab-loop-indicator")
             .expect("ab-loop-indicator");
         let rest_label = rest_frame
             .text_runs
             .iter()
             .find(|t| t.id == "ab-loop-indicator-label")
             .expect("ab-loop-indicator-label");
-        assert_eq!(rest_label.font_role, FontRole::Ui);
+        assert_eq!(rest_label.font_role, FontRole::Mono);
         assert_eq!(rest_label.weight, 600);
-        assert!((rest_label.font_size_px - 12.0).abs() < f32::EPSILON);
-        assert!(
-            (rest_label.rect.width - (rest_pill.rect.width - 28.0)).abs() < 0.01,
-            "Electron uses 14px horizontal padding ({ab_loop:?})"
-        );
+        assert!((rest_label.font_size_px - 11.5).abs() < f32::EPSILON);
+        assert!(rest_frame
+            .solid_rects
+            .iter()
+            .any(|r| r.id == "ab-loop-indicator-dot"));
         if matches!(ab_loop, AbLoopState::PointASet(_)) {
             assert!(
-                rest_pill.rect.width < 100.0,
-                "the A-only pill must hug its label instead of using the old 108px min-width"
+                rest_pill.glass.width < 110.0,
+                "the A-only pill must hug its label cleanly"
             );
         }
 
@@ -2589,9 +2629,9 @@ fn ab_loop_badge_pulses_opacity_without_scaling_or_shifting_text() {
         peak.anim.ab_pulse_phase = 0.5;
         let peak_frame = ui.build_frame(&peak);
         let peak_pill = peak_frame
-            .solid_rects
+            .glass_panels
             .iter()
-            .find(|r| r.id == "ab-loop-indicator")
+            .find(|g| g.id == "ab-loop-indicator")
             .expect("ab-loop-indicator");
         let peak_label = peak_frame
             .text_runs
@@ -2600,7 +2640,18 @@ fn ab_loop_badge_pulses_opacity_without_scaling_or_shifting_text() {
             .expect("ab-loop-indicator-label");
 
         assert_eq!(
-            peak_pill.rect, rest_pill.rect,
+            (
+                peak_pill.glass.x,
+                peak_pill.glass.y,
+                peak_pill.glass.width,
+                peak_pill.glass.height
+            ),
+            (
+                rest_pill.glass.x,
+                rest_pill.glass.y,
+                rest_pill.glass.width,
+                rest_pill.glass.height
+            ),
             "pulse must not move or scale the pill ({ab_loop:?})"
         );
         assert_eq!(
@@ -2608,15 +2659,15 @@ fn ab_loop_badge_pulses_opacity_without_scaling_or_shifting_text() {
             "pulse must not move or scale the label ({ab_loop:?})"
         );
         assert!(
-            (peak_label.font_size_px - 12.0).abs() < f32::EPSILON,
+            (peak_label.font_size_px - 11.5).abs() < f32::EPSILON,
             "pulse must not change the rasterized font size ({ab_loop:?})"
         );
         assert!(
-            (peak_pill.color[3] - 0.6).abs() < 0.01,
-            "pulse peak should fade the pill to 0.6 ({ab_loop:?})"
+            (peak_pill.glass.opacity - 0.6).abs() < 0.01,
+            "pulse peak should fade the glass pill to 0.6 ({ab_loop:?})"
         );
         assert!(
-            (peak_label.color[3] - 0.6).abs() < 0.01,
+            (peak_label.color[3] - 0.96 * 0.6).abs() < 0.02,
             "the label should fade with the pill ({ab_loop:?})"
         );
     }
@@ -2991,7 +3042,7 @@ fn screenshot_capture_delete_and_restore_animation_parity_with_electron() {
     }
     assert_eq!(car_res_s.carousel_mode, CarouselMode::Hidden);
 
-    // 14. Screenshot notice exact styling parity
+    // 14. Screenshot notice Frosted Cinema glass pill + Camera-Off icon
     let not_s = UiState {
         viewport_w: 1280.0,
         viewport_h: 720.0,
@@ -2999,22 +3050,26 @@ fn screenshot_capture_delete_and_restore_animation_parity_with_electron() {
         ..Default::default()
     };
     let not_frame = ui.build_frame(&not_s);
-    let not_rect = not_frame
-        .solid_rects
+    let not_glass = not_frame
+        .glass_panels
         .iter()
-        .find(|r| r.id == "screenshot-notice")
-        .expect("screenshot-notice rect");
+        .find(|g| g.id == "screenshot-notice")
+        .expect("screenshot-notice glass");
     assert_eq!(
-        not_rect.color,
-        [14.0 / 255.0, 16.0 / 255.0, 22.0 / 255.0, 0.85]
+        not_glass.glass.fill_color_0,
+        [14.0 / 255.0, 17.0 / 255.0, 24.0 / 255.0, 0.72]
     );
-    assert_eq!(not_rect.border_color, [1.0, 1.0, 1.0, 0.16]);
+    assert_eq!(not_glass.glass.border_color_0, [1.0, 1.0, 1.0, 0.12]);
+    assert!(not_frame
+        .svg_quads
+        .iter()
+        .any(|q| q.id == "screenshot-notice-icon" && q.svg == SvgId::NoticeCameraOff));
     let not_text = not_frame
         .text_runs
         .iter()
         .find(|t| t.id == "screenshot-notice-text")
         .expect("screenshot-notice text");
-    assert_eq!(not_text.color, [1.0, 1.0, 1.0, 0.95]);
+    assert_eq!(not_text.color, [1.0, 1.0, 1.0, 0.96]);
 }
 
 /// Emits numeric keyframe samples for the Python parity harness and verifies that
@@ -3143,7 +3198,7 @@ fn dormant_keyframes_are_now_driven_in_the_renderer() {
         .unwrap();
     assert!(pill.glass.opacity < 1.0, "recording pill must fade in");
 
-    // Toast pulse dot (pulseToastDot).
+    // UpdateAvailable toast no longer emits the clashing sky-blue pulse dot (Card 08).
     let mut tstate = UiState {
         viewport_w: 1280.0,
         viewport_h: 720.0,
@@ -3154,14 +3209,14 @@ fn dormant_keyframes_are_now_driven_in_the_renderer() {
         ToastKind::UpdateAvailable,
         "Update available",
     ));
-    tstate.anim.elapsed_secs = 1.0; // 50% of the 2s pulse
+    tstate.anim.elapsed_secs = 1.0;
     let tf = ui.build_frame(&tstate);
-    let dot = tf
-        .solid_rects
-        .iter()
-        .find(|r| r.id.starts_with("toast-pulse-dot"))
-        .unwrap();
-    assert!(dot.color[3] < 1.0, "toast pulse dot must pulse");
+    assert!(
+        !tf.solid_rects
+            .iter()
+            .any(|r| r.id.starts_with("toast-pulse-dot")),
+        "clashing sky-blue pulse dot must be removed from UpdateAvailable toast"
+    );
 
     // Welcome entrance (welcomeTitlebarIn / welcomeControlIn).
     let mut w = UiState {
@@ -4107,6 +4162,9 @@ fn mini_player_overlay_renders_pip_controls_and_hides_when_idle() {
         HitTarget::PlayPause,
         HitTarget::MiniPlayerForward10,
         HitTarget::ProgressSeek,
+        HitTarget::MiniPlayerScreenshot,
+        HitTarget::MiniPlayerDeleteScreenshot,
+        HitTarget::MiniPlayerRestoreScreenshot,
         HitTarget::MuteToggle,
         HitTarget::SubtitlesButton,
     ] {
@@ -4120,7 +4178,122 @@ fn mini_player_overlay_renders_pip_controls_and_hides_when_idle() {
         .text_runs
         .iter()
         .any(|t| t.id == "pip-time-text" && t.text == "28:51 / 46:34"));
-    assert!(!f.solid_rects.iter().any(|r| r.id == "pip-top-scrim" || r.id == "pip-bottom-scrim"));
+    let top_scrim = f
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "pip-top-scrim")
+        .expect("mini-player overlay must render top gradient scrim for titlebar legibility");
+    assert!(top_scrim.color[3] > 0.0 && top_scrim.gradient.is_some());
+    let bottom_scrim = f
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "pip-bottom-scrim")
+        .expect("mini-player overlay must render bottom gradient scrim for controls legibility");
+    assert!(bottom_scrim
+        .gradient
+        .is_some_and(|(end, _)| end[3] > 0.0));
+
+    // Mini-player accessibility tree must expose mini-aware landmarks and controls
+    let a11y_labels: Vec<&str> = f
+        .a11y_tree
+        .nodes
+        .iter()
+        .filter_map(|(_, n)| n.label())
+        .collect();
+    for expected_label in [
+        "Mini Player Titlebar",
+        "Mini Player Controls",
+        "Exit Mini Player",
+        "Rewind 5s",
+        "Forward 5s",
+        "Take Screenshot",
+        "Delete Latest Screenshot",
+        "Restore Latest Screenshot",
+        "Seek Progress",
+        "Play",
+        "Mute",
+        "Subtitles",
+    ] {
+        assert!(
+            a11y_labels.contains(&expected_label),
+            "mini-player a11y tree missing '{expected_label}': {a11y_labels:?}"
+        );
+    }
+    assert!(
+        !a11y_labels.contains(&"Maximize"),
+        "mini-player a11y tree should not expose Maximize"
+    );
+
+    // Play/resume icon box must be centered horizontally inside the circular button
+    let play_circle = f
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "pip-play-circle")
+        .unwrap();
+    let play_icon = f
+        .svg_quads
+        .iter()
+        .find(|q| q.id == "pip-play-icon")
+        .unwrap();
+    let circle_cx = play_circle.rect.x + play_circle.rect.width * 0.5;
+    let icon_cx = play_icon.rect.x + play_icon.rect.width * 0.5;
+    assert!((icon_cx - circle_cx).abs() < 0.01);
+
+    // Mini-player rewind/forward labels and tooltips reflect user seek_step_secs preference
+    s.seek_step_secs = 3;
+    let step3_f = ui.build_frame(&s);
+    assert!(step3_f
+        .text_runs
+        .iter()
+        .any(|t| t.id == "pip-rewind-10-label" && t.text == "3"));
+    assert!(step3_f
+        .text_runs
+        .iter()
+        .any(|t| t.id == "pip-forward-10-label" && t.text == "3"));
+    let rew_hit = step3_f
+        .hit_regions
+        .iter()
+        .find(|h| h.target == HitTarget::MiniPlayerRewind10)
+        .unwrap();
+    let fwd_hit = step3_f
+        .hit_regions
+        .iter()
+        .find(|h| h.target == HitTarget::MiniPlayerForward10)
+        .unwrap();
+    s.hovered_target = Some(rew_hit.target.clone());
+    s.hover_tooltip_elapsed_secs = 1.0;
+    let tip_rew = ui.build_frame(&s);
+    assert!(tip_rew
+        .text_runs
+        .iter()
+        .any(|t| t.id == "hover-tooltip-text" && t.text == "Rewind 3s"));
+    s.hovered_target = Some(fwd_hit.target.clone());
+    let tip_fwd = ui.build_frame(&s);
+    assert!(tip_fwd
+        .text_runs
+        .iter()
+        .any(|t| t.id == "hover-tooltip-text" && t.text == "Forward 3s"));
+    s.hovered_target = None;
+    s.hover_tooltip_elapsed_secs = 0.0;
+
+    // Screenshot preview and delete/restore carousels must remain visible in mini-player mode
+    s.carousel_mode = CarouselMode::SinglePreview;
+    s.carousel_total = 1;
+    s.carousel_index = 0;
+    let prev_f = ui.build_frame(&s);
+    let preview_panel = prev_f
+        .image_slots
+        .iter()
+        .find(|p| p.id == "screenshot-preview-img")
+        .expect("screenshot preview must render in mini-player");
+    assert!(preview_panel.rect.x + preview_panel.rect.width < rew_hit.rect.x);
+    s.carousel_mode = CarouselMode::DeleteCarousel;
+    let del_f = ui.build_frame(&s);
+    assert!(del_f.glass_panels.iter().any(|p| p.id == "screenshot-carousel"));
+    s.carousel_mode = CarouselMode::RestoreCarousel;
+    let res_f = ui.build_frame(&s);
+    assert!(res_f.glass_panels.iter().any(|p| p.id == "screenshot-carousel"));
+    s.carousel_mode = CarouselMode::Hidden;
 
     // Skip indicator notification must be suppressed in mini-player mode
     s.skip_indicator.visible = true;
@@ -4142,10 +4315,831 @@ fn mini_player_overlay_renders_pip_controls_and_hides_when_idle() {
     assert!(sub_f.text_runs.iter().any(|t| t.text == "English [ASS]"));
     s.active_dropdown = None;
 
-    // Auto-hidden state should clear PiP overlay controls completely
+    // Auto-hidden state should clear PiP overlay controls, scrims, and empty mini landmarks completely
     s.auto_hide_controls = true;
     s.anim.controls_t = 0.0;
     let hidden_f = ui.build_frame(&s);
     assert!(!hidden_f.hit_regions.iter().any(|h| h.target == HitTarget::PlayPause));
     assert!(!hidden_f.text_runs.iter().any(|t| t.id == "pip-time-text"));
+    assert!(!hidden_f
+        .solid_rects
+        .iter()
+        .any(|r| r.id == "pip-top-scrim" || r.id == "pip-bottom-scrim"));
+    assert!(!hidden_f
+        .a11y_tree
+        .nodes
+        .iter()
+        .any(|(_, n)| matches!(n.label(), Some("Mini Player Titlebar" | "Mini Player Controls"))));
+}
+
+#[test]
+fn mini_player_layout_scrims_and_a11y_across_viewports_themes_and_dprs() {
+    let ui = HybridUi::new();
+    let viewports = [(300.0_f32, 170.0_f32), (480.0, 270.0), (960.0, 540.0)];
+    let themes = [ThemeMode::Dark, ThemeMode::Oled, ThemeMode::Light];
+    let dprs = [1.0_f32, 1.25, 1.5, 2.0];
+
+    let required_targets = [
+        HitTarget::TitlebarDrag,
+        HitTarget::TitlebarMinimize,
+        HitTarget::MiniPlayerToggle,
+        HitTarget::TitlebarClose,
+        HitTarget::MiniPlayerRewind10,
+        HitTarget::PlayPause,
+        HitTarget::MiniPlayerForward10,
+        HitTarget::ProgressSeek,
+        HitTarget::MiniPlayerScreenshot,
+        HitTarget::MiniPlayerDeleteScreenshot,
+        HitTarget::MiniPlayerRestoreScreenshot,
+        HitTarget::MuteToggle,
+        HitTarget::SubtitlesButton,
+    ];
+
+    let expected_a11y_buttons = [
+        "Minimize",
+        "Exit Mini Player",
+        "Close",
+        "Rewind 5s",
+        "Play",
+        "Forward 5s",
+        "Take Screenshot",
+        "Delete Latest Screenshot",
+        "Restore Latest Screenshot",
+        "Mute",
+        "Subtitles",
+    ];
+
+    let rects_overlap = |a: hybrid_ui::primitives::RectPx, b: hybrid_ui::primitives::RectPx| {
+        a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
+    };
+
+    for (vw, vh) in viewports {
+        for theme in themes {
+            for dpr in dprs {
+                let ctx = format!("viewport={vw}x{vh}, theme={theme:?}, dpr={dpr}");
+                let mut state = UiState {
+                    viewport_w: vw,
+                    viewport_h: vh,
+                    dpr,
+                    theme,
+                    welcome_active: false,
+                    mini_player: true,
+                    playing: false,
+                    seek_step_secs: 5,
+                    current_secs: 5025.0,
+                    duration_secs: 9296.0,
+                    window_title:
+                        "Very Long Episode Title That Must Clip Cleanly Without Overlapping Window Buttons — Hybrid Player"
+                            .into(),
+                    ..Default::default()
+                };
+                state.playlist.open = true;
+                state.subtitle_tracks = vec![
+                    hybrid_ui::state::TrackOption {
+                        id: 1,
+                        label: "English (SRT)".into(),
+                        lang: "en".into(),
+                        selected: true,
+                        external: false,
+                    },
+                    hybrid_ui::state::TrackOption {
+                        id: 2,
+                        label: "Japanese (ASS)".into(),
+                        lang: "ja".into(),
+                        selected: false,
+                        external: false,
+                    },
+                    hybrid_ui::state::TrackOption {
+                        id: 3,
+                        label: "Spanish".into(),
+                        lang: "es".into(),
+                        selected: false,
+                        external: false,
+                    },
+                    hybrid_ui::state::TrackOption {
+                        id: 4,
+                        label: "French".into(),
+                        lang: "fr".into(),
+                        selected: false,
+                        external: false,
+                    },
+                ];
+                let frame = ui.build_frame(&state);
+
+                // 1. Top and bottom dark gradient scrims span viewport width and remain dark across all themes
+                let top_scrim = frame
+                    .solid_rects
+                    .iter()
+                    .find(|r| r.id == "pip-top-scrim")
+                    .unwrap_or_else(|| panic!("missing pip-top-scrim ({ctx})"));
+                assert_eq!(top_scrim.rect.x, 0.0, "pip-top-scrim x ({ctx})");
+                assert_eq!(top_scrim.rect.y, 0.0, "pip-top-scrim y ({ctx})");
+                assert!(
+                    (top_scrim.rect.width - vw).abs() < 0.01,
+                    "pip-top-scrim width must span viewport ({ctx})"
+                );
+                assert!(
+                    top_scrim.rect.height > 0.0 && top_scrim.rect.height <= vh,
+                    "pip-top-scrim height out of bounds ({ctx})"
+                );
+                assert!(
+                    top_scrim.color[0] == 0.0
+                        && top_scrim.color[1] == 0.0
+                        && top_scrim.color[2] == 0.0
+                        && top_scrim.color[3] > 0.0,
+                    "pip-top-scrim must use dark translucent start color ({ctx})"
+                );
+                assert!(
+                    top_scrim
+                        .gradient
+                        .is_some_and(|(end, _)| end[3] == 0.0),
+                    "pip-top-scrim must fade to transparent ({ctx})"
+                );
+
+                let bottom_scrim = frame
+                    .solid_rects
+                    .iter()
+                    .find(|r| r.id == "pip-bottom-scrim")
+                    .unwrap_or_else(|| panic!("missing pip-bottom-scrim ({ctx})"));
+                assert_eq!(bottom_scrim.rect.x, 0.0, "pip-bottom-scrim x ({ctx})");
+                assert!(
+                    (bottom_scrim.rect.width - vw).abs() < 0.01,
+                    "pip-bottom-scrim width must span viewport ({ctx})"
+                );
+                assert!(
+                    (bottom_scrim.rect.y + bottom_scrim.rect.height - vh).abs() < 0.01,
+                    "pip-bottom-scrim must anchor to bottom edge ({ctx})"
+                );
+                assert_eq!(
+                    bottom_scrim.color[3], 0.0,
+                    "pip-bottom-scrim top edge must be transparent ({ctx})"
+                );
+                assert!(
+                    bottom_scrim.gradient.is_some_and(|(end, _)| {
+                        end[0] == 0.0 && end[1] == 0.0 && end[2] == 0.0 && end[3] > 0.0
+                    }),
+                    "pip-bottom-scrim must fade into dark translucent bottom ({ctx})"
+                );
+
+                // 2. Hit targets exist, have valid in-bounds geometry, and do not overlap
+                let find_hit = |target: HitTarget| {
+                    frame
+                        .hit_regions
+                        .iter()
+                        .find(|h| h.target == target)
+                        .unwrap_or_else(|| panic!("missing hit target {target:?} ({ctx})"))
+                        .rect
+                };
+                for target in &required_targets {
+                    let r = find_hit(target.clone());
+                    assert!(
+                        r.x.is_finite()
+                            && r.y.is_finite()
+                            && r.width.is_finite()
+                            && r.height.is_finite()
+                            && r.width > 0.0
+                            && r.height > 0.0
+                            && r.x >= -0.01
+                            && r.y >= -0.01
+                            && r.x + r.width <= vw + 0.01
+                            && r.y + r.height <= vh + 0.01,
+                        "hit target {target:?} out of bounds: {r:?} ({ctx})"
+                    );
+                }
+
+                // Top row: drag region + clipped title + 3 window buttons left-to-right without overlap
+                let drag = find_hit(HitTarget::TitlebarDrag);
+                let min_btn = find_hit(HitTarget::TitlebarMinimize);
+                let exit_btn = find_hit(HitTarget::MiniPlayerToggle);
+                let close_btn = find_hit(HitTarget::TitlebarClose);
+                let pip_title = frame
+                    .text_runs
+                    .iter()
+                    .find(|t| t.id == "pip-title")
+                    .unwrap_or_else(|| panic!("missing pip-title ({ctx})"));
+                let title_clip = pip_title
+                    .clip_rect
+                    .unwrap_or_else(|| panic!("pip-title must set clip_rect ({ctx})"));
+                assert!(
+                    title_clip.x >= 0.0 && title_clip.x + title_clip.width <= min_btn.x + 0.01,
+                    "pip-title clip overlaps minimize button: clip={title_clip:?}, min={min_btn:?} ({ctx})"
+                );
+                assert!(!rects_overlap(drag, min_btn), "drag overlaps minimize ({ctx})");
+                assert!(
+                    min_btn.x + min_btn.width <= exit_btn.x + 0.01
+                        && exit_btn.x + exit_btn.width <= close_btn.x + 0.01,
+                    "top buttons overlap or out of order ({ctx})"
+                );
+
+                // Center cluster: Rewind < Play < Forward, cleanly between top bar and seek bar
+                let rew = find_hit(HitTarget::MiniPlayerRewind10);
+                let play = find_hit(HitTarget::PlayPause);
+                let fwd = find_hit(HitTarget::MiniPlayerForward10);
+                let seek = find_hit(HitTarget::ProgressSeek);
+                assert!(
+                    rew.x + rew.width <= play.x + 0.01 && play.x + play.width <= fwd.x + 0.01,
+                    "center playback cluster overlaps ({ctx})"
+                );
+                assert!(
+                    play.y >= close_btn.y + close_btn.height - 0.01,
+                    "center play button overlaps top bar ({ctx})"
+                );
+                assert!(
+                    play.y + play.height <= seek.y + 0.01,
+                    "center play button overlaps seek bar ({ctx})"
+                );
+
+                // Bottom row: time readout left of 5 action buttons, buttons left-to-right without overlap
+                let time_run = frame
+                    .text_runs
+                    .iter()
+                    .find(|t| t.id == "pip-time-text")
+                    .unwrap_or_else(|| panic!("missing pip-time-text ({ctx})"));
+                let shot = find_hit(HitTarget::MiniPlayerScreenshot);
+                let del = find_hit(HitTarget::MiniPlayerDeleteScreenshot);
+                let restore = find_hit(HitTarget::MiniPlayerRestoreScreenshot);
+                let mute = find_hit(HitTarget::MuteToggle);
+                let subs = find_hit(HitTarget::SubtitlesButton);
+                assert!(
+                    time_run.rect.x + time_run.rect.width <= shot.x + 0.01,
+                    "pip-time-text overlaps screenshot button: time={:?}, shot={:?} ({ctx})",
+                    time_run.rect,
+                    shot
+                );
+                for pair in [
+                    (shot, del),
+                    (del, restore),
+                    (restore, mute),
+                    (mute, subs),
+                ] {
+                    assert!(
+                        pair.0.x + pair.0.width <= pair.1.x + 0.01,
+                        "bottom buttons overlap: {:?} vs {:?} ({ctx})",
+                        pair.0,
+                        pair.1
+                    );
+                }
+
+                // 3. AccessKit tree exposes mini-aware landmarks, slider, and buttons with valid bounds
+                let mut found_labels = HashSet::new();
+                for (_, node) in &frame.a11y_tree.nodes {
+                    if let Some(label) = node.label() {
+                        found_labels.insert(label);
+                        if expected_a11y_buttons.contains(&label) || label == "Seek Progress" {
+                            let bounds = node.bounds().unwrap_or_else(|| {
+                                panic!("a11y node '{label}' missing bounds ({ctx})")
+                            });
+                            assert!(
+                                bounds.x0.is_finite()
+                                    && bounds.y0.is_finite()
+                                    && bounds.x1 > bounds.x0
+                                    && bounds.y1 > bounds.y0
+                                    && bounds.x0 >= -0.01
+                                    && bounds.y0 >= -0.01
+                                    && bounds.x1 <= (vw as f64) + 0.01
+                                    && bounds.y1 <= (vh as f64) + 0.01,
+                                "a11y node '{label}' bounds out of viewport: {bounds:?} ({ctx})"
+                            );
+                        }
+                        if label == "Seek Progress" {
+                            assert_eq!(node.min_numeric_value(), Some(0.0));
+                            assert_eq!(node.max_numeric_value(), Some(9296.0));
+                            assert_eq!(node.numeric_value(), Some(5025.0));
+                        }
+                    }
+                }
+                assert!(
+                    found_labels.contains("Mini Player Titlebar")
+                        && found_labels.contains("Mini Player Controls")
+                        && found_labels.contains("Seek Progress"),
+                    "missing mini-player landmarks/slider ({ctx}): {found_labels:?}"
+                );
+                for expected in expected_a11y_buttons {
+                    assert!(
+                        found_labels.contains(expected),
+                        "missing mini-player a11y button '{expected}' ({ctx})"
+                    );
+                }
+                assert!(
+                    !found_labels.contains("Maximize")
+                        && !found_labels.contains("Titlebar")
+                        && !found_labels.contains("Playlist Drawer"),
+                    "full-mode titlebar/maximize/playlist leaked into mini-player a11y tree ({ctx})"
+                );
+
+                // 3b. MiniPlayerSubtitles dropdown stays strictly inside viewport even at 300x170
+                state.active_dropdown = Some(DropdownKind::MiniPlayerSubtitles);
+                let sub_dd_frame = ui.build_frame(&state);
+                let dd_bg = sub_dd_frame
+                    .solid_rects
+                    .iter()
+                    .find(|r| r.id == "dropdown-menu-bg")
+                    .unwrap_or_else(|| panic!("missing dropdown-menu-bg ({ctx})"));
+                assert!(
+                    dd_bg.rect.x >= 0.0
+                        && dd_bg.rect.y >= 0.0
+                        && dd_bg.rect.x + dd_bg.rect.width <= vw + 0.01
+                        && dd_bg.rect.y + dd_bg.rect.height <= vh + 0.01,
+                    "MiniPlayerSubtitles dropdown out of viewport: {:?} ({ctx})",
+                    dd_bg.rect
+                );
+                state.active_dropdown = None;
+
+                // 4. Auto-hidden mini-player omits scrims, controls, and empty landmarks
+                state.auto_hide_controls = true;
+                state.anim.controls_t = 0.0;
+                let hidden = ui.build_frame(&state);
+                assert!(
+                    !hidden
+                        .solid_rects
+                        .iter()
+                        .any(|r| r.id == "pip-top-scrim" || r.id == "pip-bottom-scrim"),
+                    "auto-hidden mini-player must omit scrims ({ctx})"
+                );
+                assert!(
+                    !hidden
+                        .a11y_tree
+                        .nodes
+                        .iter()
+                        .any(|(_, n)| matches!(
+                            n.label(),
+                            Some("Mini Player Titlebar" | "Mini Player Controls")
+                        )),
+                    "auto-hidden mini-player must omit empty landmarks ({ctx})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn notification_redesign_12_cards_and_edge_cases() {
+    let ui = HybridUi::new();
+    let mut rast = SvgRasterizer::new();
+
+    // Verify all 6 new notification/toast SVGs + redesigned UnlockPadlock & ToastSuccessCheck rasterize cleanly.
+    for svg in [
+        SvgId::UnlockPadlock,
+        SvgId::ToastSuccessCheck,
+        SvgId::ToastSpeedClock,
+        SvgId::ToastErrorAlert,
+        SvgId::ToastWarningAlert,
+        SvgId::ToastSpinnerArc,
+        SvgId::NoticeUndo,
+        SvgId::NoticeCameraOff,
+    ] {
+        let img = rast
+            .rasterize(svg, SvgVariant::Default, 24, 24, [255, 255, 255, 255])
+            .unwrap_or_else(|e| panic!("failed rasterizing {svg:?}: {e}"));
+        assert!(
+            img.rgba.chunks_exact(4).any(|px| px[3] > 0),
+            "{svg:?} produced empty transparent raster"
+        );
+    }
+
+    // Card 02: Compact content-hugging Skip Forward / Backward pill (no fixed 134x52 void)
+    let mut skip_s = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        welcome_active: false,
+        ..Default::default()
+    };
+    skip_s.skip_indicator.visible = true;
+    skip_s.skip_indicator.forward = true;
+    skip_s.skip_indicator.accumulated_secs = 5;
+    let skip_5 = ui.build_frame(&skip_s);
+    let skip_5_g = skip_5
+        .glass_panels
+        .iter()
+        .find(|g| g.id == "skip-indicator")
+        .expect("skip glass pill");
+    assert_eq!(skip_5_g.glass.height, 40.0);
+    assert!(
+        skip_5_g.glass.width < 105.0,
+        "+5s skip pill should hug content (got {})",
+        skip_5_g.glass.width
+    );
+    skip_s.skip_indicator.accumulated_secs = 150;
+    let skip_150 = ui.build_frame(&skip_s);
+    let skip_150_g = skip_150
+        .glass_panels
+        .iter()
+        .find(|g| g.id == "skip-indicator")
+        .unwrap();
+    assert!(skip_150_g.glass.width > skip_5_g.glass.width);
+
+    // Card 03: VLC-style Volume OSD (0%, 10%, 85%, 150%)
+    for pct in [0u32, 10, 85, 150] {
+        let mut vs = UiState {
+            viewport_w: 1280.0,
+            viewport_h: 720.0,
+            welcome_active: false,
+            ..Default::default()
+        };
+        vs.volume_osd.visible = true;
+        vs.volume_osd.percent = pct;
+        let vf = ui.build_frame(&vs);
+        let run = vf
+            .text_runs
+            .iter()
+            .find(|t| t.id == "top-right-volume-osd-val")
+            .unwrap();
+        assert_eq!(run.text, format!("Volume {pct}%"));
+        assert_eq!(run.color, [1.0, 1.0, 1.0, 1.0]);
+        assert!(!vf.text_runs.iter().any(|t| t.id == "top-right-volume-osd-pct"));
+    }
+
+    // Card 04: Clip Recording Saving bezel expands dynamically so "Saving clip..." never collides with button
+    let mut cs = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        welcome_active: false,
+        recording_indicator: RecordingIndicatorMode::ClipSaving,
+        ..Default::default()
+    };
+    cs.anim.clip_folder_t = 0.25;
+    let cf = ui.build_frame(&cs);
+    let notch = cf
+        .glass_panels
+        .iter()
+        .find(|g| g.id == "recording-clip-bezel-tab")
+        .unwrap();
+    let saving_lbl = cf
+        .text_runs
+        .iter()
+        .find(|t| t.id == "recording-clip-saving-lbl")
+        .unwrap();
+    let stop_btn = cf
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "recording-stop-btn-bg")
+        .unwrap();
+    assert!(notch.glass.width >= 146.0);
+    assert!(
+        saving_lbl.rect.x + saving_lbl.rect.width < stop_btn.rect.x,
+        "Saving clip... must not collide with stop button"
+    );
+
+    // Card 05: Burst Saved pill has emerald folder icon on the left
+    let mut bs = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        welcome_active: false,
+        recording_indicator: RecordingIndicatorMode::Saved { label_frames: true },
+        recording_saved_frame_count: 12,
+        ..Default::default()
+    };
+    let bf = ui.build_frame(&bs);
+    let folder = bf
+        .svg_quads
+        .iter()
+        .find(|q| q.id == "recording-saved-folder" && q.svg == SvgId::RecordingSavedFolder)
+        .expect("left folder icon on Burst Saved pill");
+    let label = bf
+        .text_runs
+        .iter()
+        .find(|t| t.id == "recording-saved-text")
+        .unwrap();
+    assert!(folder.rect.x < label.rect.x, "folder icon must be on the left");
+
+    // Card 06: Info toasts strip raw emoji, attach monochrome SVGs, widen & auto-height multi-line wrap
+    let mut ts = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        welcome_active: false,
+        ..Default::default()
+    };
+    ts.toasts.push(ToastItem {
+        id: 10,
+        kind: ToastKind::Info,
+        message: "🔇 Muted".into(),
+        ..Default::default()
+    });
+    ts.toasts.push(ToastItem {
+        id: 11,
+        kind: ToastKind::Info,
+        message: "YouTube account linked — cookies saved and auto-refresh from now on".into(),
+        ..Default::default()
+    });
+    let tf = ui.build_frame(&ts);
+    let mute_txt = tf.text_runs.iter().find(|t| t.id == "toast-msg-10").unwrap();
+    assert_eq!(mute_txt.text, "Muted");
+    assert!(tf
+        .svg_quads
+        .iter()
+        .any(|q| q.id == "toast-info-ico-10" && q.svg == SvgId::CtrlVolumeMute));
+    let long_pill = tf.glass_panels.iter().find(|g| g.id == "toast-11").unwrap();
+    let short_pill = tf.glass_panels.iter().find(|g| g.id == "toast-10").unwrap();
+    assert!(long_pill.glass.width > 320.0 && long_pill.glass.width <= 440.0);
+    assert!(
+        long_pill.glass.height > 40.0,
+        "multi-line Info toast must expand vertically instead of clipping at 40px (got {})",
+        long_pill.glass.height
+    );
+    assert!(
+        long_pill.glass.y + long_pill.glass.height <= short_pill.glass.y - 7.5,
+        "stacked variable-height toasts must not collide"
+    );
+
+    // Card 07: Error toast crimson style + alert icon + FIXED left-to-right button order (Retry left of Update yt-dlp)
+    let mut es = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        welcome_active: false,
+        ..Default::default()
+    };
+    es.toasts.push(
+        ToastItem {
+            id: 20,
+            kind: ToastKind::Error,
+            message: "YouTube stream failed".into(),
+            ..Default::default()
+        }
+        .with_actions([
+            ToastAction::new("retry-youtube", "Retry"),
+            ToastAction::new("ytdlp-update", "Update yt-dlp"),
+        ]),
+    );
+    let ef = ui.build_frame(&es);
+    let err_glass = ef.glass_panels.iter().find(|g| g.id == "toast-20").unwrap();
+    assert!(err_glass.glass.border_color_0[0] > 0.8 && err_glass.glass.border_color_0[1] < 0.4);
+    assert!(ef.svg_quads.iter().any(|q| q.id == "toast-err-ico-20"));
+    let retry_btn = ef
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "toast-action-bg-20-0")
+        .unwrap();
+    let update_btn = ef
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "toast-action-bg-20-1")
+        .unwrap();
+    assert!(
+        retry_btn.rect.x + retry_btn.rect.width < update_btn.rect.x,
+        "Retry (idx 0) must sit to the LEFT of Update yt-dlp (idx 1): retry={:?}, update={:?}",
+        retry_btn.rect,
+        update_btn.rect
+    );
+
+    // Card 09: Seek Position Indicator splits current/total with NO progress bar
+    let mut sk = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        welcome_active: false,
+        ..Default::default()
+    };
+    sk.seek_indicator.visible = true;
+    sk.seek_indicator.label = "01:23 / 12:45".into();
+    let skf = ui.build_frame(&sk);
+    let cur = skf
+        .text_runs
+        .iter()
+        .find(|t| t.id == "seek-indicator-label")
+        .unwrap();
+    let tot = skf
+        .text_runs
+        .iter()
+        .find(|t| t.id == "seek-indicator-total")
+        .unwrap();
+    assert_eq!(cur.text, "01:23");
+    assert_eq!(tot.text, "/ 12:45");
+    assert!(cur.color[3] > tot.color[3]);
+    assert!(
+        !skf.solid_rects.iter().any(|r| r.id.starts_with("seek-indicator-bar")),
+        "Seek indicator must NOT render a progress bar"
+    );
+
+    // Card 11: Screenshot Restore uses Undo icon; Screenshot Delete uses Camera-Off icon
+    bs.recording_indicator = RecordingIndicatorMode::Hidden;
+    bs.screenshot_notice = Some("No screenshots to restore".into());
+    let rf = ui.build_frame(&bs);
+    assert!(rf
+        .svg_quads
+        .iter()
+        .any(|q| q.id == "screenshot-notice-icon" && q.svg == SvgId::NoticeUndo));
+    bs.screenshot_notice = Some("No screenshots to delete".into());
+    let df = ui.build_frame(&bs);
+    assert!(df
+        .svg_quads
+        .iter()
+        .any(|q| q.id == "screenshot-notice-icon" && q.svg == SvgId::NoticeCameraOff));
+}
+
+#[test]
+fn notification_redesign_review_edge_cases_error_wrap_narrow_update_playlist_and_clip_morph() {
+    let ui = HybridUi::new();
+
+    // 1. Long YouTube anti-bot error toast WITH 2 action buttons across desktop, mid, and narrow viewports:
+    // must wrap multi-line (never silently truncate at 38px), preserve Retry-left / Update-right order,
+    // and never overlap icon, message, action buttons, or close button.
+    let long_err = "YouTube playback failed: 403 Forbidden. YouTube's anti-bot check is likely blocking this request — use \"Sign in to YouTube\" in Settings -> Streaming Engine to make access reliable.";
+    for (vw, vh) in [(1280.0_f32, 720.0_f32), (640.0, 480.0), (320.0, 240.0)] {
+        let mut s = UiState {
+            viewport_w: vw,
+            viewport_h: vh,
+            welcome_active: false,
+            ..Default::default()
+        };
+        s.toasts.push(
+            ToastItem::new(99, ToastKind::Error, long_err).with_actions([
+                ToastAction::new("retry-youtube", "Retry"),
+                ToastAction::new("ytdlp-update", "Update yt-dlp"),
+            ]),
+        );
+        let f = ui.build_frame(&s);
+        let glass = f
+            .glass_panels
+            .iter()
+            .find(|g| g.id == "toast-99")
+            .unwrap();
+        let msg = f
+            .text_runs
+            .iter()
+            .find(|t| t.id == "toast-msg-99")
+            .unwrap();
+        let retry = f
+            .solid_rects
+            .iter()
+            .find(|r| r.id == "toast-action-bg-99-0")
+            .unwrap();
+        let update = f
+            .solid_rects
+            .iter()
+            .find(|r| r.id == "toast-action-bg-99-1")
+            .unwrap();
+        let close = f
+            .hit_regions
+            .iter()
+            .find(|h| h.target == HitTarget::ToastDismiss(99))
+            .unwrap();
+        assert!(
+            msg.allow_wrap && glass.glass.height > 44.0,
+            "long error toast with actions must wrap multi-line at {vw}x{vh} (h={})",
+            glass.glass.height
+        );
+        assert_eq!(
+            glass.glass.corner_radii[0], 12.0,
+            "wrapped error card must use 12px corner radius at {vw}x{vh}"
+        );
+        assert!(
+            retry.rect.x + retry.rect.width < update.rect.x,
+            "Retry must stay strictly LEFT of Update yt-dlp at {vw}x{vh}"
+        );
+        assert!(
+            glass.glass.x >= 0.0 && glass.glass.x + glass.glass.width <= vw + 0.5,
+            "error toast must fit inside viewport {vw}x{vh}"
+        );
+        let msg_overlaps_retry = msg.rect.x < retry.rect.x + retry.rect.width
+            && msg.rect.x + msg.rect.width > retry.rect.x
+            && msg.rect.y < retry.rect.y + retry.rect.height
+            && msg.rect.y + msg.rect.height > retry.rect.y;
+        assert!(
+            !msg_overlaps_retry,
+            "message {:?} must not overlap Retry button {:?} at {vw}x{vh}",
+            msg.rect,
+            retry.rect
+        );
+        assert!(
+            msg.rect.x + msg.rect.width <= close.rect.x + 0.5,
+            "message must not overlap close button at {vw}x{vh}"
+        );
+    }
+
+    // 2. Narrow viewport UpdateAvailable toast while downloading must never let version chip overlap Updating button.
+    let mut us = UiState {
+        viewport_w: 320.0,
+        viewport_h: 240.0,
+        welcome_active: false,
+        ..Default::default()
+    };
+    let mut upd = ToastItem::new(42, ToastKind::UpdateAvailable, "yt-dlp update available");
+    upd.version_tag = Some("2026.12.20".into());
+    upd.downloading = true;
+    us.toasts.push(upd);
+    let uf = ui.build_frame(&us);
+    let u_msg = uf.text_runs.iter().find(|t| t.id == "toast-msg-42").unwrap();
+    let u_act = uf
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "toast-update-btn-42")
+        .unwrap();
+    assert!(
+        u_msg.rect.x + u_msg.rect.width <= u_act.rect.x + 0.5,
+        "update message {:?} overlapped Updating button {:?}",
+        u_msg.rect,
+        u_act.rect
+    );
+    if let Some(ver_bg) = uf.solid_rects.iter().find(|r| r.id == "toast-ver-bg-42") {
+        assert!(
+            ver_bg.rect.x + ver_bg.rect.width <= u_act.rect.x + 0.5,
+            "version chip {:?} overlapped Updating button {:?}",
+            ver_bg.rect,
+            u_act.rect
+        );
+    }
+
+    // 3. Volume OSD (150%) + A-B Loop simultaneously with an open playlist sidebar:
+    // right edges align cleanly to main_w - 28px, A-B sits above Volume, and 8-neighbor + drop shadow passes exist.
+    let mut pv = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        welcome_active: false,
+        ab_loop: AbLoopState::Active(3_762_000, 4_535_000),
+        ..Default::default()
+    };
+    pv.volume_osd.visible = true;
+    pv.volume_osd.percent = 150;
+    pv.playlist.open = true;
+    pv.anim.playlist_t = 1.0;
+    let pvf = ui.build_frame(&pv);
+    let ab = pvf
+        .glass_panels
+        .iter()
+        .find(|g| g.id == "ab-loop-indicator")
+        .unwrap();
+    let vol = pvf
+        .text_runs
+        .iter()
+        .find(|t| t.id == "top-right-volume-osd-val")
+        .unwrap();
+    assert_eq!(vol.text, "Volume 150%");
+    assert!(
+        ab.glass.y + ab.glass.height < vol.rect.y,
+        "A-B loop pill must sit cleanly above VLC Volume OSD"
+    );
+    let shadow_count = pvf
+        .text_runs
+        .iter()
+        .filter(|t| t.id.starts_with("top-right-volume-osd-val-shadow"))
+        .count();
+    assert_eq!(
+        shadow_count, 9,
+        "VLC Volume OSD should emit 8-neighbor outline + drop shadow"
+    );
+    let playlist_panel = pvf
+        .glass_panels
+        .iter()
+        .find(|g| g.id == "playlist-sidebar")
+        .or_else(|| pvf.glass_panels.iter().find(|g| g.id.contains("playlist")));
+    if let Some(pl) = playlist_panel {
+        assert!(
+            ab.glass.x + ab.glass.width <= pl.glass.x - 20.0,
+            "A-B pill must clear open playlist sidebar"
+        );
+        assert!(
+            vol.rect.x + vol.rect.width <= pl.glass.x - 20.0,
+            "Volume OSD must clear open playlist sidebar"
+        );
+    }
+
+    // 4. ClipSaving button stays crisp crimson (#e11d48) while spinner is active (clip_folder_t = 0.25),
+    // switches to emerald folder at morph_t == 0.5 / 1.0, and clips cleanly at y >= 0 during exit slide.
+    let mut cs = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        welcome_active: false,
+        recording_indicator: RecordingIndicatorMode::ClipSaving,
+        ..Default::default()
+    };
+    cs.anim.clip_folder_t = 0.25;
+    let cf_saving = ui.build_frame(&cs);
+    let btn_saving = cf_saving
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "recording-stop-btn-bg")
+        .unwrap();
+    assert!(
+        btn_saving.color[0] > 0.85 && btn_saving.color[1] < 0.15,
+        "ClipSaving button must stay crisp crimson while spinner is active (got {:?})",
+        btn_saving.color
+    );
+    assert!(cf_saving
+        .svg_quads
+        .iter()
+        .any(|q| q.id == "recording-clip-saving-spinner"));
+
+    cs.anim.clip_folder_t = 0.175; // morph_t == 0.5 boundary
+    let cf_mid = ui.build_frame(&cs);
+    assert!(cf_mid
+        .svg_quads
+        .iter()
+        .any(|q| q.id == "recording-stop-folder"));
+    assert!(!cf_mid
+        .svg_quads
+        .iter()
+        .any(|q| q.id == "recording-clip-saving-spinner"));
+
+    cs.anim.clip_folder_t = 0.0;
+    cs.anim.clip_exit_t = 0.175; // halfway sliding out top bezel
+    let cf_exit = ui.build_frame(&cs);
+    let exit_notch = cf_exit
+        .glass_panels
+        .iter()
+        .find(|g| g.id == "recording-clip-bezel-tab")
+        .unwrap();
+    assert!(exit_notch.glass.y < 0.0, "exiting clip notch must slide upward");
+    assert!(
+        exit_notch.clip_rect.is_some_and(|c| c.y >= 0.0),
+        "exiting clip notch clip_rect must stay clamped at y >= 0"
+    );
 }

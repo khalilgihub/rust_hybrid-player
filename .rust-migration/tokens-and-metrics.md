@@ -493,9 +493,9 @@ When `accentColor` (hex `#RRGGBB`, default `#e50914`) is chosen:
 
 ---
 
-## 9. Keyboard Shortcuts (`SHORTCUT_CATALOG` — 52 Actions) & `screenshotMouseButton`
+## 9. Keyboard Shortcuts (`SHORTCUT_CATALOG` — 53 Actions) & `screenshotMouseButton`
 
-Source: `hybrid-player/src/renderer/modules/shortcuts.js:19-83, 144, 164, 177-189` and `index.html:965-970` (`#settScreenshotMouseBtn`).
+Source: `crates/core/src/shortcuts.rs` (53 actions: 52 from Electron `hybrid-player/src/renderer/modules/shortcuts.js:19-83` + Rust-native `toggle-mini-player` Picture-in-Picture action) and `index.html:965-970` (`#settScreenshotMouseBtn`).
 
 ### 9.1 `screenshotMouseButton` Allowed Values & Default
 - Valid integer values: `[-1, 1, 3, 4]` (default `3` per `shortcuts.js:144, 164, 178`):
@@ -505,7 +505,7 @@ Source: `hybrid-player/src/renderer/modules/shortcuts.js:19-83, 144, 164, 177-18
   - `-1`: `Off` (`index.html:969`)
 - Any persisted preference outside `[-1, 1, 3, 4]` falls back to `3`.
 
-### 9.2 Complete 52-Entry `SHORTCUT_CATALOG` (6 Categories)
+### 9.2 Complete 53-Entry `SHORTCUT_CATALOG` (6 Categories)
 
 | # | Category | `id` | `action` | `label` | `defaultCombo` |
 |---:|---|---|---|---|---|
@@ -549,20 +549,21 @@ Source: `hybrid-player/src/renderer/modules/shortcuts.js:19-83, 144, 164, 177-18
 | 38 | Audio & Subtitles | `sub-delay-up` | `sub-delay-up` | Subtitle Delay +0.1s | `KeyH` |
 | 39 | View & Interface | `toggle-fullscreen` | `toggle-fullscreen` | Toggle Fullscreen | `KeyF` |
 | 40 | View & Interface | `exit-fullscreen` | `exit-fullscreen` | Exit Fullscreen | `Escape` |
-| 41 | View & Interface | `toggle-playlist` | `toggle-playlist` | Toggle Playlist Sidebar | `Ctrl+KeyL` |
-| 42 | View & Interface | `toggle-stats` | `toggle-stats` | Stats for Nerds | `KeyI` |
-| 43 | View & Interface | `toggle-time-format` | `toggle-time-format` | Toggle Time Format | `KeyT` |
-| 44 | View & Interface | `toggle-bg-settings` | `toggle-bg-settings` | Welcome Background Settings | `KeyB` |
-| 45 | View & Interface | `unlock-ui` | `unlock-ui` | Unlock Controls (When Locked) | `Ctrl+KeyU` |
-| 46 | View & Interface | `toggle-lock` | `toggle-lock` | Lock / Unlock Controls | *(empty `''`)* |
-| 47 | File & Application | `open-file` | `open-file` | Open File | `Ctrl+KeyO` |
-| 48 | File & Application | `open-multiple-files` | `open-multiple-files` | Open Multiple Files | `Ctrl+Shift+KeyO` |
-| 49 | File & Application | `open-folder` | `open-folder` | Open Folder | `Ctrl+KeyF` |
-| 50 | File & Application | `open-network-stream` | `open-network-stream` | Open Network Stream / URL | `Ctrl+KeyN` |
-| 51 | File & Application | `toggle-settings` | `toggle-settings` | Open Settings | `Ctrl+Comma` |
-| 52 | File & Application | `quit` | `quit` | Quit Player | `Ctrl+KeyQ` |
+| 41 | View & Interface | `toggle-mini-player` | `toggle-mini-player` | Picture-in-Picture (Mini Player) | `Alt+KeyP` |
+| 42 | View & Interface | `toggle-playlist` | `toggle-playlist` | Toggle Playlist Sidebar | `Ctrl+KeyL` |
+| 43 | View & Interface | `toggle-stats` | `toggle-stats` | Stats for Nerds | `KeyI` |
+| 44 | View & Interface | `toggle-time-format` | `toggle-time-format` | Toggle Time Format | `KeyT` |
+| 45 | View & Interface | `toggle-bg-settings` | `toggle-bg-settings` | Welcome Background Settings | `KeyB` |
+| 46 | View & Interface | `unlock-ui` | `unlock-ui` | Unlock Controls (When Locked) | `Ctrl+KeyU` |
+| 47 | View & Interface | `toggle-lock` | `toggle-lock` | Lock / Unlock Controls | *(empty `''`)* |
+| 48 | File & Application | `open-file` | `open-file` | Open File | `Ctrl+KeyO` |
+| 49 | File & Application | `open-multiple-files` | `open-multiple-files` | Open Multiple Files | `Ctrl+Shift+KeyO` |
+| 50 | File & Application | `open-folder` | `open-folder` | Open Folder | `Ctrl+KeyF` |
+| 51 | File & Application | `open-network-stream` | `open-network-stream` | Open Network Stream / URL | `Ctrl+KeyN` |
+| 52 | File & Application | `toggle-settings` | `toggle-settings` | Open Settings | `Ctrl+Comma` |
+| 53 | File & Application | `quit` | `quit` | Quit Player | `Ctrl+KeyQ` |
 
-*(Count summary: 7 Screenshots & Recording + 11 Playback + 12 Seeking & Navigation + 8 Audio & Subtitles + 8 View & Interface + 6 File & Application = **52 entries**.)*
+*(Count summary: 7 Screenshots & Recording + 11 Playback + 12 Seeking & Navigation + 8 Audio & Subtitles + 9 View & Interface + 6 File & Application = **53 entries**; Electron reference had 52 entries prior to adding `toggle-mini-player`.)*
 
 ---
 

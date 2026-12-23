@@ -2045,7 +2045,8 @@ fn list_dir_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-fn format_screenshot_filename(
+#[derive(Debug, Clone, Copy)]
+struct ScreenshotTimestamp {
     year: u16,
     month: u16,
     day: u16,
@@ -2053,11 +2054,22 @@ fn format_screenshot_filename(
     minute: u16,
     second: u16,
     millis: u16,
+}
+
+fn format_screenshot_filename(
+    ts: ScreenshotTimestamp,
     nonce: u32,
     fmt: ScreenshotFormat,
 ) -> String {
     format!(
-        "hybrid-player-{year:04}-{month:02}-{day:02}-{hour:02}-{minute:02}-{second:02}-{millis:03}-{:06x}.{}",
+        "hybrid-player-{:04}-{:02}-{:02}-{:02}-{:02}-{:02}-{:03}-{:06x}.{}",
+        ts.year,
+        ts.month,
+        ts.day,
+        ts.hour,
+        ts.minute,
+        ts.second,
+        ts.millis,
         nonce & 0x00ff_ffff,
         fmt.as_str()
     )
@@ -2070,13 +2082,15 @@ fn generate_screenshot_filename(fmt: ScreenshotFormat) -> String {
     }
     let nonce: u32 = rand::rng().random();
     format_screenshot_filename(
-        local.wYear,
-        local.wMonth,
-        local.wDay,
-        local.wHour,
-        local.wMinute,
-        local.wSecond,
-        local.wMilliseconds,
+        ScreenshotTimestamp {
+            year: local.wYear,
+            month: local.wMonth,
+            day: local.wDay,
+            hour: local.wHour,
+            minute: local.wMinute,
+            second: local.wSecond,
+            millis: local.wMilliseconds,
+        },
         nonce,
         fmt,
     )
@@ -2091,20 +2105,34 @@ mod workstream_d_tests {
     fn screenshot_filename_matches_electron_datetime_format() {
         assert_eq!(
             format_screenshot_filename(
-                2026,
-                12,
-                16,
-                9,
-                5,
-                7,
-                42,
+                ScreenshotTimestamp {
+                    year: 2026,
+                    month: 12,
+                    day: 16,
+                    hour: 9,
+                    minute: 5,
+                    second: 7,
+                    millis: 42,
+                },
                 0x00ab_cdef,
                 ScreenshotFormat::Png
             ),
             "hybrid-player-2026-12-16-09-05-07-042-abcdef.png"
         );
         assert_eq!(
-            format_screenshot_filename(2025, 1, 2, 3, 4, 5, 6, 0x1234, ScreenshotFormat::Jpg),
+            format_screenshot_filename(
+                ScreenshotTimestamp {
+                    year: 2025,
+                    month: 1,
+                    day: 2,
+                    hour: 3,
+                    minute: 4,
+                    second: 5,
+                    millis: 6,
+                },
+                0x1234,
+                ScreenshotFormat::Jpg
+            ),
             "hybrid-player-2025-01-02-03-04-05-006-001234.jpg"
         );
     }

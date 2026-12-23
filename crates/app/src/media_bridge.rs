@@ -30,7 +30,9 @@ use hybrid_core::tracks::{
     select_subs_dubs_mode, subtitle_sec_to_ms, MediaTrack, SubsDubsMode, SubtitleStyle,
     DEFAULT_SUBTITLE_FONT_FAMILY, SUBTITLE_SYNC_MAX_SEC, SUBTITLE_SYNC_MIN_SEC,
 };
-use hybrid_media_services::ffmpeg_clip::{clip_media_segment, ClipRequest, ClipResult};
+use hybrid_media_services::ffmpeg_clip::{
+    clip_media_segment_cancellable, ClipError, ClipRequest, ClipResult,
+};
 use hybrid_media_services::youtube_auth::{
     find_installed_chromium_browser, get_cookie_file_path, get_cookie_file_session_state,
     has_youtube_cookie_lines, import_cookies_from_browser, refresh_youtube_cookies_on_startup,
@@ -145,7 +147,10 @@ pub enum BridgeAsyncMsg {
         session_id: String,
         result: Result<PathBuf, String>,
     },
-    ClipFinished(Result<ClipResult, String>),
+    ClipFinished {
+        export_id: u64,
+        result: Result<ClipResult, ClipError>,
+    },
     YoutubeInfoReady {
         session_id: u64,
         video_id: String,
@@ -259,6 +264,25 @@ impl WakeAsyncSender {
 
 /// Active text input focused by pointer click, keyboard Tab, or AccessKit `Focus` action.
 pub use hybrid_ui::state::FocusedTextField;
+
+struct InFlightClipExport {
+    export_id: u64,
+    cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    done: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+struct ClipDoneGuard(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+impl Drop for ClipDoneGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cvar.notify_all();
+        }
+    }
+}
 
 /// Main-thread coordinator synchronizing `Database`, `MpvClient`, `UiState`,
 /// media services, SMTC, and native Win32 companion auth.
@@ -390,10 +414,20 @@ pub struct MediaBridge {
     pub pending_pot_mpv_load: Option<(u64, String)>,
     pub pot_wait_deadline: Option<Instant>,
     latest_mpv_load_seq: Arc<AtomicU64>,
+    clip_export_seq: u64,
+    active_clip_export: Option<InFlightClipExport>,
     #[cfg(test)]
     ytdlp_bin_override: Option<PathBuf>,
     #[cfg(test)]
+    ffmpeg_bin_override: Option<PathBuf>,
+    #[cfg(test)]
     pub(crate) webview2_available_override: Option<bool>,
+}
+
+impl Drop for MediaBridge {
+    fn drop(&mut self) {
+        self.cancel_and_drain_active_clip_export();
+    }
 }
 
 impl MediaBridge {
@@ -520,8 +554,12 @@ impl MediaBridge {
             pending_pot_mpv_load: None,
             pot_wait_deadline: None,
             latest_mpv_load_seq: Arc::new(AtomicU64::new(0)),
+            clip_export_seq: 0,
+            active_clip_export: None,
             #[cfg(test)]
             ytdlp_bin_override: None,
+            #[cfg(test)]
+            ffmpeg_bin_override: None,
             #[cfg(test)]
             webview2_available_override: None,
         };
@@ -661,6 +699,10 @@ impl MediaBridge {
     }
 
     fn resolve_ffmpeg_bin(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(ref path) = self.ffmpeg_bin_override {
+            return Some(path.clone());
+        }
         let search = BinarySearchPaths::from_env();
         resolve_ffmpeg_binary(
             search.resources_dir.as_deref(),
@@ -2349,7 +2391,7 @@ impl MediaBridge {
         dirty
     }
 
-    /// TEMP: 1 Hz mpv playback-health sample for stall diagnosis.
+    /// Opt-in 1 Hz mpv playback-health sample logged when `HYBRID_PERF_PROBE` is enabled.
     fn sample_perf_stats(&mut self) {
         if !perf_probe::enabled() || !perf_probe::stats_due() {
             return;
@@ -2663,7 +2705,9 @@ impl MediaBridge {
                 self.pending_fullscreen_toggle = true;
             }
             "hybrid-exit-fullscreen" => {
-                if self.ui.window_maximize_state == WindowMaximizeState::Fullscreen {
+                if self.ui.mini_player
+                    || self.ui.window_maximize_state == WindowMaximizeState::Fullscreen
+                {
                     self.pending_fullscreen_exit = true;
                 } else {
                     self.ui.close_modals_animated();
@@ -3175,8 +3219,14 @@ impl MediaBridge {
             }
             SmtcCommand::Next => self.next_track(),
             SmtcCommand::Previous => self.previous_track(),
-            SmtcCommand::FastForward => self.seek_relative(10.0),
-            SmtcCommand::Rewind => self.seek_relative(-10.0),
+            SmtcCommand::FastForward => {
+                let step = self.ui.seek_step_secs as f64;
+                self.seek_relative(step);
+            }
+            SmtcCommand::Rewind => {
+                let step = self.ui.seek_step_secs as f64;
+                self.seek_relative(-step);
+            }
             SmtcCommand::Stop => self.stop_playback(),
         }
     }
@@ -3368,7 +3418,13 @@ impl MediaBridge {
                     self.reset_to_idle_state();
                 }
             }
-            BridgeAsyncMsg::ClipFinished(res) => {
+            BridgeAsyncMsg::ClipFinished { export_id, result } => {
+                if export_id != 0
+                    && self.active_clip_export.as_ref().map(|e| e.export_id) != Some(export_id)
+                {
+                    return;
+                }
+                self.active_clip_export = None;
                 self.clip_start_secs = None;
                 self.clip_started_at = None;
                 let prev_elapsed = self.ui.clip_stop_elapsed_secs;
@@ -3379,7 +3435,7 @@ impl MediaBridge {
                 self.ui.recording_indicator = RecordingIndicatorMode::Saved {
                     label_frames: false,
                 };
-                match res {
+                match result {
                     Ok(clip) => {
                         self.ui.anim.trigger_recording_saved();
                         let name = clip
@@ -3389,12 +3445,16 @@ impl MediaBridge {
                             .unwrap_or("clip");
                         self.push_toast(ToastKind::Info, format!("Clip saved: {name}"));
                     }
+                    Err(ClipError::Cancelled) => {
+                        self.ui.recording_indicator = RecordingIndicatorMode::Hidden;
+                    }
                     Err(err) => {
                         self.ui.recording_indicator = RecordingIndicatorMode::Hidden;
-                        let message = if err.trim().is_empty() {
+                        let err_str = err.to_string();
+                        let message = if err_str.trim().is_empty() {
                             "Clip export failed".to_string()
                         } else {
-                            err
+                            err_str
                         };
                         self.push_toast(ToastKind::Error, message);
                     }
@@ -3846,16 +3906,7 @@ impl MediaBridge {
                 .last()
                 .map(|s| s.file_path.to_string_lossy().into_owned())
                 .or_else(|| {
-                    let candidates = [
-                        std::env::current_exe()
-                            .ok()
-                            .and_then(|e| e.parent().map(|d| d.join("assets").join("icon.png"))),
-                        Some(PathBuf::from("hybrid-player/assets/icons/icon.png")),
-                    ];
-                    candidates
-                        .into_iter()
-                        .flatten()
-                        .find(|p| p.is_file())
+                    crate::cli::locate_asset_icon("icon.png")
                         .map(|p| p.to_string_lossy().into_owned())
                 });
             let _ = smtc.set_metadata(&SmtcMetadata {
@@ -3979,9 +4030,9 @@ impl MediaBridge {
                 self.push_toast(
                     ToastKind::Info,
                     if self.ui.muted {
-                        "🔇 Muted"
+                        "Muted"
                     } else {
-                        "🔊 Unmuted"
+                        "Unmuted"
                     },
                 );
             }
@@ -4023,8 +4074,8 @@ impl MediaBridge {
             "screenshot-png" => self.take_single_screenshot(Some(ScreenshotFormat::Png)),
             "delete-latest-screenshot" => self.delete_latest_screenshot(),
             "restore-latest-screenshot" => self.restore_latest_screenshot(),
-            "toggle-screenshot-carousel" if !self.ui.mini_player => self.toggle_carousel(false),
-            "toggle-restore-carousel" if !self.ui.mini_player => self.toggle_carousel(true),
+            "toggle-screenshot-carousel" => self.toggle_carousel(false),
+            "toggle-restore-carousel" => self.toggle_carousel(true),
             "toggle-recording" => self.toggle_clip_recording(),
             "unlock-ui" => self.set_locked(false),
             "toggle-lock" if !self.ui.mini_player => self.set_locked(!self.ui.locked),
@@ -4111,8 +4162,42 @@ impl MediaBridge {
         }
     }
 
-    /// Saves resume/DB state, shuts down mpv, and flags the desktop event loop to exit.
+    /// Cancels any in-flight FFmpeg clip export and waits (bounded) for the child process tree
+    /// and partial temp file cleanup to finish so exiting never leaves a corrupt partial clip.
+    pub fn cancel_and_drain_active_clip_export(&mut self) {
+        let Some(mut active) = self.active_clip_export.take() else {
+            return;
+        };
+        if let Some(tx) = active.cancel_tx.take() {
+            let _ = tx.send(());
+        }
+        let (lock, cvar) = &*active.done;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut finished = false;
+        if let Ok(mut done) = lock.lock() {
+            loop {
+                if *done {
+                    finished = true;
+                    break;
+                }
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                match cvar.wait_timeout(done, rem) {
+                    Ok((guard, _)) => done = guard,
+                    Err(_) => break,
+                }
+            }
+        }
+        if !finished {
+            active.handle.abort();
+        }
+        self.ui.recording_indicator = RecordingIndicatorMode::Hidden;
+    }
+
+    /// Saves resume/DB state, cancels in-flight clip export, shuts down mpv, and flags exit.
     pub fn shutdown_for_exit(&mut self) {
+        self.cancel_and_drain_active_clip_export();
         self.flush_eq_debounce();
         self.flush_subtitle_delay_persist();
         if self.gridmotion_zoom_save_deadline.take().is_some() {
@@ -4307,7 +4392,24 @@ impl MediaBridge {
             HitTarget::YoutubeQualityButton => self.toggle_dropdown(DropdownKind::YoutubeQuality),
             HitTarget::EqualizerButton => self.toggle_modal(ModalId::Equalizer),
             HitTarget::SpeedButton => self.toggle_modal(ModalId::Speed),
-            HitTarget::SubtitlesButton => self.toggle_modal(ModalId::Subtitles),
+            HitTarget::SubtitlesButton => {
+                if self.ui.mini_player {
+                    self.toggle_dropdown(DropdownKind::MiniPlayerSubtitles);
+                } else {
+                    self.toggle_modal(ModalId::Subtitles);
+                }
+            }
+            HitTarget::MiniPlayerRewind10 => {
+                let step = self.ui.seek_step_secs as f64;
+                self.seek_relative(-step);
+            }
+            HitTarget::MiniPlayerForward10 => {
+                let step = self.ui.seek_step_secs as f64;
+                self.seek_relative(step);
+            }
+            HitTarget::MiniPlayerScreenshot => self.take_single_screenshot(None),
+            HitTarget::MiniPlayerDeleteScreenshot => self.delete_latest_screenshot(),
+            HitTarget::MiniPlayerRestoreScreenshot => self.restore_latest_screenshot(),
             HitTarget::AudioTrackButton => self.toggle_modal(ModalId::Audio),
             HitTarget::SettingsButton => self.toggle_modal(ModalId::Settings),
             HitTarget::BgSettingsToggle => self.toggle_modal(ModalId::BgSettings),
@@ -6771,20 +6873,41 @@ impl MediaBridge {
             self.push_toast(ToastKind::Info, "Stop Recording");
             let output_dir = Some(self.effective_screenshot_dir());
             let tx = self.async_tx.clone();
-            self.rt.spawn(async move {
-                let res = clip_media_segment(ClipRequest {
-                    file_path,
-                    start_time: start_secs,
-                    duration,
-                    output_dir,
-                    ffmpeg_binary: ffmpeg,
-                    timeout_ms: None,
-                })
-                .await
-                .map_err(|e| e.to_string());
-                let _ = tx.send(BridgeAsyncMsg::ClipFinished(res));
+            self.clip_export_seq = self.clip_export_seq.wrapping_add(1).max(1);
+            let export_id = self.clip_export_seq;
+            let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+            let done = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+            let done_for_task = Arc::clone(&done);
+            let handle = self.rt.spawn(async move {
+                let _guard = ClipDoneGuard(done_for_task);
+                let result = clip_media_segment_cancellable(
+                    ClipRequest {
+                        file_path,
+                        start_time: start_secs,
+                        duration,
+                        output_dir,
+                        ffmpeg_binary: ffmpeg,
+                        timeout_ms: None,
+                    },
+                    cancel_rx,
+                )
+                .await;
+                let _ = tx.send(BridgeAsyncMsg::ClipFinished { export_id, result });
+            });
+            self.active_clip_export = Some(InFlightClipExport {
+                export_id,
+                cancel_tx: Some(cancel_tx),
+                done,
+                handle,
             });
         } else {
+            if self.active_clip_export.is_some() {
+                self.push_toast(
+                    ToastKind::Info,
+                    "Please wait for the current clip to finish saving",
+                );
+                return;
+            }
             let Some(path) = self.current_file.as_deref() else {
                 return;
             };
@@ -9479,6 +9602,108 @@ mod tests {
         let persisted = hybrid_core::db::load_database(&bridge.db_path);
         assert_eq!(persisted.db.get_resume_position("C:\\v.mkv"), 55.0);
         drop(_guard);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shutdown_for_exit_cancels_in_flight_clip_export_and_removes_partial_output() {
+        let dir = std::env::temp_dir().join(format!(
+            "hybrid-clip-shutdown-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out_dir = dir.join("clips");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let src = dir.join("sample.mp4");
+        std::fs::write(&src, b"fake video bytes").unwrap();
+
+        let mock_ffmpeg = dir.join("mock-ffmpeg-slow.cmd");
+        std::fs::write(
+            &mock_ffmpeg,
+            "@echo off\r\nfor %%A in (%*) do set last=%%~A\r\necho partial > \"%last%\"\r\nping -n 30 127.0.0.1 > nul\r\nexit /b 0\r\n",
+        )
+        .unwrap();
+
+        let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let mut bridge = MediaBridge::new(dir.clone(), rt);
+        bridge.ffmpeg_bin_override = Some(mock_ffmpeg);
+        bridge.db.preferences.screenshot_dir = out_dir.to_string_lossy().into_owned();
+        bridge.db.preferences.auto_organize_screenshots = false;
+        bridge.current_file = Some(src.to_string_lossy().into_owned());
+        bridge.ui.current_secs = 2.0;
+
+        bridge.toggle_clip_recording();
+        assert!(bridge.clip_start_secs.is_some());
+        bridge.ui.current_secs = 6.0;
+        bridge.toggle_clip_recording();
+        assert!(bridge.active_clip_export.is_some());
+        assert_eq!(bridge.ui.recording_indicator, RecordingIndicatorMode::ClipSaving);
+
+        // Give the mock ffmpeg process a moment to spawn and create its temp output file.
+        std::thread::sleep(Duration::from_millis(200));
+
+        // Attempting to start a second clip while the first is still saving must be blocked
+        // without clobbering or orphaning the active export.
+        let active_id = bridge.active_clip_export.as_ref().unwrap().export_id;
+        bridge.toggle_clip_recording();
+        assert!(bridge.clip_start_secs.is_none());
+        assert_eq!(
+            bridge.active_clip_export.as_ref().map(|e| e.export_id),
+            Some(active_id)
+        );
+        assert!(bridge
+            .ui
+            .toasts
+            .iter()
+            .any(|t| t.message.contains("finish saving")));
+
+        let started = Instant::now();
+        bridge.shutdown_for_exit();
+        bridge.poll_events();
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "shutdown_for_exit should cancel and drain clip export promptly"
+        );
+        assert!(bridge.active_clip_export.is_none());
+        assert_eq!(bridge.ui.recording_indicator, RecordingIndicatorMode::Hidden);
+        assert!(
+            !bridge
+                .ui
+                .toasts
+                .iter()
+                .any(|t| t.kind == ToastKind::Error),
+            "cancelling an in-flight clip on exit must not emit an error toast"
+        );
+        assert_eq!(
+            std::fs::read_dir(&out_dir).unwrap().count(),
+            0,
+            "shutdown_for_exit must not leave partial clip outputs on disk"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mpv_exit_fullscreen_message_triggers_exit_in_mini_player() {
+        let dir = std::env::temp_dir().join(format!(
+            "hybrid-mpv-exit-fs-mini-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
+        let mut bridge = MediaBridge::new(dir.clone(), rt);
+        bridge.ui.mini_player = true;
+        bridge.pending_fullscreen_exit = false;
+
+        bridge.handle_mpv_client_message(&["hybrid-exit-fullscreen".to_string()]);
+        assert!(
+            bridge.pending_fullscreen_exit,
+            "hybrid-exit-fullscreen must signal pending_fullscreen_exit while in mini-player"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

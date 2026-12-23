@@ -142,6 +142,28 @@ fn golden_manifest_and_all_27_pngs_validate_cleanly() {
         }
     }
 
+    let particles_entry = manifest
+        .captures
+        .iter()
+        .find(|e| e.file == "shader-particles-1280x720.png")
+        .expect("manifest must contain shader-particles-1280x720.png");
+    assert!(
+        particles_entry
+            .recaptured_at
+            .as_deref()
+            .is_some_and(|ts| ts.starts_with("2026-12-16")),
+        "shader-particles-1280x720.png must record 2026-12-16 recapture provenance, got {:?}",
+        particles_entry.recaptured_at
+    );
+    assert!(
+        manifest
+            .updated_at
+            .as_deref()
+            .is_some_and(|ts| ts.starts_with("2026-12-16")),
+        "manifest must record 2026-12-16 updatedAt provenance, got {:?}",
+        manifest.updated_at
+    );
+
     let diag = manifest
         .particles_diagnostics
         .as_ref()
@@ -452,6 +474,9 @@ fn detect_session_dpr(golden_dir: &Path, manifest: &GoldenCaptureManifest) -> f6
 /// intentionally diverges from the frozen Phase-0 Electron golden PNGs (`A-01`, `A-09`, `A-13`,
 /// `A-14`, plus transient Electron capture artifacts like the `"Loaded 1 file(s)"` toast and
 /// temp screenshot directory path).
+///
+/// Every masked region is cataloged with rationale and positive guard assertions in
+/// `.rust-migration/APPROVED_DEVIATIONS.md`.
 fn intentional_fix_ignore_rects(
     file: &str,
     logical_w: u32,

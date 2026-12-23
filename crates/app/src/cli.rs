@@ -88,9 +88,58 @@ pub struct AppCliArgs {
     pub app_data_dir: Option<PathBuf>,
     pub headless_snapshot: Option<HeadlessSnapshotOptions>,
     pub focus_only: bool,
+    pub show_help: bool,
+    pub show_version: bool,
 }
 
 impl AppCliArgs {
+    /// Human-readable CLI help text printed for `-h` / `--help`.
+    pub fn usage_text() -> &'static str {
+        concat!(
+            "Hybrid Player ",
+            env!("CARGO_PKG_VERSION"),
+            "\n\n",
+            "Usage:\n",
+            "  hybrid-app [OPTIONS] [MEDIA_PATH_OR_URL ...]\n\n",
+            "Options:\n",
+            "  -h, --help                     Print this help text and exit\n",
+            "  -V, --version                  Print version information and exit\n",
+            "  --file <PATH_OR_URL>           Open a specific media file or supported stream URL\n",
+            "  --app-data-dir <DIR>           Override userData directory\n",
+            "  --focus                        Focus an existing instance without opening media inputs\n",
+            "  --headless-snapshot <PNG>      Render an offscreen UI snapshot and exit\n",
+            "    --width <PX>                 Snapshot width in logical pixels (320..=7680)\n",
+            "    --height <PX>                Snapshot height in logical pixels (240..=4320)\n",
+            "    --dpr <FLOAT>                Device pixel ratio (0.5..=4.0)\n",
+            "    --theme <dark|oled|light>    UI theme for snapshot\n",
+            "    --welcome-bg <KIND>          dither|particles|faulty|gridmotion|none\n",
+            "    --modal <ID>                 none|eq|speed|sub|audio|settings|network|bg\n",
+            "    --playlist-open              Open playlist sidebar in snapshot\n",
+            "    --bg-accordion               Open welcome background accordion in snapshot\n",
+            "    --overlay <KIND>             none|burst-pill|clip-bezel|carousel\n",
+            "    --burst-count <N>            Burst frame count in burst-pill snapshot\n",
+            "    --carousel-index <N>         Active index in carousel snapshot\n",
+            "    --clip-time <SECS>           Elapsed clip seconds in clip-bezel snapshot\n",
+            "    --playback-sample            Render playback controls instead of welcome screen\n",
+            "    --loading                    Show loading spinner in snapshot\n",
+            "    --network-loading            Show network loading spinner in snapshot\n",
+            "    --quality-dropdown           Open YouTube quality dropdown in snapshot\n",
+            "    --media <PATH>               Load media frame for playback snapshot\n",
+            "    --time-secs <SECS>           Animation/playback timestamp in seconds\n",
+            "    --preview-time-secs <SECS>   Preview shader timestamp in seconds\n",
+            "    --screenshot-anim <0..1>     Screenshot delete animation progress\n\n",
+            "Environment:\n",
+            "  HYBRID_PERF_PROBE=<LOG_PATH>   Enable opt-in stall/frame-timing probe log and\n",
+            "                                 isolate the single-instance mutex/pipe so a\n",
+            "                                 diagnostic session can run beside an active player.\n",
+        )
+    }
+
+    /// Version string printed for `-V` / `--version`.
+    pub fn version_text() -> &'static str {
+        concat!("Hybrid Player ", env!("CARGO_PKG_VERSION"))
+    }
+
     /// Parses CLI arguments excluding `argv[0]`.
     pub fn parse_from_iter<I, S>(iter: I) -> Result<Self, String>
     where
@@ -100,6 +149,7 @@ impl AppCliArgs {
         let raw: Vec<String> = iter.into_iter().map(Into::into).collect();
         let mut parsed = Self::default();
         let mut snapshot: Option<HeadlessSnapshotOptions> = None;
+        let mut has_headless_snapshot_flag = false;
 
         let mut i = 0usize;
         while i < raw.len() {
@@ -113,6 +163,7 @@ impl AppCliArgs {
                     let mut opts = snapshot.take().unwrap_or_default();
                     opts.output_path = PathBuf::from(out);
                     snapshot = Some(opts);
+                    has_headless_snapshot_flag = true;
                 }
                 "--width" => {
                     i += 1;
@@ -315,6 +366,12 @@ impl AppCliArgs {
                         .ok_or_else(|| "--app-data-dir requires a directory path".to_string())?;
                     parsed.app_data_dir = Some(PathBuf::from(dir));
                 }
+                "-h" | "--help" => {
+                    parsed.show_help = true;
+                }
+                "-V" | "--version" => {
+                    parsed.show_version = true;
+                }
                 "--file" => {
                     i += 1;
                     let path = raw
@@ -322,22 +379,56 @@ impl AppCliArgs {
                         .ok_or_else(|| "--file requires a path or URL".to_string())?;
                     if is_supported_cli_input(path) {
                         parsed.media_inputs.push(normalize_cli_input(path));
+                    } else {
+                        return Err(format!("unsupported or missing --file input: '{path}'"));
                     }
                 }
-                "--focus" | "--focus-only" => {
+                "--focus" => {
                     parsed.focus_only = true;
                 }
-                other if !other.starts_with('-') && is_supported_cli_input(other) => {
+                "--" => {
+                    for positional in &raw[i + 1..] {
+                        if is_supported_cli_input(positional) {
+                            parsed.media_inputs.push(normalize_cli_input(positional));
+                        } else {
+                            return Err(format!("unsupported or missing media input: '{positional}'"));
+                        }
+                    }
+                    break;
+                }
+                other if other.starts_with('-') => {
+                    return Err(format!(
+                        "unknown option '{other}' (run with --help for usage)"
+                    ));
+                }
+                other if is_supported_cli_input(other) => {
                     parsed.media_inputs.push(normalize_cli_input(other));
                 }
-                _ => {
-                    // Ignore unrecognized OS/Chromium-style flags safely without crashing.
+                other => {
+                    return Err(format!(
+                        "unsupported or missing media input: '{other}'"
+                    ));
                 }
             }
             i += 1;
         }
 
-        parsed.headless_snapshot = snapshot;
+        if snapshot.is_some()
+            && !has_headless_snapshot_flag
+            && !parsed.show_help
+            && !parsed.show_version
+        {
+            return Err(
+                "headless snapshot options require --headless-snapshot <PNG> (run with --help for usage)"
+                    .to_string(),
+            );
+        }
+
+        parsed.headless_snapshot = if has_headless_snapshot_flag {
+            snapshot
+        } else {
+            None
+        };
         Ok(parsed)
     }
 
@@ -347,7 +438,7 @@ impl AppCliArgs {
 
     /// Arguments forwarded across the single-instance named pipe to an existing primary window.
     pub fn forward_payload(&self) -> Vec<String> {
-        if self.media_inputs.is_empty() {
+        if self.focus_only || self.media_inputs.is_empty() {
             vec!["--focus".to_string()]
         } else {
             self.media_inputs.clone()
@@ -467,18 +558,31 @@ pub enum SingleInstanceBootstrap {
     SecondaryForwarded,
 }
 
-/// Acquires the single-instance mutex or forwards args to the running primary window.
-pub fn acquire_single_instance(args: &AppCliArgs) -> Result<SingleInstanceBootstrap, String> {
-    let payload = args.forward_payload();
-    // TEMP probe bypass so diagnostics can run beside the user's active instance.
-    let (mutex_name, pipe_name) = if std::env::var_os("HYBRID_PERF_PROBE").is_some() {
+/// Returns `true` when `HYBRID_PERF_PROBE` is set to a non-empty log path.
+pub fn perf_probe_isolation_enabled() -> bool {
+    std::env::var_os("HYBRID_PERF_PROBE")
+        .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+}
+
+/// Resolves the single-instance mutex and named-pipe names.
+///
+/// When `HYBRID_PERF_PROBE` is set to a non-empty path, returns isolated diagnostic
+/// names so a probed session can run alongside an existing Hybrid Player window.
+pub fn resolve_single_instance_names(perf_probe_active: bool) -> (&'static str, &'static str) {
+    if perf_probe_active {
         (
             "Local\\com.hybridplayer.app.perf-probe",
             "\\\\.\\pipe\\hybrid-player-perf-probe",
         )
     } else {
         (SINGLE_INSTANCE_MUTEX_NAME, SINGLE_INSTANCE_PIPE_NAME)
-    };
+    }
+}
+
+/// Acquires the single-instance mutex or forwards args to the running primary window.
+pub fn acquire_single_instance(args: &AppCliArgs) -> Result<SingleInstanceBootstrap, String> {
+    let payload = args.forward_payload();
+    let (mutex_name, pipe_name) = resolve_single_instance_names(perf_probe_isolation_enabled());
     match SingleInstanceServer::acquire(mutex_name, pipe_name, &payload) {
         Ok(SingleInstanceOutcome::Primary(server)) => Ok(SingleInstanceBootstrap::Primary(server)),
         Ok(SingleInstanceOutcome::SecondaryForwarded) => {
@@ -567,7 +671,7 @@ pub fn shutdown_temp_cleanup() {
     cleanup_temp_files(&std::env::temp_dir(), std::process::id(), true);
 }
 
-fn locate_asset_icon(file_name: &str) -> Option<PathBuf> {
+pub(crate) fn locate_asset_icon(file_name: &str) -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
             for candidate in [
@@ -587,6 +691,8 @@ fn locate_asset_icon(file_name: &str) -> Option<PathBuf> {
         }
     }
     [
+        PathBuf::from("assets/icons").join(file_name),
+        PathBuf::from("assets").join(file_name),
         PathBuf::from("hybrid-player/assets/icons").join(file_name),
         PathBuf::from("hybrid-player/assets").join(file_name),
     ]

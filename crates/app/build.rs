@@ -49,6 +49,7 @@ fn parse_version_quad(version: &str) -> (u16, u16, u16, u16) {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../../assets/icons/icon.ico");
     println!("cargo:rerun-if-changed=../../hybrid-player/assets/icons/icon.ico");
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
@@ -65,12 +66,16 @@ fn main() {
         return;
     };
 
-    let icon_path = Path::new(&manifest_dir)
-        .join("../../hybrid-player/assets/icons/icon.ico")
-        .canonicalize()
-        .unwrap_or_else(|_| {
-            Path::new(&manifest_dir).join("../../hybrid-player/assets/icons/icon.ico")
-        });
+    let manifest_root = Path::new(&manifest_dir);
+    let candidates = [
+        manifest_root.join("../../assets/icons/icon.ico"),
+        manifest_root.join("../../hybrid-player/assets/icons/icon.ico"),
+    ];
+    let icon_path = candidates
+        .iter()
+        .find(|p| p.is_file())
+        .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+        .unwrap_or_else(|| candidates[0].clone());
     if !icon_path.is_file() {
         println!(
             "cargo:warning=hybrid-app icon.ico not found at {}",

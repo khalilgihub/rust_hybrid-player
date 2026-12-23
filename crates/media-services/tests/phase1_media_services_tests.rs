@@ -1,7 +1,7 @@
 use hybrid_media_services::ffmpeg_clip::{
-    build_ffmpeg_clip_args, clip_media_segment, format_ffmpeg_timestamp,
-    resolve_existing_local_file, ClipError, ClipRequest, ProcessTreeJob, CLIP_EXPORT_TIMEOUT_MS,
-    CLIP_MAX_DURATION_SECONDS, CLIP_MAX_START_SECONDS,
+    build_ffmpeg_clip_args, clip_media_segment, clip_media_segment_cancellable,
+    format_ffmpeg_timestamp, resolve_existing_local_file, ClipError, ClipRequest, ProcessTreeJob,
+    CLIP_EXPORT_TIMEOUT_MS, CLIP_MAX_DURATION_SECONDS, CLIP_MAX_START_SECONDS,
 };
 use hybrid_media_services::youtube_auth::{
     build_netscape_cookie_file, cdp_call, close_process_gracefully,
@@ -245,6 +245,57 @@ async fn ffmpeg_clip_rejects_limits_runs_mock_and_kills_tree_on_timeout() {
     assert!(matches!(timeout_err, ClipError::Timeout));
     // Verify partial output file was cleaned up
     assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 0);
+
+    // Explicit cancellation kills process tree and removes partial temp file promptly
+    let cancel_out_dir = dir.path().join("cancel-out");
+    fs::create_dir_all(&cancel_out_dir).unwrap();
+    let mock_cancel = if cfg!(windows) {
+        let p = dir.path().join("mock-ffmpeg-cancel.cmd");
+        fs::write(
+            &p,
+            "@echo off\r\nfor %%A in (%*) do set last=%%~A\r\necho partial > \"%last%\"\r\nping -n 30 127.0.0.1 > nul\r\nexit /b 0\r\n",
+        )
+        .unwrap();
+        p
+    } else {
+        let p = dir.path().join("mock-ffmpeg-cancel.sh");
+        fs::write(
+            &p,
+            "#!/bin/sh\nfor last; do :; done\necho partial > \"$last\"\nsleep 30\n",
+        )
+        .unwrap();
+        p
+    };
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+        let _ = cancel_tx.send(());
+    });
+    let started = std::time::Instant::now();
+    let cancel_err = clip_media_segment_cancellable(
+        ClipRequest {
+            file_path: src.to_string_lossy().into_owned(),
+            start_time: 1.0,
+            duration: 2.0,
+            output_dir: Some(cancel_out_dir.clone()),
+            ffmpeg_binary: Some(mock_cancel),
+            timeout_ms: Some(15_000),
+        },
+        cancel_rx,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(cancel_err, ClipError::Cancelled));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "cancellation should terminate promptly, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        fs::read_dir(&cancel_out_dir).unwrap().count(),
+        0,
+        "cancelled clip export must leave zero partial files"
+    );
 }
 
 #[cfg(windows)]

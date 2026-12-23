@@ -981,8 +981,8 @@ impl WindowSubclass {
                 .map(|m| clamp_bounds_to_work_area(desired, m.work))
                 .unwrap_or(desired);
 
-            unsafe {
-                let _ = SetWindowPos(
+            let swp_res = unsafe {
+                SetWindowPos(
                     self.hwnd,
                     Some(HWND_TOPMOST),
                     target.x,
@@ -990,7 +990,30 @@ impl WindowSubclass {
                     target.width,
                     target.height,
                     SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-                );
+                )
+            };
+            if let Err(err) = swp_res {
+                self.state.is_mini_player.store(false, Ordering::Release);
+                self.state
+                    .pre_mini_fullscreen
+                    .store(false, Ordering::Release);
+                self.state
+                    .pre_mini_maximized
+                    .store(false, Ordering::Release);
+                if let Ok(mut b) = self.state.pre_mini_bounds.lock() {
+                    *b = None;
+                }
+                if !was_fs && was_max {
+                    self.maximize();
+                }
+                if was_fs {
+                    self.state.emit(ShellWindowEvent::FullscreenChanged(false));
+                    self.state.emit(ShellWindowEvent::MaximizedChanged(false));
+                }
+                return Err(Win32ShellError::Win32 {
+                    api: "SetWindowPos(mini-enter)",
+                    code: err.code().0 as u32,
+                });
             }
             if was_fs {
                 self.state.emit(ShellWindowEvent::FullscreenChanged(false));
@@ -1036,6 +1059,15 @@ impl WindowSubclass {
         }
 
         if force_fullscreen || restore_fs {
+            let prev_pre_fs_max = self.state.pre_fullscreen_maximized.load(Ordering::Acquire);
+            let prev_pre_fs_wp = self.state.pre_fullscreen_wp.lock().ok().and_then(|g| *g);
+            let prev_pre_fs_bounds = self
+                .state
+                .pre_fullscreen_bounds
+                .lock()
+                .ok()
+                .and_then(|g| *g);
+            let prev_restore_bounds = self.state.restore_bounds.lock().ok().and_then(|g| *g);
             if !restore_fs {
                 // Entered Mini Player from windowed/maximized and explicitly pressed Fullscreen:
                 // seed pre-fullscreen state so exiting fullscreen returns to the original state.
@@ -1056,8 +1088,8 @@ impl WindowSubclass {
             }
 
             // Clear WS_EX_TOPMOST without moving/resizing to windowed bounds first.
-            unsafe {
-                let _ = SetWindowPos(
+            let notop_res = unsafe {
+                SetWindowPos(
                     self.hwnd,
                     Some(HWND_NOTOPMOST),
                     0,
@@ -1065,7 +1097,37 @@ impl WindowSubclass {
                     0,
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
+                )
+            };
+            if let Err(err) = notop_res {
+                self.state.is_mini_player.store(true, Ordering::Release);
+                self.state
+                    .pre_mini_fullscreen
+                    .store(restore_fs, Ordering::Release);
+                self.state
+                    .pre_mini_maximized
+                    .store(restore_max, Ordering::Release);
+                if let Ok(mut b) = self.state.pre_mini_bounds.lock() {
+                    *b = restore_bounds;
+                }
+                if !restore_fs {
+                    self.state
+                        .pre_fullscreen_maximized
+                        .store(prev_pre_fs_max, Ordering::Release);
+                    if let Ok(mut pfwp) = self.state.pre_fullscreen_wp.lock() {
+                        *pfwp = prev_pre_fs_wp;
+                    }
+                    if let Ok(mut pfb) = self.state.pre_fullscreen_bounds.lock() {
+                        *pfb = prev_pre_fs_bounds;
+                    }
+                    if let Ok(mut rb) = self.state.restore_bounds.lock() {
+                        *rb = prev_restore_bounds;
+                    }
+                }
+                return Err(Win32ShellError::Win32 {
+                    api: "SetWindowPos(mini-exit-notopmost)",
+                    code: err.code().0 as u32,
+                });
             }
 
             self.state
@@ -1082,20 +1144,21 @@ impl WindowSubclass {
                 ht.is_fullscreen = true;
                 ht.is_maximized = false;
             }
-            unsafe {
+            let prev_style = unsafe {
                 let style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
                 let borderless =
                     style & !(windows::Win32::UI::WindowsAndMessaging::WS_CAPTION.0 as isize);
                 SetWindowLongPtrW(self.hwnd, GWL_STYLE, borderless);
-            }
+                style
+            };
             let target_mon = restore_bounds
                 .and_then(|b| monitor_info_for_point(b.x + b.width / 2, b.y + b.height / 2))
                 .or_else(|| monitor_info_for_window(self.hwnd));
             if let Some(mon) = target_mon {
                 let r = mon.monitor;
                 let h = (r.bottom - r.top).saturating_sub(1).max(1);
-                unsafe {
-                    let _ = SetWindowPos(
+                let fs_res = unsafe {
+                    SetWindowPos(
                         self.hwnd,
                         Some(HWND_TOP),
                         r.left,
@@ -1103,7 +1166,60 @@ impl WindowSubclass {
                         r.right - r.left,
                         h,
                         SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-                    );
+                    )
+                };
+                if let Err(err) = fs_res {
+                    unsafe {
+                        SetWindowLongPtrW(self.hwnd, GWL_STYLE, prev_style);
+                        let _ = SetWindowPos(
+                            self.hwnd,
+                            Some(HWND_TOPMOST),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                        );
+                    }
+                    self.state.is_fullscreen.store(false, Ordering::Release);
+                    self.state
+                        .schedule_guard
+                        .is_fullscreen
+                        .store(false, Ordering::Release);
+                    if let Ok(mut ht) = self.state.hit_test.lock() {
+                        ht.is_fullscreen = false;
+                    }
+                    self.state
+                        .updating_fullscreen
+                        .store(false, Ordering::Release);
+                    self.state.is_mini_player.store(true, Ordering::Release);
+                    self.state
+                        .pre_mini_fullscreen
+                        .store(restore_fs, Ordering::Release);
+                    self.state
+                        .pre_mini_maximized
+                        .store(restore_max, Ordering::Release);
+                    if let Ok(mut b) = self.state.pre_mini_bounds.lock() {
+                        *b = restore_bounds;
+                    }
+                    if !restore_fs {
+                        self.state
+                            .pre_fullscreen_maximized
+                            .store(prev_pre_fs_max, Ordering::Release);
+                        if let Ok(mut pfwp) = self.state.pre_fullscreen_wp.lock() {
+                            *pfwp = prev_pre_fs_wp;
+                        }
+                        if let Ok(mut pfb) = self.state.pre_fullscreen_bounds.lock() {
+                            *pfb = prev_pre_fs_bounds;
+                        }
+                        if let Ok(mut rb) = self.state.restore_bounds.lock() {
+                            *rb = prev_restore_bounds;
+                        }
+                    }
+                    return Err(Win32ShellError::Win32 {
+                        api: "SetWindowPos(mini-exit-fullscreen)",
+                        code: err.code().0 as u32,
+                    });
                 }
                 mark_taskbar_fullscreen(self.hwnd, true);
             }
@@ -1144,8 +1260,8 @@ impl WindowSubclass {
             .map(|m| clamp_bounds_to_work_area(target, m.work))
             .unwrap_or(target);
 
-        unsafe {
-            let _ = SetWindowPos(
+        let exit_res = unsafe {
+            SetWindowPos(
                 self.hwnd,
                 Some(HWND_NOTOPMOST),
                 clamped.x,
@@ -1153,7 +1269,23 @@ impl WindowSubclass {
                 clamped.width,
                 clamped.height,
                 SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-            );
+            )
+        };
+        if let Err(err) = exit_res {
+            self.state.is_mini_player.store(true, Ordering::Release);
+            self.state
+                .pre_mini_fullscreen
+                .store(restore_fs, Ordering::Release);
+            self.state
+                .pre_mini_maximized
+                .store(restore_max, Ordering::Release);
+            if let Ok(mut b) = self.state.pre_mini_bounds.lock() {
+                *b = restore_bounds;
+            }
+            return Err(Win32ShellError::Win32 {
+                api: "SetWindowPos(mini-exit)",
+                code: err.code().0 as u32,
+            });
         }
         if restore_max {
             self.maximize();

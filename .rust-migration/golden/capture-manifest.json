@@ -87,7 +87,9 @@
       "innerWidth": 1280,
       "innerHeight": 720,
       "theme": "dark",
-      "bg": "particles"
+      "bg": "particles",
+      "recapturedAt": "2026-12-16T02:29:02Z",
+      "recaptureReason": "Recaptured after fixing Electron oracle resumeLoop TDZ bootstrap bug in hybrid-player/src/renderer/modules/particles.js"
     },
     {
       "file": "shader-faulty-1280x720.png",
@@ -204,8 +206,10 @@
     {
       "file": "overlay-screenshot-carousel-1280x720.png",
       "bytes": 63045,
-      "innerWidth": 1280,
-      "innerHeight": 720,
+      "innerWidth": 1536,
+      "innerHeight": 816,
+      "pixelWidth": 1920,
+      "pixelHeight": 1020,
       "theme": "dark",
       "bg": "dither"
     },
@@ -220,7 +224,9 @@
   ],
   "errors": [],
   "finishedAt": "2026-11-12T09:57:43.487Z",
+  "updatedAt": "2026-12-16T02:29:02Z",
   "particlesDiagnostics": {
+    "recapturedAt": "2026-12-16T02:29:02Z",
     "particleDiag": {
       "hasFocus": true,
       "bg": "particles",

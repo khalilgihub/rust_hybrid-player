@@ -1,107 +1,113 @@
-# Phase 6 Live Windows Verification Plan (Post-`crates/app` Build)
+# Windows Verification Plan (`hybrid-app`)
 
-This document defines the live Windows automation test harness to execute once `crates/app` (`hybrid-app.exe`) compiles and `win-unpacked` / NSIS installer artifacts are built. It replaces Playwright/Electron DOM probes (`hybrid-player/tests/*.spec.js`) with native Windows UI Automation (`IUIAutomation` over `accesskit_winit`), real `SendInput` keyboard/mouse events, live `HWND`/DWM inspection, installer/registry verification, and pixel-diff golden comparison.
+This document defines the live Windows verification workflow for the native Rust `hybrid-app` (`Hybrid Player.exe`) and its `win-unpacked` / NSIS installer artifacts. It pairs unit/integration tests across the Rust workspace with native Windows UI Automation (`IUIAutomation` over `accesskit_winit`), real `SendInput` keyboard/mouse events, live `HWND`/DWM inspection, installer/registry verification, and headless pixel-diff comparison against `.rust-migration/golden/`.
+
+Intentional Rust deviations from the legacy Phase-0 Electron goldens are cataloged in [`.rust-migration/APPROVED_DEVIATIONS.md`](../.rust-migration/APPROVED_DEVIATIONS.md).
 
 ---
 
-## 1. Prerequisites & Environment
+## 1. Prerequisites & Build Commands
 
+- **Strict lint & workspace tests**:
+  ```powershell
+  cargo clippy --workspace --all-targets -- -D warnings
+  cargo test --workspace
+  cargo test --manifest-path qa/Cargo.toml
+  ```
 - **Build binary**: `cargo build --release -p hybrid-app`
 - **Stage & verify resources**:
   `powershell -ExecutionPolicy Bypass -File packaging/stage-and-verify.ps1 -Stage`
 - **Build NSIS installer**:
-  - Preferred (once installed via `cargo install cargo-packager`):
-    `cargo packager --release --config packaging/Packager.toml --formats nsis`
-  - Fallback using cached NSIS (`%LOCALAPPDATA%\electron-builder\Cache\nsis\nsis-3.0.4.1\makensis.exe`): generate setup `.exe` wrapping `packaging/staging/win-unpacked/` + `packaging/nsis/installer.nsh`.
-- **Sample media**: `hybrid-player/test-sample.mp4` and `hybrid-player/test-audio.mp3`.
+  - `powershell -NoProfile -ExecutionPolicy Bypass -File packaging/build-windows.ps1`
+  - Or `cargo packager --release --config packaging/Packager.toml --formats nsis`
+- **Sample media** (when testing with local sample files): `hybrid-player/test-sample.mp4` and `hybrid-player/test-audio.mp3`.
 
 ---
 
-## 2. Live `HWND` & DWM Parity Suite (Ported from `resize-flicker.spec.js`, `multi-monitor-dwm.spec.js`, `fullscreen-unfullscreen-maximized.spec.js`)
+## 2. Live `HWND`, DWM & Hardware Resilience Suites
 
-Target: a Rust/Win32 test harness (`crates/app/tests/live_windows_e2e.rs` or standalone verification runner) launching `Hybrid Player.exe` with an isolated `--user-data-dir`:
+Automated Rust live suites already implemented in the workspace:
+- `cargo test -p hybrid-win32-shell --test win32_integration`
+- `cargo test -p hybrid-app --test live_winit_fullscreen_test`
+- `cargo test -p hybrid-app --test live_hardware_resilience_tests`
+- Live UIA / snapshot harness in `qa/tests/qa_harness_tests.rs` (launches `hybrid-app.exe` with an isolated `--app-data-dir <DIR>`):
 
 1. **Startup & Zero White Flash**:
-   - Assert main window class background brush (`GetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND)`) == `GetStockObject(NULL_BRUSH)` (`0` or `NULL_BRUSH` handle).
-   - Assert initial `WS_THICKFRAME | WS_CAPTION | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN | WS_CLIPSIBLINGS` bitmask matches `hybrid_win32_shell::FRAMELESS_WINDOW_STYLE_MASK`.
-   - Assert `DwmGetWindowAttribute(hwnd, DWMWA_NCRENDERING_ENABLED)` == `TRUE`.
-   - Capture first visible frame before `app_cold_start` clears and assert clear pixel color matches `#000000` (cold-start/welcome) and `#0c0d12` (idle frame).
+   - Main window class background brush (`GCLP_HBRBACKGROUND`) == `NULL_BRUSH`.
+   - Initial style bitmask matches `hybrid_win32_shell::FRAMELESS_WINDOW_STYLE_MASK`.
+   - `DwmGetWindowAttribute(hwnd, DWMWA_NCRENDERING_ENABLED)` == `TRUE`.
+   - Cold-start/welcome clear color matches `#000000` and idle video clear matches `#0c0d12`.
 2. **Frameless Resize & Zero `SWP_FRAMECHANGED` Flicker**:
-   - Simulate interactive edge drag (`SendMessageW` / `SendInput` mouse-down on `HTRIGHT`/`HTBOTTOMRIGHT` border, move `+200px`, mouse-up).
-   - Verify no `WS_CAPTION` re-flash, no `SWP_FRAMECHANGED` inside `WM_EXITSIZEMOVE`, and continuous DWM extended frame bounds tracking.
+   - Interactive edge resize maintains `WS_CLIPCHILDREN | WS_CLIPSIBLINGS`, `WVR_REDRAW`, and avoids redundant `SWP_FRAMECHANGED` inside `WM_EXITSIZEMOVE`.
 3. **Hit-Test (`WM_NCHITTEST`), Win11 Snap Layouts & Drag-From-Maximize**:
-   - Probe `WM_NCHITTEST` at screen coordinates for:
-     - Maximize button rect -> `HTMAXBUTTON` (`9`) (required for Win11 Snap Layouts).
-     - Minimize/Close/Titlebar controls (`y: 0..32` right corner) -> `HTCLIENT` (`1`) even inside 8-DIP top-right border.
-     - Titlebar drag strip -> `HTCAPTION` (`2`).
-     - Unexcluded 8-DIP corners/edges -> `HTTOPLEFT`..`HTBOTTOMRIGHT`.
-   - Double-click caption -> `IsZoomed(hwnd) != 0`; drag caption down > threshold -> restores windowed bounds centered proportionally under cursor X and clamped within monitor work area.
-4. **Fullscreen <-> Maximized <-> Windowed State Machine**:
-   - Toggle fullscreen (`F` / `F11`) from maximized state -> verify `WS_CAPTION` stripped (`GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CAPTION == 0`) and window fills `MONITORINFO.rcMonitor`.
-   - Press `Escape` -> returns cleanly to maximized state with `IsZoomed(hwnd) != 0` and restored `FRAMELESS_WINDOW_STYLE_MASK`.
-5. **Multi-Monitor DPI (`WM_DPICHANGED`)**:
-   - If >= 2 monitors exist (or via simulated `WM_DPICHANGED` with `96 -> 144 DPI`), verify `GetDpiForWindow(hwnd)` scales client layout cleanly and titlebar hit-test DIP coordinates remain accurate.
+   - Maximize button rect -> `HTMAXBUTTON` (`9`).
+   - Minimize/Close/Titlebar controls -> `HTCLIENT` (`1`) taking precedence over 8-DIP borders.
+   - Titlebar drag strip -> `HTCAPTION` (`2`).
+   - Unexcluded 8-DIP corners/edges -> `HTTOPLEFT`..`HTBOTTOMRIGHT`.
+   - Double-click caption toggles maximize; drag-from-maximize restores windowed bounds proportionally under cursor X clamped to monitor work area.
+4. **Fullscreen <-> Maximized <-> Windowed <-> Mini Player State Machine**:
+   - Entering fullscreen (`F`) strips `WS_CAPTION`, sizes to `(monitor.left, monitor.top, monitor.width, monitor.height - 1)` so DXGI stays on DWM `Composed: Flip` (preventing Optimus 144 Hz corner pulsing), and calls `ITaskbarList2::MarkFullscreenWindow(hwnd, true)` to hide the taskbar.
+   - Exiting fullscreen (`Escape` / `F`) returns cleanly to prior maximized or windowed state with restored `FRAMELESS_WINDOW_STYLE_MASK`.
+   - Toggling Mini Player (`Alt+P`) enters floating always-on-top PiP (`480x270` default, `300x170` min); `Escape` or `Alt+P` exits back to prior state; `F` transitions directly from Mini Player to fullscreen.
+5. **Multi-Monitor DPI (`WM_DPICHANGED`) & GPU Recovery**:
+   - Verified by `live_mixed_dpi_wm_dpichanged_updates_winit_scale_factor`, `live_dx_bridge_recreate_recovery_and_fast_resize`, and `live_wgpu_warp_software_fallback_initializes_render_graph`.
 
 ---
 
 ## 3. Windows UI Automation (`IUIAutomation` over `accesskit_winit`)
 
-Using `windows::Win32::UI::Accessibility::IUIAutomation` (`CUIAutomation`):
+Using `windows::Win32::UI::Accessibility::IUIAutomation` (`qa/src/uia_runner.rs`):
 
 1. **Root & Tree Discovery**:
    - Locate `Hybrid Player` top-level `IUIAutomationElement` by `PID` (`UIA_ProcessIdPropertyId`).
    - Verify non-empty `ControlType` + `Name` nodes for:
-     - Welcome Screen (`Open File`, `Open Folder`, `Open URL`, Effect pills: `Dither Waves`, `Particles`, `Faulty Terminal`, `Grid Motion`, Quality selector).
-     - Titlebar (`Minimize`, `Maximize`/`Restore`, `Close`, Pin/Settings/Playlist buttons).
-     - Playback controls (`Play/Pause`, `Previous`, `Next`, `Seek` slider with `RangeValuePattern`, `Volume` slider, `Subtitle` & `Audio` track popovers, `Equalizer`, `Fullscreen`).
-2. **Keyboard Focus & Modal Traversal**:
-   - Open Settings modal (`Ctrl+,`), Shortcuts modal (`Ctrl+K`), Open URL modal (`Ctrl+U`), Help/Shortcuts sheet (`?`), Confirm modal, Chapter/Clip modal, and verify `IUIAutomation::GetFocusedElement` stays trapped inside the active modal and returns to the trigger button on `Escape`.
+     - Welcome Screen (`Open File`, `Open Link`, and up to 5 recent file entries when history is non-empty).
+     - Titlebar (`Minimize`, `Maximize`, `Close`; or `Mini Player Titlebar` with `Minimize`, `Exit Mini Player`, `Close` in PiP mode).
+     - Playback Controls (`Seek Progress` slider, `Previous Track`, `Play`/`Pause`, `Next Track`, `Mute`, `Volume` slider, `Welcome Effects`, `Playback Speed`, `Equalizer`, `Audio Track`, `Subtitles`, `Playlist`, `Repeat`, `Shuffle`, `A-B Loop`, `Lock Controls`, `Video Quality`, `Settings`, `Mini Player`, `Fullscreen`; or `Mini Player Controls` in PiP mode).
+2. **Keyboard Focus & Modal Inertness (7 Modals + Popovers)**:
+   - Verify modal inertness (`root.children == [A11Y_MODAL_ID]`) across all 7 modals: `Equalizer`, `Speed`, `Subtitles`, `Audio`, `Settings`, `NetworkStream`, and `BgSettings` (plus `#bgAccordionPopover`).
 3. **Live Regions & OSD Accessibility**:
-   - Trigger Volume change / Speed change / Screenshot -> verify OSD status element emits UIA `LiveRegionChanged` / updated `Name` text (e.g., `"Volume 85%"`, `"Speed 1.25x"`).
+   - Trigger Volume / Speed / Screenshot -> verify `A11Y_LIVE_OSD_ID` (`Live::Polite`) updates its accessible label.
 
 ---
 
-## 4. Real `SendInput` Interaction Suite (Ported from `full-feature-smoke.spec.js`, `custom-shortcuts.spec.js`, `lock-and-autohide.spec.js`, `burst-screenshot.spec.js`)
+## 4. Real `SendInput` & Interactive Smoke Checks
 
-After focusing the `Hybrid Player` HWND (`SetForegroundWindow`), synthesize real OS hardware events via Win32 `SendInput`:
-
-1. **Media Launch & Playback Controls**:
-   - Pass `hybrid-player/test-sample.mp4` on CLI -> verify `libmpv` playback starts (non-zero frame timestamp progression + non-black DX12 video surface).
-   - `Space` toggles Play/Pause; `ArrowRight`/`ArrowLeft` seeks; `[` / `]` adjusts speed; `M` toggles mute; Mouse Wheel up/down changes volume by exact `±5%`.
-2. **Lock Mode, Idle Cursor (`2000ms`), and Chrome Auto-Hide (`2500ms`)**:
-   - While playing with pointer idle > `2100ms`, verify cursor hidden state and after `2600ms` verify chrome enters auto-hidden state; keep pointer over toolbar or open a modal/dropdown and assert chrome does NOT auto-hide.
-   - Toggle UI Lock (`L`) -> verify shortcuts except unlock remain ignored (`shortcut_lock` guard).
-3. **Screenshots, Burst Hold (`S`), and Carousel Undo (`Ctrl+D` / `Ctrl+Z` / `Escape`)**:
-   - Tap `S` -> single screenshot saved into resolved subfolder (`auto_organize_screenshots = true`).
-   - Hold `S` (`KEYEVENTF_KEYDOWN` -> sleep `800ms` -> `KEYEVENTF_KEYUP`) -> burst shots saved (`<20` flattened vs `>=20` subfolder).
-   - Press `Ctrl+D` / `Ctrl+Z` -> screenshot deleted to Windows Recycle Bin (`trash_file` / `SHFileOperationW` `FOF_ALLOWUNDO`), not permanently unlinked.
-   - Verify `Escape` priority order: dismiss Screenshot Carousel -> close active Modal -> exit Fullscreen.
-4. **Custom Shortcuts & Mouse Screenshot Button**:
-   - Open Shortcuts modal, rebind a shortcut cleanly (displacement check), verify `screenshotMouseButton` default `3` (`XButton1`) / `4` (`XButton2`) / `1` (`Left`) behavior.
-5. **Drag-and-Drop Routing**:
-   - Send `WM_DROPFILES` with `.mp4` -> replaces/appends media queue; with `.srt` -> loads external subtitle track without resetting video playback.
+1. **CLI & Single-Instance Forwarding**:
+   - `hybrid-app.exe --help` and `--version` exit `0` immediately; unknown flags or unsupported `--file` inputs exit `2` with an error message.
+   - Launching instance #2 with a media file forwards over the single-instance named pipe and exits `0`; setting `HYBRID_PERF_PROBE=<log-path>` isolates mutex/pipe names for side-by-side diagnostics.
+2. **Playback, Lock Mode, Idle Cursor (`2000ms`), and Chrome Auto-Hide (`2500ms`)**:
+   - `Space`/`K` play/pause, arrows seek/volume, `[`/`]` speed, `M` mute, `Alt+P` Mini Player, `F` fullscreen.
+   - Idle playback hides cursor after `2000ms` and chrome after `2500ms` unless hovered or blocked by a modal/dropdown.
+   - UI Lock gates shortcuts except allowed lock-safe actions (`Ctrl+U` unlock, screenshot actions).
+3. **Screenshots, Burst Hold (`S`), Carousel (`Ctrl+D` / `Ctrl+Z`), and Clip Recording (`Ctrl+S`)**:
+   - Tap `S` for single capture, hold `S` (`>= 200ms`) for burst, `Shift+S` for PNG, `D`/`Z` for Recycle Bin trash/restore, `Ctrl+D`/`Ctrl+Z` for carousels.
+   - `Ctrl+S` starts/stops FFmpeg lossless clip export; quitting during an in-flight clip save cancels FFmpeg cleanly and removes any temporary `.part` file without leaving partial output.
+4. **YouTube Sign-In (External Companion Auth + WebView2 Fallback)**:
+   - Prefers external Chrome/Edge CDP sign-in paired with the native Win32 companion status window (`500x405` DIPs), with automatic fallback to embedded WebView2 (`crates/media-services/src/youtube_webview2.rs`) when no external browser is available.
 
 ---
 
-## 5. OS Integration, Single-Instance, Companion Auth & Packaged Smoke
+## 5. Installer & File Association Smoke (NSIS)
 
-1. **Single-Instance Mutex + Named Pipe Forwarding**:
-   - Launch instance #1; launch instance #2 with `test-audio.mp3` CLI argument -> assert instance #2 exits with code `0` within `< 1500ms` and instance #1 receives & loads `test-audio.mp3` over the single-instance named pipe.
-2. **AUMID, SMTC & Temp Cleanup**:
-   - Verify `GetCurrentProcessExplicitAppUserModelID` == `"com.hybridplayer.app"`, HKCU `Software\Classes\AppUserModelId\com.hybridplayer.app` exists, and stale PID temp files are cleaned on clean exit while live PID temp files remain untouched.
-3. **Native Pure-Rust Companion Auth Window (`500x405`)**:
-   - Trigger YouTube Option A sign-in flow -> verify native Win32 child/owned window (`"Sign in to YouTube"`, `500x405` DIPs, zero WebView2/Chromium renderer processes spawned for the status dialog) renders and Cancel/Finish buttons respond cleanly.
-4. **Installer & File Association Smoke (NSIS Sandbox / VM)**:
-   - Run `powershell -ExecutionPolicy Bypass -File packaging/stage-and-verify.ps1 -Stage`.
-   - Install NSIS package silently (`/S /D=C:\Temp\HybridPlayerInstallTest`) -> verify:
-     - `C:\Temp\HybridPlayerInstallTest\Hybrid Player.exe`, `resources\mpv\libmpv-2.dll`, `d3dcompiler_43.dll`, `yt-dlp.exe`, `resources\ffmpeg\ffmpeg.exe`, `resources\assets\fonts\*`, `resources\assets\icons\*` all present.
-     - Desktop & Start Menu `.lnk` shortcuts created.
-     - Registry `Software\Classes\HybridPlayer.<ext>` + `.OpenWithProgids` + `Software\HybridPlayer\Capabilities\FileAssociations` populated for all 10 extensions (`mp4, mkv, webm, avi, mov, mp3, flac, wav, ogg, m4a`).
-   - Launch installed `Hybrid Player.exe` -> verify `Welcome` + `libmpv` + DX12 ready -> close cleanly -> run `uninstall.exe /S` -> verify registry keys & shortcuts removed cleanly.
+1. Run `powershell -ExecutionPolicy Bypass -File packaging/stage-and-verify.ps1 -Stage`.
+2. Install NSIS package silently (`/S /D=C:\Temp\HybridPlayerInstallTest`) and verify:
+   - `Hybrid Player.exe` (with embedded `assets/icons/icon.ico` and version info), `resources\mpv\libmpv-2.dll`, `d3dcompiler_43.dll`, `yt-dlp.exe`, `resources\ffmpeg\ffmpeg.exe`, `resources\assets\fonts\*`, `resources\assets\icons\*`.
+   - Desktop & Start Menu `.lnk` shortcuts and HKCU `Software\Classes\AppUserModelId\com.hybridplayer.app`.
+   - File associations for all 10 extensions (`mp4, mkv, webm, avi, mov, mp3, flac, wav, ogg, m4a`).
+3. Launch installed `Hybrid Player.exe`, verify Welcome + DX12 + `libmpv` startup, close cleanly, run `uninstall.exe /S`, and confirm cleanup.
 
 ---
 
 ## 6. Headless Visual Regression Against `.rust-migration/golden/`
 
-1. Run `Hybrid Player.exe --headless-snapshot --snapshot-dir target/e2e-snapshots` across all 5 breakpoints (`1920x1080`, `1440x900`, `1280x720`, `720x540`, `540x400`), Light/Dark/OLED themes, Chameleon Glass skins (`none`, `dither`, `faulty`, `particles`, `gridmotion`), Welcome Screen effects, Settings 6 tabs, Playlist panel, Equalizer modal, and OSD overlays.
-2. Compare against `.rust-migration/golden/` PNGs via perceptual/pixel diff threshold (`<= 1.5%` structural delta, ignoring anti-aliased subpixel font edges & animated effect phase when seeded deterministically).
+1. Single capture syntax:
+   ```powershell
+   .\target\debug\hybrid-app.exe --headless-snapshot out.png --width 1280 --height 720 --theme dark --welcome-bg dither
+   ```
+2. Full 27-golden comparison suite:
+   ```powershell
+   cargo build -p hybrid-app
+   cargo test --manifest-path qa/Cargo.toml --test qa_harness_tests live_headless_snapshot_golden_suite -- --ignored --nocapture
+   ```
+3. Evaluates MAE, RMSE, 8x8 luminance SSIM, outlier ratio, and positive pixel checks (`verify_intentional_audit_fixes`) for all approved deviation regions documented in `.rust-migration/APPROVED_DEVIATIONS.md`.

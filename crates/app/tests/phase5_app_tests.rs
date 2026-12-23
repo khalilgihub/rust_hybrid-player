@@ -860,7 +860,7 @@ fn headless_snapshot_renders_welcome_modal_and_overlay_pngs() {
 }
 
 #[test]
-fn complete_key_code_mapping_covers_all_52_shortcut_catalog_keys() {
+fn complete_key_code_mapping_covers_all_53_shortcut_catalog_keys() {
     use hybrid_app::renderer::map_key_code;
     use winit::keyboard::KeyCode;
 
@@ -870,6 +870,7 @@ fn complete_key_code_mapping_covers_all_52_shortcut_catalog_keys() {
     assert_eq!(map_key_code(KeyCode::KeyH), "KeyH");
     assert_eq!(map_key_code(KeyCode::KeyJ), "KeyJ");
     assert_eq!(map_key_code(KeyCode::KeyO), "KeyO");
+    assert_eq!(map_key_code(KeyCode::KeyP), "KeyP");
     assert_eq!(map_key_code(KeyCode::KeyQ), "KeyQ");
     assert_eq!(map_key_code(KeyCode::KeyV), "KeyV");
     assert_eq!(map_key_code(KeyCode::KeyW), "KeyW");
@@ -1192,11 +1193,11 @@ fn playlist_animation_slides_overlays_smoothly_and_bg_swatch_matches_css() {
         .rect
         .x;
     let closed_ab_x = closed_frame
-        .solid_rects
+        .glass_panels
         .iter()
         .find(|q| q.id == "ab-loop-indicator")
         .unwrap()
-        .rect
+        .glass
         .x;
 
     ui.playlist.open = true;
@@ -1210,11 +1211,11 @@ fn playlist_animation_slides_overlays_smoothly_and_bg_swatch_matches_css() {
         .rect
         .x;
     let mid_ab_x = mid_frame
-        .solid_rects
+        .glass_panels
         .iter()
         .find(|q| q.id == "ab-loop-indicator")
         .unwrap()
-        .rect
+        .glass
         .x;
 
     ui.anim.playlist_t = 1.0;
@@ -1227,11 +1228,11 @@ fn playlist_animation_slides_overlays_smoothly_and_bg_swatch_matches_css() {
         .rect
         .x;
     let open_ab_x = open_frame
-        .solid_rects
+        .glass_panels
         .iter()
         .find(|q| q.id == "ab-loop-indicator")
         .unwrap()
-        .rect
+        .glass
         .x;
 
     assert!(mid_vol_x < closed_vol_x && mid_vol_x > open_vol_x);
@@ -2176,11 +2177,14 @@ fn forensic_audit_media_bridge_resilience_and_parity_regressions() {
     // and startup_diagnostics exposes structured telemetry.
     bridge.ui.begin_clip_stop_save(42);
     bridge.ui.clip_stop_elapsed_secs = 0.35;
-    bridge.handle_async_msg(BridgeAsyncMsg::ClipFinished(Ok(ClipResult {
-        output_path: dir.join("clip.mp4"),
-        start_time: 10.0,
-        duration: 4.2,
-    })));
+    bridge.handle_async_msg(BridgeAsyncMsg::ClipFinished {
+        export_id: 0,
+        result: Ok(ClipResult {
+            output_path: dir.join("clip.mp4"),
+            start_time: 10.0,
+            duration: 4.2,
+        }),
+    });
     assert!((bridge.ui.clip_stop_elapsed_secs - 0.35).abs() < 1e-4);
     assert_eq!(
         bridge.startup_diagnostics()["mpvReady"],
@@ -2638,4 +2642,327 @@ fn screenshot_delete_restore_do_not_wake_hidden_chrome() {
         !input.tick(t_hidden, &playing_ctx).2,
         "ArrowRight should still wake chrome"
     );
+}
+
+#[test]
+fn mini_player_allows_screenshot_delete_and_restore_carousels() {
+    use hybrid_app::media_bridge::SessionScreenshot;
+
+    let rt = std::sync::Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let dir = temp_test_dir("mini-player-screenshots");
+    let mut bridge = MediaBridge::new(dir.clone(), rt);
+    let shot = dir.join("mini_shot.png");
+    std::fs::write(&shot, b"png").unwrap();
+
+    bridge.ui.mini_player = true;
+    bridge.ui.welcome_active = false;
+    bridge.single_screenshot_stack.push(shot.clone());
+    bridge.session_screenshots.push(SessionScreenshot {
+        file_path: shot.clone(),
+        file_name: "mini_shot.png".into(),
+        timestamp_ms: 1,
+    });
+
+    bridge.execute_shortcut_action("toggle-screenshot-carousel");
+    assert_eq!(bridge.ui.carousel_mode, CarouselMode::DeleteCarousel);
+    bridge.confirm_carousel_action();
+    assert_eq!(bridge.deleted_screenshot_stack.len(), 1);
+    assert!(bridge.session_screenshots.is_empty());
+
+    bridge.execute_shortcut_action("toggle-restore-carousel");
+    assert_eq!(bridge.ui.carousel_mode, CarouselMode::RestoreCarousel);
+    bridge.confirm_carousel_action();
+    assert!(bridge.deleted_screenshot_stack.is_empty());
+    assert_eq!(bridge.session_screenshots.len(), 1);
+    assert!(shot.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_handles_help_version_unknown_flags_file_validation_and_focus() {
+    use hybrid_app::cli::{
+        resolve_single_instance_names, SINGLE_INSTANCE_MUTEX_NAME, SINGLE_INSTANCE_PIPE_NAME,
+    };
+
+    let help = AppCliArgs::parse_from_iter(["--help"]).expect("parse --help");
+    assert!(help.show_help);
+    let usage = AppCliArgs::usage_text();
+    assert!(usage.contains("--app-data-dir"));
+    assert!(usage.contains("--file"));
+    assert!(usage.contains("--headless-snapshot"));
+    assert!(usage.contains("HYBRID_PERF_PROBE"));
+
+    let short_help = AppCliArgs::parse_from_iter(["-h"]).expect("parse -h");
+    assert!(short_help.show_help);
+
+    let ver = AppCliArgs::parse_from_iter(["--version"]).expect("parse --version");
+    assert!(ver.show_version);
+    assert!(AppCliArgs::version_text().contains(env!("CARGO_PKG_VERSION")));
+
+    let short_ver = AppCliArgs::parse_from_iter(["-V"]).expect("parse -V");
+    assert!(short_ver.show_version);
+
+    // Unknown flags (including removed dead `--focus-only`) must fail explicitly
+    assert!(AppCliArgs::parse_from_iter(["--does-not-exist"]).is_err());
+    assert!(AppCliArgs::parse_from_iter(["--focus-only"]).is_err());
+    assert!(AppCliArgs::parse_from_iter(["-z"]).is_err());
+
+    // Unsupported/missing --file input must fail instead of silently dropping
+    assert!(AppCliArgs::parse_from_iter(["--file", "not-a-supported-file.xyz"]).is_err());
+
+    // Headless snapshot sub-flags without `--headless-snapshot <PNG>` must fail explicitly
+    assert!(AppCliArgs::parse_from_iter(["--theme", "dark"]).is_err());
+    assert!(AppCliArgs::parse_from_iter(["--width", "1280"]).is_err());
+
+    // --focus sets focus_only and forces forward_payload to ["--focus"]
+    let focus_args =
+        AppCliArgs::parse_from_iter(["--focus", "https://youtu.be/dQw4w9WgXcQ"]).expect("focus");
+    assert!(focus_args.focus_only);
+    assert_eq!(focus_args.forward_payload(), vec!["--focus"]);
+
+    // `--` end-of-options passes media filenames starting with `-` cleanly
+    let dash_media =
+        AppCliArgs::parse_from_iter(["--", "-dash-prefixed-video.mp4"]).expect("dash media");
+    assert_eq!(dash_media.media_inputs, vec!["-dash-prefixed-video.mp4"]);
+
+    // Perf-probe single-instance isolation names
+    assert_eq!(
+        resolve_single_instance_names(false),
+        (SINGLE_INSTANCE_MUTEX_NAME, SINGLE_INSTANCE_PIPE_NAME)
+    );
+    let (probe_mutex, probe_pipe) = resolve_single_instance_names(true);
+    assert_ne!(probe_mutex, SINGLE_INSTANCE_MUTEX_NAME);
+    assert_ne!(probe_pipe, SINGLE_INSTANCE_PIPE_NAME);
+}
+
+#[test]
+fn rebound_exit_fullscreen_shortcut_exits_mini_player() {
+    let mut custom = BTreeMap::new();
+    custom.insert("exit-fullscreen".to_string(), "KeyQ".to_string());
+    let mut input = InputController::new(custom, 3);
+    let mini_ctx = InputContext {
+        has_active_media: true,
+        is_playing: true,
+        mini_player: true,
+        ..Default::default()
+    };
+
+    let actions = input.on_key_down(
+        Instant::now(),
+        "KeyQ",
+        1,
+        KeyModifiers::default(),
+        false,
+        &mini_ctx,
+    );
+    assert_eq!(
+        actions,
+        vec![InputAction::ExitMiniPlayer],
+        "rebound exit-fullscreen shortcut must exit mini-player"
+    );
+}
+
+#[test]
+fn mini_player_accesskit_actions_seek_and_toggle_subtitles_dropdown() {
+    use accesskit::{Action, ActionRequest, TreeId};
+    use hybrid_app::renderer::dispatch_accesskit_request;
+    use hybrid_ui::state::DropdownKind;
+    use hybrid_ui::HybridUi;
+
+    let dir = temp_test_dir("mini_a11y_dispatch");
+    let rt = Arc::new(Runtime::new().unwrap());
+    let mut bridge = MediaBridge::new(dir.clone(), rt);
+    let mut input = InputController::new(BTreeMap::new(), 3);
+    let ui = HybridUi::new();
+
+    bridge.ui.viewport_w = 480.0;
+    bridge.ui.viewport_h = 270.0;
+    bridge.ui.welcome_active = false;
+    bridge.ui.mini_player = true;
+    bridge.ui.duration_secs = 120.0;
+    bridge.ui.current_secs = 30.0;
+    bridge.ui.seek_step_secs = 5;
+
+    let frame = ui.build_frame(&bridge.ui);
+
+    // 1. AccessKit Click on "Forward 5s" dispatches seek_relative(+5) -> skip indicator forward +5s
+    let fwd_id = frame
+        .a11y_tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("Forward 5s"))
+        .map(|(id, _)| *id)
+        .expect("Forward 5s AccessKit node missing");
+    assert!(dispatch_accesskit_request(
+        &mut bridge,
+        &mut input,
+        &frame,
+        &ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: fwd_id,
+            data: None,
+        }
+    ));
+    assert!(bridge.ui.skip_indicator.visible);
+    assert!(bridge.ui.skip_indicator.forward);
+    assert_eq!(bridge.ui.skip_indicator.accumulated_secs, 5);
+
+    // 2. AccessKit Click on "Rewind 5s" dispatches seek_relative(-5) -> skip indicator backward 5s
+    let rew_id = frame
+        .a11y_tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("Rewind 5s"))
+        .map(|(id, _)| *id)
+        .expect("Rewind 5s AccessKit node missing");
+    assert!(dispatch_accesskit_request(
+        &mut bridge,
+        &mut input,
+        &frame,
+        &ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: rew_id,
+            data: None,
+        }
+    ));
+    assert!(bridge.ui.skip_indicator.visible);
+    assert!(!bridge.ui.skip_indicator.forward);
+    assert_eq!(bridge.ui.skip_indicator.accumulated_secs, 5);
+
+    // 3. AccessKit Click on "Subtitles" in mini-player opens MiniPlayerSubtitles dropdown (not full modal)
+    let sub_id = frame
+        .a11y_tree
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("Subtitles"))
+        .map(|(id, _)| *id)
+        .expect("Subtitles AccessKit node missing");
+    assert!(dispatch_accesskit_request(
+        &mut bridge,
+        &mut input,
+        &frame,
+        &ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: sub_id,
+            data: None,
+        }
+    ));
+    assert_eq!(
+        bridge.ui.active_dropdown,
+        Some(DropdownKind::MiniPlayerSubtitles),
+        "Mini Player Subtitles AccessKit click must open MiniPlayerSubtitles dropdown"
+    );
+    assert!(
+        bridge.ui.active_modal.is_none(),
+        "Mini Player Subtitles AccessKit click must not open full Subtitles modal"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mini_player_accesskit_dpr_scaling_and_dispatch_across_viewports_themes_and_dprs() {
+    use accesskit::{Action, ActionRequest, TreeId};
+    use hybrid_app::renderer::{dispatch_accesskit_request, scale_a11y_tree_for_window};
+    use hybrid_shaders::ThemeMode;
+    use hybrid_ui::state::DropdownKind;
+    use hybrid_ui::HybridUi;
+
+    let dir = temp_test_dir("mini_a11y_dpr_matrix");
+    let rt = Arc::new(Runtime::new().unwrap());
+    let ui = HybridUi::new();
+    let viewports = [(300.0_f32, 170.0_f32), (480.0, 270.0), (960.0, 540.0)];
+    let themes = [ThemeMode::Dark, ThemeMode::Oled, ThemeMode::Light];
+    let dprs = [1.0_f64, 1.25, 1.5, 2.0];
+
+    let mut bridge = MediaBridge::new(dir.clone(), rt);
+    let mut input = InputController::new(BTreeMap::new(), 3);
+
+    for (vw, vh) in viewports {
+        for theme in themes {
+            for dpr in dprs {
+                let ctx = format!("viewport={vw}x{vh}, theme={theme:?}, dpr={dpr}");
+                bridge.ui.viewport_w = vw;
+                bridge.ui.viewport_h = vh;
+                bridge.ui.dpr = dpr as f32;
+                bridge.ui.theme = theme;
+                bridge.ui.welcome_active = false;
+                bridge.ui.mini_player = true;
+                bridge.ui.duration_secs = 120.0;
+                bridge.ui.current_secs = 30.0;
+                bridge.ui.seek_step_secs = 5;
+                bridge.ui.active_dropdown = None;
+                bridge.ui.active_modal = None;
+
+                let frame = ui.build_frame(&bridge.ui);
+                let scaled = scale_a11y_tree_for_window(&frame.a11y_tree, dpr);
+                assert_eq!(scaled.nodes.len(), frame.a11y_tree.nodes.len());
+
+                let max_phys_w = (vw as f64) * dpr + 0.05;
+                let max_phys_h = (vh as f64) * dpr + 0.05;
+                for ((orig_id, orig_node), (scaled_id, scaled_node)) in
+                    frame.a11y_tree.nodes.iter().zip(scaled.nodes.iter())
+                {
+                    assert_eq!(orig_id, scaled_id);
+                    if let Some(ob) = orig_node.bounds() {
+                        let sb = scaled_node
+                            .bounds()
+                            .unwrap_or_else(|| panic!("scaled node missing bounds ({ctx})"));
+                        assert!(
+                            (sb.x0 - ob.x0 * dpr).abs() < 1e-4
+                                && (sb.y0 - ob.y0 * dpr).abs() < 1e-4
+                                && (sb.x1 - ob.x1 * dpr).abs() < 1e-4
+                                && (sb.y1 - ob.y1 * dpr).abs() < 1e-4,
+                            "scaled bounds mismatch: orig={ob:?}, scaled={sb:?} ({ctx})"
+                        );
+                        assert!(
+                            sb.x0 >= -0.05
+                                && sb.y0 >= -0.05
+                                && sb.x1 <= max_phys_w
+                                && sb.y1 <= max_phys_h,
+                            "scaled physical bounds exceed viewport: {sb:?} ({ctx})"
+                        );
+                    }
+                }
+
+                // Dispatching Click on the AccessKit Subtitles node works identically across DPRs & viewports.
+                let sub_id = scaled
+                    .nodes
+                    .iter()
+                    .find(|(_, n)| n.label() == Some("Subtitles"))
+                    .map(|(id, _)| *id)
+                    .unwrap_or_else(|| panic!("missing Subtitles node ({ctx})"));
+                assert!(
+                    dispatch_accesskit_request(
+                        &mut bridge,
+                        &mut input,
+                        &frame,
+                        &ActionRequest {
+                            action: Action::Click,
+                            target_tree: TreeId::ROOT,
+                            target_node: sub_id,
+                            data: None,
+                        }
+                    ),
+                    "Subtitles Action::Click failed ({ctx})"
+                );
+                assert_eq!(
+                    bridge.ui.active_dropdown,
+                    Some(DropdownKind::MiniPlayerSubtitles),
+                    "Subtitles dropdown did not open ({ctx})"
+                );
+            }
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
 }

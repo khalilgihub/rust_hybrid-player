@@ -86,8 +86,9 @@ const WGL_CONTEXT_PROFILE_MASK_ARB: c_int = 0x9126;
 const WGL_CONTEXT_CORE_PROFILE_BIT_ARB: c_int = 0x00000001;
 const WGL_ACCESS_READ_WRITE_NV: u32 = 0x00000001;
 
-// TEMP playback-stall probes (remove after diagnosis). Enabled when HYBRID_PERF_PROBE
-// names an app perf log path; this writes to `<path>.dx`.
+/// Opt-in low-overhead DX12/WGL bridge stall and frame-timing diagnostics.
+///
+/// Enabled only when `HYBRID_PERF_PROBE` names an app perf log path; writes to `<path>.dx`.
 pub(crate) mod perf {
     use std::collections::VecDeque;
     use std::ffi::CStr;
@@ -321,7 +322,6 @@ pub(crate) mod perf {
     }
 
     pub fn last_callback_snapshot() -> (u64, u64) {
-        let count = CB_COUNT.load(Ordering::Relaxed);
         let mut mono = 0u64;
         let mut wall = 0u64;
         if let Ok(st) = cb_state().lock() {
@@ -646,8 +646,10 @@ pub(crate) mod perf {
         let process = unsafe { GetCurrentProcess() };
         let mut module = String::from("?");
         let mut offset = addr;
-        let mut mi = IMAGEHLP_MODULE64::default();
-        mi.SizeOfStruct = std::mem::size_of::<IMAGEHLP_MODULE64>() as u32;
+        let mut mi = IMAGEHLP_MODULE64 {
+            SizeOfStruct: std::mem::size_of::<IMAGEHLP_MODULE64>() as u32,
+            ..Default::default()
+        };
         unsafe {
             if SymGetModuleInfo64(process, addr, &mut mi).is_ok() {
                 let raw: Vec<u8> = mi
@@ -686,8 +688,10 @@ pub(crate) mod perf {
         }
         let mut line = String::new();
         unsafe {
-            let mut l = IMAGEHLP_LINE64::default();
-            l.SizeOfStruct = std::mem::size_of::<IMAGEHLP_LINE64>() as u32;
+            let mut l = IMAGEHLP_LINE64 {
+                SizeOfStruct: std::mem::size_of::<IMAGEHLP_LINE64>() as u32,
+                ..Default::default()
+            };
             let mut disp = 0u32;
             if SymGetLineFromAddr64(process, addr, &mut disp, &mut l).is_ok()
                 && !l.FileName.is_null()
@@ -711,8 +715,10 @@ pub(crate) mod perf {
         let self_tid = unsafe { GetCurrentThreadId() };
         unsafe {
             if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) {
-                let mut te = THREADENTRY32::default();
-                te.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+                let mut te = THREADENTRY32 {
+                    dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+                    ..Default::default()
+                };
                 if Thread32First(snap, &mut te).is_ok() {
                     loop {
                         if te.th32OwnerProcessID == pid && te.th32ThreadID != self_tid {
@@ -2726,9 +2732,6 @@ impl RenderThreadContext {
                 break;
             }
 
-            let mut update_wall_us = 0u64;
-            let mut update_us = 0u64;
-            let mut update_flags = 0u64;
             let mut slot_wait_us = 0u64;
             let mut info_wall_us = 0u64;
             let mut info_us = 0u64;
@@ -2811,10 +2814,10 @@ impl RenderThreadContext {
             }
 
             let update_started = Instant::now();
-            update_wall_us = perf::now_wall_us();
-            update_flags =
+            let update_wall_us = perf::now_wall_us();
+            let update_flags =
                 unsafe { (self.mpv_client.api().render_context_update)(self.mpv_gl_ctx) };
-            update_us = perf::elapsed_us(update_started);
+            let update_us = perf::elapsed_us(update_started);
             if (update_flags & MPV_RENDER_UPDATE_FRAME) != 0 {
                 pending_frame = true;
             }

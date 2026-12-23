@@ -466,7 +466,20 @@ fn live_winit_fullscreen_and_real_click_restore_roundtrip() {
                     "{} should be fullscreen: {s:?}",
                     s.label
                 );
-                assert_eq!(s.rect, s.monitor, "fullscreen rect must match monitor");
+                // `WindowSubclass::set_fullscreen` intentionally keeps the fullscreen window
+                // 1 px shorter than the monitor height so DXGI stays on DWM `Composed: Flip`
+                // (preventing Optimus corner pulsing on 144 Hz laptops).
+                let expected_h = (s.monitor.3 - s.monitor.1).saturating_sub(1).max(1);
+                let expected_rect = (
+                    s.monitor.0,
+                    s.monitor.1,
+                    s.monitor.2,
+                    s.monitor.1 + expected_h,
+                );
+                assert_eq!(
+                    s.rect, expected_rect,
+                    "fullscreen rect must match monitor with 1px DWM Composed: Flip height inset"
+                );
             }
             "settled_after_f_click_restore"
             | "settled_after_max_click_restore2"

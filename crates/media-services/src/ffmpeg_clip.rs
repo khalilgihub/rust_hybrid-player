@@ -28,6 +28,8 @@ pub enum ClipError {
     SpawnFailed(String),
     #[error("Clip export timed out")]
     Timeout,
+    #[error("Clip export cancelled")]
+    Cancelled,
     #[error("{0}")]
     FfmpegFailed(String),
 }
@@ -275,8 +277,11 @@ pub(crate) async fn run_command_with_job_timeout(
     let job = ProcessTreeJob::new();
     #[cfg(windows)]
     if let (Some(ref j), Some(raw)) = (&job, child.raw_handle()) {
-        unsafe {
-            let _ = j.assign_process(raw as windows_sys::Win32::Foundation::HANDLE);
+        let assigned = unsafe { j.assign_process(raw as windows_sys::Win32::Foundation::HANDLE) };
+        if !assigned {
+            eprintln!(
+                "[media-services] warning: AssignProcessToJobObject failed; falling back to direct child termination"
+            );
         }
     }
     let res = tokio::time::timeout(timeout_dur, child.wait_with_output()).await;
@@ -288,7 +293,68 @@ pub(crate) async fn run_command_with_job_timeout(
     res
 }
 
+struct TempClipGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempClipGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempClipGuard {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.path {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn create_temp_clip_output_path(final_output_path: &Path) -> PathBuf {
+    let parent = final_output_path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = final_output_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("clip");
+    let ext = final_output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    let pid = std::process::id();
+    let mut candidate = parent.join(format!(".{stem}.part-{pid}{ext}"));
+    let mut counter = 1u32;
+    while candidate.exists() {
+        counter += 1;
+        candidate = parent.join(format!(".{stem}.part-{pid}-{counter}{ext}"));
+    }
+    candidate
+}
+
 pub async fn clip_media_segment(request: ClipRequest) -> Result<ClipResult, ClipError> {
+    clip_media_segment_impl(request, None).await
+}
+
+/// Runs a lossless FFmpeg clip export that can be cancelled cleanly (terminating the FFmpeg
+/// process tree and removing any partial temporary output before returning `ClipError::Cancelled`).
+pub async fn clip_media_segment_cancellable(
+    request: ClipRequest,
+    cancel: tokio::sync::oneshot::Receiver<()>,
+) -> Result<ClipResult, ClipError> {
+    clip_media_segment_impl(request, Some(cancel)).await
+}
+
+async fn clip_media_segment_impl(
+    request: ClipRequest,
+    cancel: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> Result<ClipResult, ClipError> {
     let target_path =
         resolve_existing_local_file(&request.file_path).ok_or(ClipError::InvalidSource)?;
 
@@ -324,7 +390,9 @@ pub async fn clip_media_segment(request: ClipRequest) -> Result<ClipResult, Clip
         ))
     })?;
     let output_path = create_clip_output_path(&target_path, request.output_dir.as_deref());
-    let args = build_ffmpeg_clip_args(&target_path, &output_path, safe_start, safe_duration);
+    let temp_output_path = create_temp_clip_output_path(&output_path);
+    let mut temp_guard = TempClipGuard::new(temp_output_path.clone());
+    let args = build_ffmpeg_clip_args(&target_path, &temp_output_path, safe_start, safe_duration);
 
     let mut cmd = Command::new(&ffmpeg_binary);
     cmd.args(&args)
@@ -345,8 +413,11 @@ pub async fn clip_media_segment(request: ClipRequest) -> Result<ClipResult, Clip
     let job = ProcessTreeJob::new();
     #[cfg(windows)]
     if let (Some(ref j), Some(raw)) = (&job, child.raw_handle()) {
-        unsafe {
-            j.assign_process(raw as windows_sys::Win32::Foundation::HANDLE);
+        let assigned = unsafe { j.assign_process(raw as windows_sys::Win32::Foundation::HANDLE) };
+        if !assigned {
+            eprintln!(
+                "[ffmpeg-clip] warning: AssignProcessToJobObject failed; falling back to direct child termination"
+            );
         }
     }
 
@@ -371,38 +442,77 @@ pub async fn clip_media_segment(request: ClipRequest) -> Result<ClipResult, Clip
     });
 
     let timeout_dur = Duration::from_millis(request.timeout_ms.unwrap_or(CLIP_EXPORT_TIMEOUT_MS));
-    let wait_res = tokio::time::timeout(timeout_dur, child.wait()).await;
+    enum WaitOutcome {
+        Finished(std::io::Result<std::process::ExitStatus>),
+        TimedOut,
+        Cancelled,
+    }
+    let outcome = match cancel {
+        Some(cancel_rx) => {
+            tokio::select! {
+                _ = cancel_rx => WaitOutcome::Cancelled,
+                res = tokio::time::timeout(timeout_dur, child.wait()) => match res {
+                    Ok(status) => WaitOutcome::Finished(status),
+                    Err(_) => WaitOutcome::TimedOut,
+                }
+            }
+        }
+        None => match tokio::time::timeout(timeout_dur, child.wait()).await {
+            Ok(status) => WaitOutcome::Finished(status),
+            Err(_) => WaitOutcome::TimedOut,
+        },
+    };
 
-    match wait_res {
-        Err(_) => {
+    match outcome {
+        WaitOutcome::Cancelled => {
             if let Some(ref j) = job {
                 j.terminate_tree();
             }
             let _ = child.kill().await;
             let _ = child.wait().await;
-            let _ = fs::remove_file(&output_path);
+            stderr_task.abort();
+            drop(temp_guard);
+            Err(ClipError::Cancelled)
+        }
+        WaitOutcome::TimedOut => {
+            if let Some(ref j) = job {
+                j.terminate_tree();
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stderr_task.abort();
+            drop(temp_guard);
             Err(ClipError::Timeout)
         }
-        Ok(Err(e)) => {
-            let _ = fs::remove_file(&output_path);
+        WaitOutcome::Finished(Err(e)) => {
+            stderr_task.abort();
+            drop(temp_guard);
             Err(ClipError::FfmpegFailed(e.to_string()))
         }
-        Ok(Ok(status)) => {
+        WaitOutcome::Finished(Ok(status)) => {
             let stderr_msg = stderr_task.await.unwrap_or_default();
             if status.success() {
                 // FFmpeg can exit 0 while producing an empty/header-only file (for example a
                 // seek past EOF with `-c copy`). Treat that as a failure, not "Clip saved".
-                let valid = fs::metadata(&output_path)
+                let valid = fs::metadata(&temp_output_path)
                     .map(|meta| meta.is_file() && meta.len() > 0)
                     .unwrap_or(false);
                 if valid {
+                    if let Err(err) = fs::rename(&temp_output_path, &output_path) {
+                        drop(temp_guard);
+                        return Err(ClipError::FfmpegFailed(format!(
+                            "failed to finalize clip output {}: {err}",
+                            output_path.display()
+                        )));
+                    }
+                    temp_guard.disarm();
                     Ok(ClipResult {
                         output_path,
                         start_time: safe_start,
                         duration: safe_duration,
                     })
                 } else {
-                    let _ = fs::remove_file(&output_path);
+                    drop(temp_guard);
                     let msg = stderr_msg.trim();
                     let detail = if msg.is_empty() {
                         "ffmpeg produced an empty output file".to_string()
@@ -412,7 +522,7 @@ pub async fn clip_media_segment(request: ClipRequest) -> Result<ClipResult, Clip
                     Err(ClipError::FfmpegFailed(detail))
                 }
             } else {
-                let _ = fs::remove_file(&output_path);
+                drop(temp_guard);
                 let msg = stderr_msg.trim();
                 let detail = if msg.is_empty() {
                     format!("ffmpeg exited with code {:?}", status.code())

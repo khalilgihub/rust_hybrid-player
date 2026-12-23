@@ -473,6 +473,10 @@ pub struct GoldenCaptureEntry {
     pub inner_height: u32,
     pub theme: String,
     pub bg: String,
+    #[serde(default)]
+    pub recaptured_at: Option<String>,
+    #[serde(default)]
+    pub recapture_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -496,6 +500,8 @@ pub struct GoldenCaptureManifest {
     pub captures: Vec<GoldenCaptureEntry>,
     #[serde(default)]
     pub errors: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
     pub particles_diagnostics: Option<ParticlesDiagnostics>,
 }
 

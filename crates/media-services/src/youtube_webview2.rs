@@ -574,7 +574,11 @@ fn run_sign_in_window(
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = UpdateWindow(hwnd);
                 let _ = SetFocus(Some(hwnd));
-                SetTimer(Some(hwnd), POLL_TIMER_ID, EMBEDDED_COOKIE_POLL_MS, None);
+                if SetTimer(Some(hwnd), POLL_TIMER_ID, EMBEDDED_COOKIE_POLL_MS, None) == 0 {
+                    return Err(AuthError::WebView2(
+                        "failed to start embedded sign-in cookie polling timer".into(),
+                    ));
+                }
             }
             run_message_loop();
 
@@ -1051,7 +1055,7 @@ mod tests {
             session: false,
             expiration_date: Some(future),
         };
-        assert!(cookies_are_authenticated(&[login.clone()]));
+        assert!(cookies_are_authenticated(std::slice::from_ref(&login)));
 
         let mut initial_tokens = HashSet::new();
         initial_tokens.insert("LOGIN_INFO:new-token".to_string());
@@ -1061,7 +1065,7 @@ mod tests {
                     && !initial.contains(&format!("{}:{}", c.name, c.value))
             })
         };
-        assert!(!has_new(&[login.clone()], &initial_tokens));
+        assert!(!has_new(std::slice::from_ref(&login), &initial_tokens));
 
         let visitor = NetscapeCookie {
             name: "SOCS".into(),

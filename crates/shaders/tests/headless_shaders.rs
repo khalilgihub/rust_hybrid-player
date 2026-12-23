@@ -2028,3 +2028,107 @@ fn dual_kawase_blur_radii_increase_monotonically_from_blur4_to_blur32() {
         );
     });
 }
+
+#[test]
+fn sdf_glass_erfc_shadow_tapers_cleanly_without_muddy_halo() {
+    block_on(async {
+        let ctx = GpuContext::new_headless().await.expect("headless GPU");
+        let (w, h) = (256u32, 160u32);
+
+        // Pure white scene so shadow darkness is directly measurable as (255 - channel) / 255.
+        let white_rgba = vec![255u8; (w * h * 4) as usize];
+        let scene_tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("white-shadow-scene"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        ctx.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &scene_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &white_rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        let scene_view = scene_tex.create_view(&Default::default());
+
+        let mut graph = RenderGraph::new(
+            &ctx.device,
+            &ctx.queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            w,
+            h,
+            EffectInstanceConfig::default(),
+        )
+        .expect("graph");
+
+        let (target_tex, target_view) = create_target(&ctx.device, w, h);
+        let mut glass = GlassRect::new(68.0, 50.0, 120.0, 40.0, 20.0, ThemeMode::Dark);
+        glass.shadow_offset = [0.0, 0.0];
+        glass.shadow_blur = 16.0;
+        glass.shadow_spread = 0.0;
+        glass.shadow_color = [0.0, 0.0, 0.0, 0.50];
+
+        let mut enc = ctx.device.create_command_encoder(&Default::default());
+        graph.encode(
+            &ctx.device,
+            &ctx.queue,
+            &mut enc,
+            &target_view,
+            ClearContext::default(),
+            SceneSource::Video {
+                texture_view: &scene_view,
+                transform: VideoFrameTransform {
+                    video_width: w,
+                    video_height: h,
+                    fit_mode: VideoFitMode::Stretch,
+                    opacity: 1.0,
+                },
+            },
+            &[glass],
+            0.0,
+        );
+        ctx.queue.submit(Some(enc.finish()));
+        let pixels = ctx.readback_texture(&target_tex, w, h).expect("readback");
+
+        // At 1px outside the bottom edge (y = 91, x = 128), erfc(1 / (8*sqrt(2))) * 0.5 * 0.50 ≈ 0.22.
+        // At 1*sigma = 8px outside (y = 98, x = 128), erfc(1/sqrt(2)) * 0.5 * 0.50 ≈ 0.08 (old exp() gave ~0.30!).
+        // At 2*sigma = 16px outside (y = 106, x = 128), erfc(sqrt(2)) * 0.5 * 0.50 ≈ 0.01 (nearly white).
+        let near_edge_dark = 1.0 - (pixel_at(&pixels, w, 128, 91)[0] as f32 / 255.0);
+        let one_sigma_dark = 1.0 - (pixel_at(&pixels, w, 128, 98)[0] as f32 / 255.0);
+        let two_sigma_dark = 1.0 - (pixel_at(&pixels, w, 128, 106)[0] as f32 / 255.0);
+
+        assert!(
+            near_edge_dark > 0.14 && near_edge_dark < 0.29,
+            "near-edge shadow darkness should be ~0.22 (erfc 50% at border), got {near_edge_dark}"
+        );
+        assert!(
+            one_sigma_dark > 0.03 && one_sigma_dark < 0.14,
+            "1-sigma shadow darkness should taper to ~0.08 (not old 0.30 muddy halo), got {one_sigma_dark}"
+        );
+        assert!(
+            two_sigma_dark < 0.04,
+            "2-sigma shadow darkness should nearly vanish (<0.04), got {two_sigma_dark}"
+        );
+    });
+}

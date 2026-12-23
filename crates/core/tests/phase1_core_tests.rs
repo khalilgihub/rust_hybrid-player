@@ -253,7 +253,7 @@ fn equalizer_18_band_positional_syntax_and_zero_reset() {
 // ── Shortcuts ───────────────────────────────────────────────────────────────
 
 #[test]
-fn shortcuts_catalog_52_entries_6_categories_and_rebinding() {
+fn shortcuts_catalog_53_entries_6_categories_and_rebinding() {
     assert_eq!(SHORTCUT_CATALOG.len(), 53);
     assert_eq!(SHORTCUT_CATEGORIES.len(), 6);
     assert_eq!(VALID_SCREENSHOT_MOUSE_BUTTONS, [-1, 1, 3, 4]);
@@ -293,6 +293,109 @@ fn shortcuts_catalog_52_entries_6_categories_and_rebinding() {
     assert_eq!(normalize_combo("Shift+Equal"), "Shift+Equal");
     assert_eq!(format_combo_for_display("Shift+KeyF"), "Shift + F");
     assert_eq!(format_combo_compact("Ctrl+KeyO"), "Ctrl+O");
+}
+
+#[test]
+fn shortcuts_catalog_matches_tokens_and_metrics_doc() {
+    let doc_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates/core has crates parent")
+        .parent()
+        .expect("crates has workspace root parent")
+        .join(".rust-migration")
+        .join("tokens-and-metrics.md");
+    let content = fs::read_to_string(&doc_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", doc_path.display()));
+
+    let expected_count = SHORTCUT_CATALOG.len();
+    assert!(
+        content.contains(&format!(
+            "## 9. Keyboard Shortcuts (`SHORTCUT_CATALOG` — {expected_count} Actions)"
+        )),
+        "tokens-and-metrics.md Section 9 heading must reflect {expected_count} actions"
+    );
+    assert!(
+        content.contains(&format!(
+            "### 9.2 Complete {expected_count}-Entry `SHORTCUT_CATALOG` ({} Categories)",
+            SHORTCUT_CATEGORIES.len()
+        )),
+        "tokens-and-metrics.md Section 9.2 heading must reflect {expected_count} entries and {} categories",
+        SHORTCUT_CATEGORIES.len()
+    );
+
+    let section = content
+        .split("### 9.2 Complete ")
+        .nth(1)
+        .expect("Section 9.2 must exist in tokens-and-metrics.md");
+
+    let mut rows = Vec::new();
+    let mut in_table = false;
+    for line in section.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("|---") {
+            in_table = true;
+            continue;
+        }
+        if !in_table {
+            continue;
+        }
+        if !trimmed.starts_with('|') {
+            break;
+        }
+        let cols: Vec<&str> = trimmed
+            .trim_matches('|')
+            .split('|')
+            .map(str::trim)
+            .collect();
+        assert_eq!(
+            cols.len(),
+            6,
+            "unexpected column count in shortcut doc row: {trimmed}"
+        );
+        let idx: usize = cols[0]
+            .parse()
+            .unwrap_or_else(|e| panic!("invalid row index '{}': {e}", cols[0]));
+        let category = cols[1];
+        let id = cols[2].trim_matches('`');
+        let action = cols[3].trim_matches('`');
+        let label = cols[4];
+        let default_combo = if cols[5].contains("empty") {
+            ""
+        } else {
+            cols[5].trim_matches('`')
+        };
+        rows.push((idx, category, id, action, label, default_combo));
+    }
+
+    assert_eq!(
+        rows.len(),
+        SHORTCUT_CATALOG.len(),
+        "tokens-and-metrics.md shortcut table row count ({}) must equal SHORTCUT_CATALOG.len() ({})",
+        rows.len(),
+        SHORTCUT_CATALOG.len()
+    );
+
+    let mut seen_ids = std::collections::HashSet::new();
+    for (i, ((idx, category, id, action, label, default_combo), entry)) in
+        rows.into_iter().zip(SHORTCUT_CATALOG.iter()).enumerate()
+    {
+        assert_eq!(idx, i + 1, "shortcut table row numbers must be sequential");
+        assert!(
+            seen_ids.insert(id),
+            "duplicate shortcut id '{id}' in tokens-and-metrics.md"
+        );
+        assert_eq!(id, entry.id, "shortcut id mismatch at row {idx}");
+        assert_eq!(action, entry.action, "shortcut action mismatch for '{id}'");
+        assert_eq!(
+            category, entry.category,
+            "shortcut category mismatch for '{id}'"
+        );
+        assert_eq!(label, entry.label, "shortcut label mismatch for '{id}'");
+        assert_eq!(
+            default_combo, entry.default_combo,
+            "shortcut default_combo mismatch for '{id}'"
+        );
+    }
 }
 
 // ── Tracks & Playlist ───────────────────────────────────────────────────────

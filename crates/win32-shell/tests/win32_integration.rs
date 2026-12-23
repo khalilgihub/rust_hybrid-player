@@ -1159,3 +1159,93 @@ fn modal_dialog_paint_guard_prevents_winit_paint_spin_and_timer_starvation() {
         "dropping ModalDialogPaintGuard must trigger a fresh WM_PAINT"
     );
 }
+
+#[test]
+fn mini_player_roundtrip_fullscreen_exit_and_invalid_hwnd_rollback() {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TOPMOST};
+
+    let hwnd = create_test_hwnd("mini_player_roundtrip");
+    let subclass = WindowSubclass::install(hwnd, ThemeMode::Dark).expect("install subclass");
+
+    // 1. Enter mini-player -> sets is_mini_player and WS_EX_TOPMOST
+    assert!(subclass.set_mini_player(true).expect("enter mini"));
+    assert!(subclass.is_mini_player());
+    let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    assert_ne!(
+        ex_style & WS_EX_TOPMOST.0,
+        0,
+        "mini-player window must have WS_EX_TOPMOST"
+    );
+
+    // 2. Exit mini-player -> clears is_mini_player and WS_EX_TOPMOST
+    assert!(!subclass.set_mini_player(false).expect("exit mini"));
+    assert!(!subclass.is_mini_player());
+    let ex_style_after = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    assert_eq!(
+        ex_style_after & WS_EX_TOPMOST.0,
+        0,
+        "exiting mini-player must clear WS_EX_TOPMOST"
+    );
+
+    // 3. Mini-player -> exit_mini_player_to_fullscreen transitions cleanly to fullscreen
+    assert!(subclass.set_mini_player(true).expect("re-enter mini"));
+    assert!(subclass.is_mini_player());
+    subclass
+        .exit_mini_player_to_fullscreen()
+        .expect("mini to fullscreen");
+    assert!(!subclass.is_mini_player());
+    assert!(subclass.is_fullscreen());
+    subclass.set_fullscreen(false).expect("exit fullscreen");
+    assert!(!subclass.is_fullscreen());
+
+    // 4. Destroy HWND while NOT in mini-player -> set_mini_player(true) returns Err and rolls back
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+    let err = subclass
+        .set_mini_player(true)
+        .expect_err("set_mini_player on destroyed HWND must return Err");
+    assert!(
+        matches!(err, hybrid_win32_shell::Win32ShellError::Win32 { .. }),
+        "expected Win32 error, got {err:?}"
+    );
+    assert!(
+        !subclass.is_mini_player(),
+        "is_mini_player must roll back to false when SetWindowPos fails"
+    );
+
+    // 5. Destroy HWND while IN mini-player -> set_mini_player(false) and exit_mini_player_to_fullscreen()
+    //    must both return Err and keep is_mini_player == true, is_fullscreen == false
+    let hwnd2 = create_test_hwnd("mini_player_exit_rollback");
+    let subclass2 = WindowSubclass::install(hwnd2, ThemeMode::Dark).expect("install subclass2");
+    assert!(subclass2.set_mini_player(true).expect("enter mini2"));
+    unsafe {
+        let _ = DestroyWindow(hwnd2);
+    }
+    let exit_err = subclass2
+        .set_mini_player(false)
+        .expect_err("set_mini_player(false) on destroyed HWND must return Err");
+    assert!(matches!(
+        exit_err,
+        hybrid_win32_shell::Win32ShellError::Win32 { .. }
+    ));
+    assert!(
+        subclass2.is_mini_player(),
+        "is_mini_player must roll back to true when mini-exit SetWindowPos fails"
+    );
+    let fs_err = subclass2
+        .exit_mini_player_to_fullscreen()
+        .expect_err("exit_mini_player_to_fullscreen on destroyed HWND must return Err");
+    assert!(matches!(
+        fs_err,
+        hybrid_win32_shell::Win32ShellError::Win32 { .. }
+    ));
+    assert!(
+        subclass2.is_mini_player(),
+        "is_mini_player must stay true when mini-to-fullscreen SetWindowPos fails"
+    );
+    assert!(
+        !subclass2.is_fullscreen(),
+        "is_fullscreen must remain false when mini-to-fullscreen SetWindowPos fails"
+    );
+}

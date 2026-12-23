@@ -66,10 +66,12 @@ pub enum SvgId {
     CtrlMiniPlayerEnter,
     /// Mini-player topbar back-to-tab / exit Picture-in-Picture
     CtrlMiniPlayerExit,
-    /// Mini-player center rewind 10s
+    /// Mini-player center rewind (dynamic seek step overlay)
     MiniPlayerRewind10,
-    /// Mini-player center forward 10s
+    /// Mini-player center forward (dynamic seek step overlay)
     MiniPlayerForward10,
+    /// Mini-player screenshot camera icon
+    MiniPlayerScreenshot,
     /// #btnClosePlaylist
     PlaylistClose,
     /// #btnAddToPlaylist
@@ -144,6 +146,18 @@ pub enum SvgId {
     AuthSecurityShield,
     /// youtube-auth.js:908 step 1 completed check
     AuthStepDoneCheck,
+    /// Redesigned Info toast speed clock icon
+    ToastSpeedClock,
+    /// Redesigned Error toast circle-exclamation alert icon
+    ToastErrorAlert,
+    /// Redesigned Error/Warning toast triangle-exclamation icon
+    ToastWarningAlert,
+    /// Smooth rotating vector arc spinner for update download / clip save
+    ToastSpinnerArc,
+    /// Screenshot notice undo icon (`No screenshots to restore`)
+    NoticeUndo,
+    /// Screenshot notice camera-off icon (`No screenshots to delete`)
+    NoticeCameraOff,
 }
 
 impl SvgId {
@@ -259,7 +273,7 @@ impl SvgId {
                 r###"<svg width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="recording-icon-folder" id="recordingIconFolder" viewBox="0 0 24 24" aria-hidden="true"> <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path> </svg>"###
             }
             Self::UnlockPadlock => {
-                r###"<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"> <path d="M12 1a5 5 0 0 0-5 5v3H6a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-9a2 2 0 0 0-2-2h-7V6a3 3 0 1 1 6 0v1h2V6a5 5 0 0 0-5-5zm-6 10h12v9H6v-9z" /> </svg>"###
+                r###"<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>"###
             }
             Self::CtrlPrev => {
                 r###"<svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor"> <path d="M6 6h2v12H6zm3.5 6l8.5 6V6z" /> </svg>"###
@@ -385,7 +399,7 @@ impl SvgId {
                 r###"<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/></svg>"###
             }
             Self::ToastSuccessCheck => {
-                r###"<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="#22c55e" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>"###
+                r###"<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>"###
             }
             Self::TitlebarExitFullscreenMonitor => {
                 r###"<svg width="12" height="12" viewBox="0 0 12 12"> <rect x="1" y="1" width="10" height="7" rx="1" fill="none" stroke="currentColor" stroke-width="1.2" /> <line x1="6" y1="8" x2="6" y2="10.5" stroke="currentColor" stroke-width="1.2" /> <line x1="3.5" y1="10.5" x2="8.5" y2="10.5" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" /> </svg>"###
@@ -436,10 +450,31 @@ impl SvgId {
                 r###"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 9V6a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4"/><rect x="12" y="13" width="9" height="7" rx="1.5" fill="currentColor" stroke="none"/><path d="M11 12L6.5 7.5"/><polyline points="6.5 11 6.5 7.5 10 7.5"/></svg>"###
             }
             Self::MiniPlayerRewind10 => {
-                r###"<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a7 7 0 1 1-6.2 3.8"/><polyline points="8.5 5 12 2.5 12 7.5"/><path d="M9.6 15.2V10.6l-1.3.9" stroke-width="1.6"/><rect x="12.2" y="10.6" width="3.2" height="4.6" rx="1.6" stroke-width="1.6"/></svg>"###
+                r###"<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a7 7 0 1 1-6.2 3.8"/><polyline points="8.5 5 12 2.5 12 7.5"/></svg>"###
             }
             Self::MiniPlayerForward10 => {
-                r###"<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a7 7 0 1 0 6.2 3.8"/><polyline points="15.5 5 12 2.5 12 7.5"/><path d="M9.6 15.2V10.6l-1.3.9" stroke-width="1.6"/><rect x="12.2" y="10.6" width="3.2" height="4.6" rx="1.6" stroke-width="1.6"/></svg>"###
+                r###"<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a7 7 0 1 0 6.2 3.8"/><polyline points="15.5 5 12 2.5 12 7.5"/></svg>"###
+            }
+            Self::MiniPlayerScreenshot => {
+                r###"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>"###
+            }
+            Self::ToastSpeedClock => {
+                r###"<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>"###
+            }
+            Self::ToastErrorAlert => {
+                r###"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>"###
+            }
+            Self::ToastWarningAlert => {
+                r###"<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>"###
+            }
+            Self::ToastSpinnerArc => {
+                r###"<svg viewBox="0 0 24 24" width="14" height="14" fill="none"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-opacity="0.28" stroke-width="3"/><path d="M12 3A9 9 0 0 1 21 12" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg>"###
+            }
+            Self::NoticeUndo => {
+                r###"<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>"###
+            }
+            Self::NoticeCameraOff => {
+                r###"<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="1" y1="1" x2="23" y2="23"/><path d="M21 21H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h3m3-3h6l2 3h4a2 2 0 0 1 2 2v9.34m-7.72-2.06a4 4 0 1 1-5.56-5.56"/></svg>"###
             }
         }
     }

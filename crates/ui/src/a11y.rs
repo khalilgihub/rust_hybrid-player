@@ -510,8 +510,7 @@ pub fn build_accessibility_tree(
                     "Accent Color",
                     &HitTarget::SettingsAccentPicker,
                 );
-                for (id_str, _cat, label, combo) in state.filtered_shortcuts().into_iter().take(52)
-                {
+                for (id_str, _cat, label, combo) in state.filtered_shortcuts() {
                     let target = HitTarget::ShortcutRebind(id_str.to_string());
                     b.push_button(&mut modal_children, &format!("{label} ({combo})"), &target);
                 }
@@ -677,47 +676,29 @@ pub fn build_accessibility_tree(
         root_children.push(A11Y_MODAL_ID);
         focus = A11Y_MODAL_ID;
     } else {
-        // Titlebar landmark
-        let mut titlebar_children = Vec::new();
-        b.push_button(
-            &mut titlebar_children,
-            "Minimize",
-            &HitTarget::TitlebarMinimize,
-        );
-        b.push_button(
-            &mut titlebar_children,
-            "Maximize",
-            &HitTarget::TitlebarMaximize,
-        );
-        b.push_button(&mut titlebar_children, "Close", &HitTarget::TitlebarClose);
-        let mut tb = Node::new(Role::Region);
-        tb.set_label("Titlebar");
-        tb.set_children(titlebar_children);
-        b.nodes.push((A11Y_TITLEBAR_ID, tb));
-        root_children.push(A11Y_TITLEBAR_ID);
-
-        // Welcome screen landmark
-        if state.welcome_active {
-            let mut welcome_children = Vec::new();
-            b.push_button(&mut welcome_children, "Open File", &HitTarget::OpenFile);
-            b.push_button(&mut welcome_children, "Open Link", &HitTarget::OpenLink);
-            for (idx, file) in state.recent_files.iter().take(5).enumerate() {
-                let title = &file.name;
-                b.push_button(
-                    &mut welcome_children,
-                    &format!("Recent: {title}"),
-                    &HitTarget::RecentFile(idx),
-                );
+        if state.mini_player && !state.welcome_active {
+            // Mini Player titlebar landmark
+            let mut titlebar_children = Vec::new();
+            b.push_button(
+                &mut titlebar_children,
+                "Minimize",
+                &HitTarget::TitlebarMinimize,
+            );
+            b.push_button(
+                &mut titlebar_children,
+                "Exit Mini Player",
+                &HitTarget::MiniPlayerToggle,
+            );
+            b.push_button(&mut titlebar_children, "Close", &HitTarget::TitlebarClose);
+            if !titlebar_children.is_empty() {
+                let mut tb = Node::new(Role::Region);
+                tb.set_label("Mini Player Titlebar");
+                tb.set_children(titlebar_children);
+                b.nodes.push((A11Y_TITLEBAR_ID, tb));
+                root_children.push(A11Y_TITLEBAR_ID);
             }
-            let mut w = Node::new(Role::Region);
-            w.set_label("Welcome Screen");
-            w.set_children(welcome_children);
-            b.nodes.push((A11Y_WELCOME_ID, w));
-            root_children.push(A11Y_WELCOME_ID);
-        }
 
-        // Playback controls landmark (hidden #btnScreenshot intentionally omitted!)
-        {
+            // Mini Player playback controls landmark
             let mut ctrl_children = Vec::new();
             b.push_slider(
                 &mut ctrl_children,
@@ -727,95 +708,198 @@ pub fn build_accessibility_tree(
                 state.current_secs,
                 &HitTarget::ProgressSeek,
             );
-            b.push_button(&mut ctrl_children, "Previous Track", &HitTarget::PrevTrack);
+            b.push_button(
+                &mut ctrl_children,
+                &format!("Rewind {}s", state.seek_step_secs),
+                &HitTarget::MiniPlayerRewind10,
+            );
             b.push_toggle_button(
                 &mut ctrl_children,
                 if state.playing { "Pause" } else { "Play" },
                 state.playing,
                 &HitTarget::PlayPause,
             );
-            b.push_button(&mut ctrl_children, "Next Track", &HitTarget::NextTrack);
+            b.push_button(
+                &mut ctrl_children,
+                &format!("Forward {}s", state.seek_step_secs),
+                &HitTarget::MiniPlayerForward10,
+            );
+            b.push_button(
+                &mut ctrl_children,
+                "Take Screenshot",
+                &HitTarget::MiniPlayerScreenshot,
+            );
+            b.push_button(
+                &mut ctrl_children,
+                "Delete Latest Screenshot",
+                &HitTarget::MiniPlayerDeleteScreenshot,
+            );
+            b.push_button(
+                &mut ctrl_children,
+                "Restore Latest Screenshot",
+                &HitTarget::MiniPlayerRestoreScreenshot,
+            );
             b.push_toggle_button(
                 &mut ctrl_children,
                 "Mute",
                 state.muted,
                 &HitTarget::MuteToggle,
             );
-            b.push_slider(
-                &mut ctrl_children,
-                "Volume",
-                0.0,
-                if state.volume_boost_enabled {
-                    200.0
-                } else {
-                    100.0
-                },
-                state.volume_pct as f64,
-                &HitTarget::VolumeSlider,
-            );
-            b.push_button(
-                &mut ctrl_children,
-                "Welcome Effects",
-                &HitTarget::BgSettingsToggle,
-            );
-            b.push_button(
-                &mut ctrl_children,
-                "Playback Speed",
-                &HitTarget::SpeedButton,
-            );
-            b.push_button(&mut ctrl_children, "Equalizer", &HitTarget::EqualizerButton);
-            b.push_button(
-                &mut ctrl_children,
-                "Audio Track",
-                &HitTarget::AudioTrackButton,
-            );
             b.push_button(&mut ctrl_children, "Subtitles", &HitTarget::SubtitlesButton);
-            b.push_toggle_button(
-                &mut ctrl_children,
-                "Playlist",
-                state.playlist.open,
-                &HitTarget::PlaylistToggle,
-            );
-            b.push_toggle_button(
-                &mut ctrl_children,
-                "Repeat",
-                state.repeat != RepeatMode::None,
-                &HitTarget::RepeatToggle,
-            );
-            b.push_toggle_button(
-                &mut ctrl_children,
-                "Shuffle",
-                state.shuffle,
-                &HitTarget::ShuffleToggle,
-            );
-            b.push_button(&mut ctrl_children, "A-B Loop", &HitTarget::AbLoopToggle);
-            b.push_toggle_button(
-                &mut ctrl_children,
-                "Lock Controls",
-                state.locked,
-                &HitTarget::LockToggle,
+            if !ctrl_children.is_empty() {
+                let mut c = Node::new(Role::Region);
+                c.set_label("Mini Player Controls");
+                c.set_children(ctrl_children);
+                b.nodes.push((A11Y_CONTROLS_ID, c));
+                root_children.push(A11Y_CONTROLS_ID);
+            }
+        } else {
+            // Titlebar landmark
+            let mut titlebar_children = Vec::new();
+            b.push_button(
+                &mut titlebar_children,
+                "Minimize",
+                &HitTarget::TitlebarMinimize,
             );
             b.push_button(
-                &mut ctrl_children,
-                "Video Quality",
-                &HitTarget::YoutubeQualityButton,
+                &mut titlebar_children,
+                "Maximize",
+                &HitTarget::TitlebarMaximize,
             );
-            b.push_button(&mut ctrl_children, "Settings", &HitTarget::SettingsButton);
-            b.push_button(
-                &mut ctrl_children,
-                "Fullscreen",
-                &HitTarget::FullscreenToggle,
-            );
+            b.push_button(&mut titlebar_children, "Close", &HitTarget::TitlebarClose);
+            let mut tb = Node::new(Role::Region);
+            tb.set_label("Titlebar");
+            tb.set_children(titlebar_children);
+            b.nodes.push((A11Y_TITLEBAR_ID, tb));
+            root_children.push(A11Y_TITLEBAR_ID);
 
-            let mut c = Node::new(Role::Region);
-            c.set_label("Playback Controls");
-            c.set_children(ctrl_children);
-            b.nodes.push((A11Y_CONTROLS_ID, c));
-            root_children.push(A11Y_CONTROLS_ID);
+            // Welcome screen landmark
+            if state.welcome_active {
+                let mut welcome_children = Vec::new();
+                b.push_button(&mut welcome_children, "Open File", &HitTarget::OpenFile);
+                b.push_button(&mut welcome_children, "Open Link", &HitTarget::OpenLink);
+                for (idx, file) in state.recent_files.iter().take(5).enumerate() {
+                    let title = &file.name;
+                    b.push_button(
+                        &mut welcome_children,
+                        &format!("Recent: {title}"),
+                        &HitTarget::RecentFile(idx),
+                    );
+                }
+                let mut w = Node::new(Role::Region);
+                w.set_label("Welcome Screen");
+                w.set_children(welcome_children);
+                b.nodes.push((A11Y_WELCOME_ID, w));
+                root_children.push(A11Y_WELCOME_ID);
+            }
+
+            // Playback controls landmark (hidden #btnScreenshot intentionally omitted!)
+            {
+                let mut ctrl_children = Vec::new();
+                b.push_slider(
+                    &mut ctrl_children,
+                    "Seek Progress",
+                    0.0,
+                    state.duration_secs.max(1.0),
+                    state.current_secs,
+                    &HitTarget::ProgressSeek,
+                );
+                b.push_button(&mut ctrl_children, "Previous Track", &HitTarget::PrevTrack);
+                b.push_toggle_button(
+                    &mut ctrl_children,
+                    if state.playing { "Pause" } else { "Play" },
+                    state.playing,
+                    &HitTarget::PlayPause,
+                );
+                b.push_button(&mut ctrl_children, "Next Track", &HitTarget::NextTrack);
+                b.push_toggle_button(
+                    &mut ctrl_children,
+                    "Mute",
+                    state.muted,
+                    &HitTarget::MuteToggle,
+                );
+                b.push_slider(
+                    &mut ctrl_children,
+                    "Volume",
+                    0.0,
+                    if state.volume_boost_enabled {
+                        200.0
+                    } else {
+                        100.0
+                    },
+                    state.volume_pct as f64,
+                    &HitTarget::VolumeSlider,
+                );
+                b.push_button(
+                    &mut ctrl_children,
+                    "Welcome Effects",
+                    &HitTarget::BgSettingsToggle,
+                );
+                b.push_button(
+                    &mut ctrl_children,
+                    "Playback Speed",
+                    &HitTarget::SpeedButton,
+                );
+                b.push_button(&mut ctrl_children, "Equalizer", &HitTarget::EqualizerButton);
+                b.push_button(
+                    &mut ctrl_children,
+                    "Audio Track",
+                    &HitTarget::AudioTrackButton,
+                );
+                b.push_button(&mut ctrl_children, "Subtitles", &HitTarget::SubtitlesButton);
+                b.push_toggle_button(
+                    &mut ctrl_children,
+                    "Playlist",
+                    state.playlist.open,
+                    &HitTarget::PlaylistToggle,
+                );
+                b.push_toggle_button(
+                    &mut ctrl_children,
+                    "Repeat",
+                    state.repeat != RepeatMode::None,
+                    &HitTarget::RepeatToggle,
+                );
+                b.push_toggle_button(
+                    &mut ctrl_children,
+                    "Shuffle",
+                    state.shuffle,
+                    &HitTarget::ShuffleToggle,
+                );
+                b.push_button(&mut ctrl_children, "A-B Loop", &HitTarget::AbLoopToggle);
+                b.push_toggle_button(
+                    &mut ctrl_children,
+                    "Lock Controls",
+                    state.locked,
+                    &HitTarget::LockToggle,
+                );
+                b.push_button(
+                    &mut ctrl_children,
+                    "Video Quality",
+                    &HitTarget::YoutubeQualityButton,
+                );
+                b.push_button(&mut ctrl_children, "Settings", &HitTarget::SettingsButton);
+                b.push_toggle_button(
+                    &mut ctrl_children,
+                    "Mini Player",
+                    state.mini_player,
+                    &HitTarget::MiniPlayerToggle,
+                );
+                b.push_button(
+                    &mut ctrl_children,
+                    "Fullscreen",
+                    &HitTarget::FullscreenToggle,
+                );
+
+                let mut c = Node::new(Role::Region);
+                c.set_label("Playback Controls");
+                c.set_children(ctrl_children);
+                b.nodes.push((A11Y_CONTROLS_ID, c));
+                root_children.push(A11Y_CONTROLS_ID);
+            }
         }
 
-        // Playlist sidebar landmark
-        if state.playlist.open {
+        // Playlist sidebar landmark (suppressed in mini-player mode, matching layout.rs)
+        if !state.mini_player && state.playlist.open {
             let mut pl_children = Vec::new();
             b.push_button(
                 &mut pl_children,
@@ -993,14 +1077,14 @@ pub fn build_accessibility_tree(
         root_children.push(A11Y_LIVE_OSD_ID);
     }
 
+    let (root_w, root_h) = if state.mini_player {
+        (state.viewport_w.max(300.0), state.viewport_h.max(170.0))
+    } else {
+        (state.viewport_w.max(320.0), state.viewport_h.max(240.0))
+    };
     let mut root = Node::new(Role::Window);
     root.set_label(state.window_title.as_str());
-    root.set_bounds(to_ak_rect(RectPx::new(
-        0.0,
-        0.0,
-        state.viewport_w.max(1.0),
-        state.viewport_h.max(1.0),
-    )));
+    root.set_bounds(to_ak_rect(RectPx::new(0.0, 0.0, root_w, root_h)));
     root.set_children(root_children);
     b.nodes.insert(0, (A11Y_ROOT_ID, root));
 

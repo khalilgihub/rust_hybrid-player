@@ -71,6 +71,190 @@ fn measure_text_width(
     })
 }
 
+fn measure_wrapped_text(
+    text: &str,
+    role: FontRole,
+    font_size_px: f32,
+    line_height_px: f32,
+    max_width: f32,
+    weight: u16,
+    cfg: FontConfig,
+) -> (f32, f32, usize) {
+    if text.is_empty() {
+        return (0.0, line_height_px, 1);
+    }
+    LAYOUT_TEXT_ENGINE.with(|cell| {
+        let mut engine = cell.borrow_mut();
+        let m = engine.measure_with_options(
+            text,
+            font_size_px,
+            line_height_px,
+            Some(max_width.max(24.0)),
+            role,
+            weight,
+            cfg,
+            0.0,
+            true,
+        );
+        (m.width, m.height, m.line_count.max(1))
+    })
+}
+
+/// Style A (Frosted Cinema) HUD glass surface with clean erfc drop shadow and 1px specular rim.
+fn hud_frosted_glass(
+    rect: RectPx,
+    corner_radii: [f32; 4],
+    fill: [f32; 4],
+    border: [f32; 4],
+    is_notch: bool,
+) -> GlassRect {
+    let mut g = GlassRect::new(rect.x, rect.y, rect.width, rect.height, 0.0, ThemeMode::Dark);
+    g.corner_radii = corner_radii;
+    g.blur_px = 22.0;
+    g.saturation = 1.65;
+    g.border_width = 1.0;
+    g.fill_color_0 = fill;
+    g.fill_color_1 = fill;
+    g.border_color_0 = border;
+    g.border_color_1 = border;
+    g.border_color_2 = border;
+    if is_notch {
+        g.inset_highlight = [0.0; 4];
+        g.shadow_offset = [0.0, 3.0];
+        g.shadow_blur = 10.0;
+        g.shadow_spread = -2.0;
+        g.shadow_color = [0.0, 0.0, 0.0, 0.28];
+    } else {
+        g.inset_highlight = rgba(255, 255, 255, 0.14);
+        g.shadow_offset = [0.0, 4.0];
+        g.shadow_blur = 14.0;
+        g.shadow_spread = -2.0;
+        g.shadow_color = [0.0, 0.0, 0.0, 0.34];
+    }
+    g
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InfoToastTone {
+    Neutral,
+    Success,
+    Warning,
+}
+
+#[derive(Clone, Copy)]
+struct InfoToastIcon {
+    svg: SvgId,
+    tint: [u8; 4],
+    width: f32,
+    height: f32,
+}
+
+struct ClassifiedInfoToast {
+    message: String,
+    icon: Option<InfoToastIcon>,
+    tone: InfoToastTone,
+}
+
+fn classify_info_toast(raw_msg: &str) -> ClassifiedInfoToast {
+    let trimmed = raw_msg
+        .strip_prefix("🔇 ")
+        .or_else(|| raw_msg.strip_prefix("🔇"))
+        .or_else(|| raw_msg.strip_prefix("🔊 "))
+        .or_else(|| raw_msg.strip_prefix("🔊"))
+        .unwrap_or(raw_msg)
+        .trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let icon = |svg: SvgId, tint: [u8; 4], width: f32, height: f32| {
+        Some(InfoToastIcon {
+            svg,
+            tint,
+            width,
+            height,
+        })
+    };
+    let (toast_icon, tone) = if lower == "muted" {
+        (
+            icon(SvgId::CtrlVolumeMute, [0xf4, 0x3f, 0x5e, 255], 15.0, 15.0),
+            InfoToastTone::Neutral,
+        )
+    } else if lower == "unmuted" {
+        (
+            icon(SvgId::CtrlVolumeHigh, [255, 255, 255, 220], 15.0, 15.0),
+            InfoToastTone::Neutral,
+        )
+    } else if lower.starts_with("speed:") || lower.starts_with("speed ") {
+        (
+            icon(SvgId::ToastSpeedClock, [255, 255, 255, 200], 15.0, 15.0),
+            InfoToastTone::Neutral,
+        )
+    } else if lower.starts_with("controls locked") {
+        (
+            icon(SvgId::CtrlLock, [255, 255, 255, 200], 15.0, 15.0),
+            InfoToastTone::Neutral,
+        )
+    } else if lower.starts_with("controls unlocked") {
+        (
+            icon(SvgId::UnlockPadlock, [255, 255, 255, 200], 14.0, 14.0),
+            InfoToastTone::Neutral,
+        )
+    } else if lower.starts_with("frame →") || lower.contains("frame forward") {
+        (
+            icon(SvgId::SkipForwardArrows, [255, 255, 255, 200], 14.0, 14.0),
+            InfoToastTone::Neutral,
+        )
+    } else if lower.starts_with("← frame") || lower.contains("frame backward") {
+        (
+            icon(SvgId::SkipBackwardArrows, [255, 255, 255, 200], 14.0, 14.0),
+            InfoToastTone::Neutral,
+        )
+    } else if lower.contains("subtitle") {
+        (
+            icon(SvgId::CtrlSubtitles, [255, 255, 255, 200], 15.0, 15.0),
+            InfoToastTone::Neutral,
+        )
+    } else if lower.contains("audio track")
+        || lower.contains("audio delay")
+        || lower.contains("no audio")
+    {
+        (
+            icon(SvgId::CtrlAudioTrack, [255, 255, 255, 200], 15.0, 15.0),
+            InfoToastTone::Neutral,
+        )
+    } else if lower.starts_with("repeat") {
+        (
+            icon(SvgId::CtrlRepeat, [255, 255, 255, 200], 16.0, 8.0),
+            InfoToastTone::Neutral,
+        )
+    } else if lower.starts_with("shuffle") {
+        (
+            icon(SvgId::CtrlShuffle, [255, 255, 255, 200], 15.0, 15.0),
+            InfoToastTone::Neutral,
+        )
+    } else if lower.contains("network disconnected") || lower.contains("offline") {
+        (
+            icon(SvgId::ToastWarningAlert, [0xfb, 0xbf, 0x24, 255], 15.0, 15.0),
+            InfoToastTone::Warning,
+        )
+    } else if lower.contains("youtube account linked")
+        || lower.contains("network reconnected")
+        || lower.starts_with("clip saved")
+        || lower.starts_with("saved ")
+        || lower.starts_with("imported ")
+    {
+        (
+            icon(SvgId::ToastSuccessCheck, [0x34, 0xd3, 0x99, 255], 15.0, 15.0),
+            InfoToastTone::Success,
+        )
+    } else {
+        (None, InfoToastTone::Neutral)
+    };
+    ClassifiedInfoToast {
+        message: trimmed.to_string(),
+        icon: toast_icon,
+        tone,
+    }
+}
+
 #[inline]
 fn rgba_f32_to_u8(c: [f32; 4]) -> [u8; 4] {
     [
@@ -524,6 +708,21 @@ impl FrameBuilder {
         tint_rgba: [u8; 4],
         clip_rect: Option<RectPx>,
     ) {
+        self.push_svg_rotated(id, z_index, svg, variant, rect, tint_rgba, 0.0, clip_rect);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_svg_rotated(
+        &mut self,
+        id: impl Into<String>,
+        z_index: i32,
+        svg: SvgId,
+        variant: SvgVariant,
+        rect: RectPx,
+        tint_rgba: [u8; 4],
+        rotation_deg: f32,
+        clip_rect: Option<RectPx>,
+    ) {
         self.svg_quads.push(UiSvgQuad {
             id: id.into(),
             z_index,
@@ -532,7 +731,7 @@ impl FrameBuilder {
             rect,
             tint_rgba,
             opacity: 1.0,
-            rotation_deg: 0.0,
+            rotation_deg,
             brightness: 1.0,
             clip_rect,
         });
@@ -660,9 +859,20 @@ fn with_alpha(c: [f32; 4], alpha: f32) -> [f32; 4] {
     [c[0], c[1], c[2], alpha]
 }
 
+#[inline]
+fn clamped_viewport(state: &UiState) -> (f32, f32) {
+    if state.mini_player {
+        (state.viewport_w.max(300.0), state.viewport_h.max(170.0))
+    } else {
+        (state.viewport_w.max(320.0), state.viewport_h.max(240.0))
+    }
+}
+
 pub fn compute_main_viewport_width(state: &UiState) -> f32 {
-    let w = state.viewport_w.max(320.0);
-    let h = state.viewport_h.max(240.0);
+    let (w, h) = clamped_viewport(state);
+    if state.mini_player {
+        return w;
+    }
     let bp = BreakpointState::evaluate(w, h, state.playlist.open);
     let raw_pw = bp.playlist_width();
     let playlist_eased = cubic_bezier(0.16, 1.0, 0.3, 1.0, state.anim.playlist_t);
@@ -707,8 +917,7 @@ fn youtube_quality_button_font_and_pad(bp: BreakpointState) -> (f32, f32) {
 
 /// Computes the complete `UiFrameOutput` for one frame using `taffy` flexbox/box layout.
 pub fn build_ui_frame(state: &UiState) -> UiFrameOutput {
-    let w = state.viewport_w.max(320.0);
-    let h = state.viewport_h.max(240.0);
+    let (w, h) = clamped_viewport(state);
     let bp = BreakpointState::evaluate(w, h, state.playlist.open);
     let theme = state.theme_tokens();
     let mut b = FrameBuilder::new(state.hovered_target.clone());
@@ -933,17 +1142,30 @@ pub fn build_ui_frame(state: &UiState) -> UiFrameOutput {
         if state.show_unlock_button && state.anim.unlock_t > 0.001 {
             let unlock_cp = b.checkpoint();
             let label_w =
-                measure_text_width("Unlock", FontRole::Ui, 13.0, 500, 0.0, state.font_config);
-            let pill_w = 28.0 + 18.0 + 8.0 + label_w;
-            let rect = RectPx::new(main_w - 18.0 - pill_w, 54.0, pill_w, 38.0);
-            b.push_solid(
+                measure_text_width("Unlock", FontRole::Ui, 12.5, 600, 0.0, state.font_config);
+            let pill_w = 14.0 + 14.0 + 8.0 + label_w + 14.0;
+            let rect = RectPx::new(main_w - 18.0 - pill_w, 54.0, pill_w, 34.0);
+            let hovered = b.is_hovered(HitTarget::UnlockControls);
+            let unlock_glass = hud_frosted_glass(
+                rect,
+                [17.0; 4],
+                if hovered {
+                    rgba(20, 24, 34, 0.80)
+                } else {
+                    rgba(14, 17, 24, 0.72)
+                },
+                if hovered {
+                    rgba(255, 255, 255, 0.24)
+                } else {
+                    rgba(255, 255, 255, 0.12)
+                },
+                false,
+            );
+            b.push_custom_glass(
                 "unlock-overlay",
                 ZIndex::UNLOCK_OVERLAY,
-                rect,
-                rgba(8, 8, 10, 0.88),
-                [RootTokens::RADIUS_FULL; 4],
-                1.0,
-                rgba(255, 255, 255, 0.18),
+                unlock_glass,
+                None,
                 None,
             );
             b.push_svg(
@@ -951,19 +1173,19 @@ pub fn build_ui_frame(state: &UiState) -> UiFrameOutput {
                 ZIndex::UNLOCK_OVERLAY,
                 SvgId::UnlockPadlock,
                 SvgVariant::Default,
-                RectPx::new(rect.x + 14.0, rect.y + 10.0, 18.0, 18.0),
-                [255, 255, 255, 230],
+                RectPx::new(rect.x + 14.0, rect.y + 10.0, 14.0, 14.0),
+                [255, 255, 255, 245],
                 None,
             );
             b.push_text(
                 "unlock-label",
                 ZIndex::UNLOCK_OVERLAY,
-                RectPx::new(rect.x + 40.0, rect.y + 9.0, label_w + 2.0, 20.0),
+                RectPx::new(rect.x + 36.0, rect.y + 8.0, label_w + 2.0, 18.0),
                 "Unlock",
                 FontRole::Ui,
-                13.0,
-                500,
-                rgba(255, 255, 255, 0.9),
+                12.5,
+                600,
+                rgba(255, 255, 255, 0.96),
                 TextAlign::Left,
                 None,
             );
@@ -1926,7 +2148,7 @@ fn control_svg_dimensions(svg: SvgId, btn_size: f32, max_w_1000: bool) -> (f32, 
 
 /// Picture-in-Picture (Mini Player) compact floating overlay inspired by Chrome PiP:
 /// - Draggable top bar with title + Minimize, Back-to-Full-Player, Close buttons
-/// - Centered Rewind 10s, circular Play/Pause, Forward 10s controls
+/// - Centered Rewind (seek step), circular Play/Pause, Forward (seek step) controls
 /// - Bottom slim seek bar with vertical pill thumb, timestamp, Mute, and Subtitles buttons
 fn build_mini_player_overlay(
     b: &mut FrameBuilder,
@@ -1935,7 +2157,19 @@ fn build_mini_player_overlay(
     w: f32,
     h: f32,
 ) {
-    // 1. Draggable top strip (no dark gradient scrim)
+    // 1. Draggable top strip with subtle dark gradient scrim for icon/title legibility over bright scenes
+    b.push_gradient(
+        "pip-top-scrim",
+        ZIndex::TITLEBAR,
+        RectPx::new(0.0, 0.0, w, 46.0_f32.min(h)),
+        rgba(0, 0, 0, 0.48),
+        rgba(0, 0, 0, 0.0),
+        180.0,
+        [0.0; 4],
+        0.0,
+        [0.0; 4],
+        None,
+    );
     let win_btn_w = 28.0_f32;
     let win_btn_h = 26.0_f32;
     let win_btn_gap = 4.0_f32;
@@ -2044,7 +2278,7 @@ fn build_mini_player_overlay(
         bx += win_btn_w + win_btn_gap;
     }
 
-    // 2. Center playback cluster: Rewind 10s, circular Play/Pause, Forward 10s
+    // 2. Center playback cluster: Rewind (seek step), circular Play/Pause, Forward (seek step)
     let cx = w * 0.5;
     let cy = (h * 0.5).clamp(56.0, (h - 76.0).max(56.0));
 
@@ -2072,7 +2306,7 @@ fn build_mini_player_overlay(
         None,
     );
     let play_icon_sz = 22.0_f32;
-    let play_icon_x = play_rect.x + (play_sz - play_icon_sz) * 0.5 + if state.playing { 0.0 } else { 1.5 };
+    let play_icon_x = play_rect.x + (play_sz - play_icon_sz) * 0.5;
     b.push_svg(
         "pip-play-icon",
         ZIndex::CONTROLS_BAR,
@@ -2128,7 +2362,8 @@ fn build_mini_player_overlay(
                 None,
             );
         }
-        let isz = 22.0_f32;
+        let isz = 24.0_f32;
+        let icon_color = [255, 255, 255, if hovered { 255 } else { 235 }];
         b.push_svg(
             id,
             ZIndex::CONTROLS_BAR,
@@ -2140,13 +2375,44 @@ fn build_mini_player_overlay(
                 isz,
                 isz,
             ),
-            [255, 255, 255, if hovered { 255 } else { 235 }],
+            icon_color,
+            None,
+        );
+        let step_text = state.seek_step_secs.to_string();
+        let step_font_sz = if step_text.len() >= 2 { 8.0 } else { 9.0 };
+        b.push_text(
+            format!("{id}-label"),
+            ZIndex::CONTROLS_BAR,
+            RectPx::new(srect.x, srect.y + (skip_sz - 12.0) * 0.5 + 0.5, skip_sz, 12.0),
+            step_text,
+            FontRole::Ui,
+            step_font_sz,
+            700,
+            if hovered {
+                rgba(255, 255, 255, 1.0)
+            } else {
+                rgba(255, 255, 255, 0.92)
+            },
+            TextAlign::Center,
             None,
         );
         b.push_hit(target, ZIndex::CONTROLS_BAR, srect, CursorHint::Pointer);
     }
 
-    // 3. Bottom slim progress bar + time / mute / subtitles row (no dark gradient scrim)
+    // 3. Bottom slim progress bar + time / mute / subtitles row with subtle dark gradient scrim
+    let bot_scrim_h = 68.0_f32.min(h);
+    b.push_gradient(
+        "pip-bottom-scrim",
+        ZIndex::CONTROLS_BAR,
+        RectPx::new(0.0, (h - bot_scrim_h).max(0.0), w, bot_scrim_h),
+        rgba(0, 0, 0, 0.0),
+        rgba(0, 0, 0, 0.56),
+        180.0,
+        [0.0; 4],
+        0.0,
+        [0.0; 4],
+        None,
+    );
     let pad_x = 14.0_f32;
     let bar_w = (w - pad_x * 2.0).max(40.0);
     let track_h = 3.0_f32;
@@ -2255,7 +2521,7 @@ fn build_mini_player_overlay(
     b.push_text(
         "pip-time-text",
         ZIndex::CONTROLS_BAR,
-        RectPx::new(pad_x, row_y + 2.0, (bar_w - 64.0).max(60.0), 18.0),
+        RectPx::new(pad_x, row_y + 2.0, (bar_w - 154.0).max(52.0), 18.0),
         time_text,
         FontRole::Ui,
         11.5,
@@ -2278,14 +2544,49 @@ fn build_mini_player_overlay(
     };
     let sub_btn_rect = RectPx::new(w - pad_x - 26.0, row_y, 26.0, 22.0);
     let mute_btn_rect = RectPx::new(sub_btn_rect.x - 30.0, row_y, 26.0, 22.0);
-    for (id, svg, target, rect, active) in [
-        ("pip-btn-mute", vol_svg, HitTarget::MuteToggle, mute_btn_rect, state.muted),
+    let restore_btn_rect = RectPx::new(mute_btn_rect.x - 30.0, row_y, 26.0, 22.0);
+    let delete_btn_rect = RectPx::new(restore_btn_rect.x - 30.0, row_y, 26.0, 22.0);
+    let shot_btn_rect = RectPx::new(delete_btn_rect.x - 30.0, row_y, 26.0, 22.0);
+    for (id, svg, target, rect, active, isz) in [
+        (
+            "pip-btn-screenshot",
+            SvgId::MiniPlayerScreenshot,
+            HitTarget::MiniPlayerScreenshot,
+            shot_btn_rect,
+            false,
+            15.0_f32,
+        ),
+        (
+            "pip-btn-delete-screenshot",
+            SvgId::PlaylistClear,
+            HitTarget::MiniPlayerDeleteScreenshot,
+            delete_btn_rect,
+            false,
+            15.0_f32,
+        ),
+        (
+            "pip-btn-restore-screenshot",
+            SvgId::ShortcutRowReset,
+            HitTarget::MiniPlayerRestoreScreenshot,
+            restore_btn_rect,
+            false,
+            14.0_f32,
+        ),
+        (
+            "pip-btn-mute",
+            vol_svg,
+            HitTarget::MuteToggle,
+            mute_btn_rect,
+            state.muted,
+            16.0_f32,
+        ),
         (
             "pip-btn-subtitles",
             SvgId::CtrlSubtitles,
             HitTarget::SubtitlesButton,
             sub_btn_rect,
             state.subtitle_tracks.iter().any(|t| t.selected),
+            16.0_f32,
         ),
     ] {
         let hovered = b.is_hovered(target.clone());
@@ -2301,7 +2602,6 @@ fn build_mini_player_overlay(
                 None,
             );
         }
-        let isz = 16.0_f32;
         let tint = if active {
             [
                 (theme.accent[0] * 255.0).round() as u8,
@@ -4027,87 +4327,65 @@ fn build_overlays(
 ) {
     let main_w = (w - playlist_w).max(0.0);
 
-    // Top-right Volume OSD: bare `{val}%` text (bold white number + cyan `%`) with no pill background.
+    // Top-right Volume OSD (VLC-style): crisp white `Volume {pct}%` text with dark outline/shadow,
+    // no pill background and no clashing cyan `%`.
     if state.volume_osd.visible {
         let top = if state.ab_loop != AbLoopState::Off {
-            138.0
+            140.0
         } else if state.window_maximize_state == WindowMaximizeState::Fullscreen {
             28.0
         } else {
             48.0
         };
-        let val_str = format!("{}", state.volume_osd.percent);
-        let val_w = measure_text_width(&val_str, FontRole::Ui, 28.0, 900, -0.04, state.font_config);
-        let pct_w = measure_text_width("%", FontRole::Ui, 16.0, 700, 0.0, state.font_config);
-        let content_w = val_w + 3.0 + pct_w;
+        let vol_str = format!("Volume {}%", state.volume_osd.percent);
+        let font_sz = 28.0;
+        let letter_sp = -0.28;
+        let text_w = measure_text_width(&vol_str, FontRole::Ui, font_sz, 500, letter_sp, state.font_config);
         let right_offset = 28.0 + playlist_w;
-        let base_x = (w - right_offset - content_w).max(8.0);
-        let val_rect = RectPx::new(base_x, top + 4.0, val_w + 2.0, 30.0);
-        let pct_rect = RectPx::new(base_x + val_w + 3.0, top + 13.0, pct_w + 2.0, 20.0);
+        let base_x = (w - right_offset - text_w).max(8.0);
+        let text_rect = RectPx::new(base_x, top, text_w + 4.0, 34.0);
 
-        // Subtle text shadow so bare digits stay legible over bright video frames.
+        // Crisp 8-neighbor dark outline + soft drop shadow for legibility on dark or pure-white HDR scenes.
         for (suffix, dx, dy, alpha) in [
-            ("shadow-top", 0.0_f32, -0.75_f32, 0.45_f32),
-            ("shadow-left", -0.75, 0.5, 0.50),
-            ("shadow-right", 0.75, 0.5, 0.50),
-            ("shadow", 0.0, 1.5, 0.75),
+            ("shadow-tl", -1.0_f32, -1.0_f32, 0.52_f32),
+            ("shadow-tr", 1.0, -1.0, 0.52),
+            ("shadow-bl", -1.0, 1.0, 0.52),
+            ("shadow-br", 1.0, 1.0, 0.52),
+            ("shadow-top", 0.0, -1.0, 0.82),
+            ("shadow-left", -1.0, 0.0, 0.82),
+            ("shadow-right", 1.0, 0.0, 0.82),
+            ("shadow-bottom", 0.0, 1.0, 0.82),
+            ("shadow", 0.0, 2.0, 0.72),
         ] {
-            b.push_text(
+            b.push_text_spaced(
                 format!("top-right-volume-osd-val-{suffix}"),
                 ZIndex::TOP_RIGHT_VOLUME_OSD,
                 RectPx::new(
-                    val_rect.x + dx,
-                    val_rect.y + dy,
-                    val_rect.width,
-                    val_rect.height,
+                    text_rect.x + dx,
+                    text_rect.y + dy,
+                    text_rect.width,
+                    text_rect.height,
                 ),
-                val_str.clone(),
+                vol_str.clone(),
                 FontRole::Ui,
-                28.0,
-                900,
-                [0.0, 0.0, 0.0, alpha],
-                TextAlign::Left,
-                None,
-            );
-            b.push_text(
-                format!("top-right-volume-osd-pct-{suffix}"),
-                ZIndex::TOP_RIGHT_VOLUME_OSD,
-                RectPx::new(
-                    pct_rect.x + dx,
-                    pct_rect.y + dy,
-                    pct_rect.width,
-                    pct_rect.height,
-                ),
-                "%",
-                FontRole::Ui,
-                16.0,
-                700,
+                font_sz,
+                500,
+                letter_sp,
                 [0.0, 0.0, 0.0, alpha],
                 TextAlign::Left,
                 None,
             );
         }
-        b.push_text(
+        b.push_text_spaced(
             "top-right-volume-osd-val",
             ZIndex::TOP_RIGHT_VOLUME_OSD,
-            val_rect,
-            val_str,
+            text_rect,
+            vol_str,
             FontRole::Ui,
-            28.0,
-            900,
-            theme.volume_osd_fg,
-            TextAlign::Left,
-            None,
-        );
-        b.push_text(
-            "top-right-volume-osd-pct",
-            ZIndex::TOP_RIGHT_VOLUME_OSD,
-            pct_rect,
-            "%",
-            FontRole::Ui,
-            16.0,
-            700,
-            theme.volume_osd_pct,
+            font_sz,
+            500,
+            letter_sp,
+            [1.0, 1.0, 1.0, 1.0],
             TextAlign::Left,
             None,
         );
@@ -4195,24 +4473,35 @@ fn build_overlays(
         }
     }
 
-    // Seek Indicator (always dark obsidian glass for white mono text legibility in Light mode)
+    // Seek Indicator: compact content-hugging Frosted Cinema pill (no progress bar),
+    // bright white current timestamp + dimmed `/ total` duration.
     if state.seek_indicator.visible {
-        let rect = RectPx::new((main_w - 160.0) * 0.5, h * 0.25, 160.0, 40.0);
-        let mut seek_glass = GlassRect::new(
-            rect.x,
-            rect.y,
-            rect.width,
-            rect.height,
-            RootTokens::RADIUS_MD,
-            ThemeMode::Dark,
+        let split_parts = state.seek_indicator.label.split_once(" / ");
+        let pill_h = 36.0;
+        let (pill_w, cur_w, tot_w) = if let Some((cur, tot)) = split_parts {
+            let tot_str = format!("/ {tot}");
+            let cw = measure_text_width(cur, FontRole::Mono, 13.5, 600, 0.0, state.font_config);
+            let tw = measure_text_width(&tot_str, FontRole::Mono, 13.5, 500, 0.0, state.font_config);
+            ((16.0 + cw + 5.0 + tw + 16.0).max(96.0), cw, tw)
+        } else {
+            let lw = measure_text_width(
+                &state.seek_indicator.label,
+                FontRole::Mono,
+                13.5,
+                600,
+                0.0,
+                state.font_config,
+            );
+            ((lw + 32.0).max(96.0), lw, 0.0)
+        };
+        let rect = RectPx::new((main_w - pill_w) * 0.5, h * 0.25, pill_w, pill_h);
+        let seek_glass = hud_frosted_glass(
+            rect,
+            [pill_h * 0.5; 4],
+            rgba(14, 17, 24, 0.72),
+            rgba(255, 255, 255, 0.12),
+            false,
         );
-        if theme.mode == ThemeMode::Light {
-            seek_glass.fill_color_0 = theme.volume_osd_bg;
-            seek_glass.fill_color_1 = theme.volume_osd_bg;
-            seek_glass.border_color_0 = rgba(255, 255, 255, 0.14);
-            seek_glass.border_color_1 = rgba(255, 255, 255, 0.14);
-            seek_glass.border_color_2 = rgba(255, 255, 255, 0.14);
-        }
         b.push_custom_glass(
             "seek-indicator",
             ZIndex::SEEK_INDICATOR,
@@ -4220,21 +4509,51 @@ fn build_overlays(
             None,
             None,
         );
-        b.push_text(
-            "seek-indicator-label",
-            ZIndex::SEEK_INDICATOR,
-            rect,
-            state.seek_indicator.label.clone(),
-            FontRole::Mono,
-            14.0,
-            600,
-            [1.0; 4],
-            TextAlign::Center,
-            None,
-        );
+        if let Some((cur, tot)) = split_parts {
+            let tot_str = format!("/ {tot}");
+            let content_w = cur_w + 5.0 + tot_w;
+            let start_x = rect.x + (rect.width - content_w) * 0.5;
+            b.push_text(
+                "seek-indicator-label",
+                ZIndex::SEEK_INDICATOR,
+                RectPx::new(start_x, rect.y + 9.0, cur_w + 2.0, 18.0),
+                cur.to_string(),
+                FontRole::Mono,
+                13.5,
+                600,
+                rgba(255, 255, 255, 0.96),
+                TextAlign::Left,
+                None,
+            );
+            b.push_text(
+                "seek-indicator-total",
+                ZIndex::SEEK_INDICATOR,
+                RectPx::new(start_x + cur_w + 5.0, rect.y + 9.0, tot_w + 2.0, 18.0),
+                tot_str,
+                FontRole::Mono,
+                13.5,
+                500,
+                rgba(255, 255, 255, 0.48),
+                TextAlign::Left,
+                None,
+            );
+        } else {
+            b.push_text(
+                "seek-indicator-label",
+                ZIndex::SEEK_INDICATOR,
+                rect,
+                state.seek_indicator.label.clone(),
+                FontRole::Mono,
+                13.5,
+                600,
+                rgba(255, 255, 255, 0.96),
+                TextAlign::Center,
+                None,
+            );
+        }
     }
 
-    // Skip Indicator (`main.css:519-560`: centered pill `rgba(14,17,24,0.94)` + 34x34 badge + `+{N}s`/`-{N}s`)
+    // Skip Indicator: compact content-hugging Frosted Cinema pill (`40px` height, `26px` badge, auto-width).
     if state.skip_indicator.visible && !state.mini_player {
         let skip_cp = b.checkpoint();
         let secs = state.skip_indicator.accumulated_secs.abs();
@@ -4243,29 +4562,37 @@ fn build_overlays(
         } else {
             format!("-{secs}s")
         };
-        let rect = RectPx::new((main_w - 134.0) * 0.5, (h - 52.0) * 0.5, 134.0, 52.0);
-        b.push_solid(
+        let label_w =
+            measure_text_width(&label, FontRole::Mono, 14.5, 700, -0.25, state.font_config);
+        let pill_h = 40.0;
+        let pill_w = (8.0 + 26.0 + 8.0 + label_w + 14.0).max(82.0);
+        let rect = RectPx::new((main_w - pill_w) * 0.5, (h - pill_h) * 0.5, pill_w, pill_h);
+        let skip_glass = hud_frosted_glass(
+            rect,
+            [pill_h * 0.5; 4],
+            rgba(14, 17, 24, 0.72),
+            rgba(255, 255, 255, 0.12),
+            false,
+        );
+        b.push_custom_glass(
             "skip-indicator",
             ZIndex::SKIP_INDICATOR,
-            rect,
-            rgba(14, 17, 24, 0.94),
-            [26.0; 4],
-            1.0,
-            rgba(255, 255, 255, 0.14),
+            skip_glass,
+            None,
             None,
         );
-        let badge_r = RectPx::new(rect.x + 10.0, rect.y + 9.0, 34.0, 34.0);
+        let badge_r = RectPx::new(rect.x + 8.0, rect.y + 7.0, 26.0, 26.0);
         b.push_solid(
             "skip-indicator-badge",
             ZIndex::SKIP_INDICATOR,
             badge_r,
-            rgba(255, 255, 255, 0.08),
-            [17.0; 4],
+            rgba(255, 255, 255, 0.10),
+            [13.0; 4],
             0.0,
             [0.0; 4],
             None,
         );
-        let arrows_r = RectPx::new(badge_r.x + 8.0, badge_r.y + 8.0, 18.0, 18.0);
+        let arrows_r = RectPx::new(badge_r.x + 6.0, badge_r.y + 6.0, 14.0, 14.0);
         let arrows_cp = b.checkpoint();
         b.push_svg(
             "skip-indicator-arrows",
@@ -4280,8 +4607,6 @@ fn build_overlays(
             [255; 4],
             None,
         );
-        // Electron `.skip-arrow-1/-2` run skipArrowWaveForward/Backward (0.6s
-        // staggered). The port uses one combined SVG, so apply the same wave to it.
         let wave_id = if state.skip_indicator.forward {
             KeyframeId::SkipArrowWaveForward
         } else {
@@ -4303,14 +4628,15 @@ fn build_overlays(
             },
             false,
         );
-        b.push_text(
+        b.push_text_spaced(
             "skip-indicator-label",
             ZIndex::SKIP_INDICATOR,
-            RectPx::new(rect.x + 52.0, rect.y + 15.0, 70.0, 22.0),
+            RectPx::new(rect.x + 42.0, rect.y + 10.0, label_w + 2.0, 20.0),
             label,
             FontRole::Mono,
-            16.0,
+            14.5,
             700,
+            -0.25,
             rgba(255, 255, 255, 0.96),
             TextAlign::Left,
             None,
@@ -4353,7 +4679,7 @@ fn build_overlays(
         };
         // Oracle renders exactly 7 telemetry rows (`index.html:342-350`); hwdec and
         // YouTube quality are not shown in the overlay.
-        let stats_rows = vec![
+        let stats_rows = [
             ("Resolution:", fallback(&state.stats_overlay.resolution)),
             ("Bitrate:", fallback(&state.stats_overlay.bitrate)),
             (
@@ -4421,55 +4747,93 @@ fn build_overlays(
         }
     }
 
-    // A-B Loop Indicator: Electron `.ab-loop-indicator` (`main.css:2636-2656`) uses
-    // `top: 102px; right: 15px; padding: 6px 14px; border-radius: 20px; font-size: 12px;
-    // font-weight: 600` and inherits `--font-ui` (not the mono face). It has no min-width, so the
-    // pill hugs the label. `animation: pulse` is opacity-only (`animations.css:123-126`) on every
-    // visible state. Scaling the subtree (the old `PulseGlow`) re-rasterized the label at a new
-    // fractional font size every frame, which made the text shimmer and shake.
+    // A-B Loop Indicator: Dark Frosted Cinema pill with glowing accent dot + tabular range,
+    // right-aligned cleanly above the VLC-style Volume OSD (`right: 28px`, `top: 102px`, `h: 30px`).
+    // Opacity-only pulse (`KeyframeId::Pulse`) avoids text scaling/shimmer.
     if state.ab_loop != AbLoopState::Off {
         let ab_cp = b.checkpoint();
-        let right = 15.0 + playlist_w;
-        let (pw, label) = match state.ab_loop {
-            AbLoopState::Off => (0.0, String::new()),
-            AbLoopState::PointASet(a_ms) => {
-                let text = format!("A: {}", UiState::format_time((a_ms as f64) / 1000.0));
-                let pw = measure_text_width(&text, FontRole::Ui, 12.0, 600, 0.0, state.font_config)
-                    + 28.0;
-                (pw, text)
-            }
-            AbLoopState::Active(a_ms, b_ms) => {
-                let text = format!(
-                    "A-B: {} - {}",
+        let right = 28.0 + playlist_w;
+        let (prefix, range_text) = match state.ab_loop {
+            AbLoopState::Off => ("", String::new()),
+            AbLoopState::PointASet(a_ms) => (
+                "A:",
+                UiState::format_time((a_ms as f64) / 1000.0),
+            ),
+            AbLoopState::Active(a_ms, b_ms) => (
+                "A–B",
+                format!(
+                    "{} → {}",
                     UiState::format_time((a_ms as f64) / 1000.0),
                     UiState::format_time((b_ms as f64) / 1000.0)
-                );
-                let pw = measure_text_width(&text, FontRole::Ui, 12.0, 600, 0.0, state.font_config)
-                    + 28.0;
-                (pw, text)
-            }
+                ),
+            ),
         };
-        let rect = RectPx::new((w - right - pw).max(8.0), 102.0, pw, 28.0);
-        b.push_solid(
+        let prefix_w = measure_text_width(prefix, FontRole::Mono, 11.5, 600, 0.0, state.font_config);
+        let range_w =
+            measure_text_width(&range_text, FontRole::Mono, 11.5, 600, 0.0, state.font_config);
+        let pw = 11.0 + 7.0 + 7.0 + prefix_w + 6.0 + range_w + 11.0;
+        let ph = 30.0;
+        let rect = RectPx::new((w - right - pw).max(8.0), 102.0, pw, ph);
+        let ab_glass = hud_frosted_glass(
+            rect,
+            [ph * 0.5; 4],
+            rgba(14, 17, 24, 0.72),
+            rgba(255, 255, 255, 0.12),
+            false,
+        );
+        b.push_custom_glass(
             "ab-loop-indicator",
             ZIndex::STATS_AND_AB_LOOP,
-            rect,
-            theme.accent,
-            [20.0; 4],
+            ab_glass,
+            None,
+            None,
+        );
+        // Subtle glowing halo + crisp 7px accent dot
+        let dot_cx = rect.x + 11.0 + 3.5;
+        let dot_cy = rect.y + ph * 0.5;
+        b.push_solid(
+            "ab-loop-indicator-dot-glow",
+            ZIndex::STATS_AND_AB_LOOP,
+            RectPx::new(dot_cx - 6.5, dot_cy - 6.5, 13.0, 13.0),
+            with_alpha(theme.accent, 0.28),
+            [6.5; 4],
             0.0,
             [0.0; 4],
+            None,
+        );
+        b.push_solid(
+            "ab-loop-indicator-dot",
+            ZIndex::STATS_AND_AB_LOOP,
+            RectPx::new(dot_cx - 3.5, dot_cy - 3.5, 7.0, 7.0),
+            theme.accent,
+            [3.5; 4],
+            0.0,
+            [0.0; 4],
+            None,
+        );
+        let prefix_x = rect.x + 11.0 + 7.0 + 7.0;
+        b.push_text(
+            "ab-loop-indicator-prefix",
+            ZIndex::STATS_AND_AB_LOOP,
+            RectPx::new(prefix_x, rect.y + 7.0, prefix_w + 2.0, 16.0),
+            prefix,
+            FontRole::Mono,
+            11.5,
+            600,
+            rgba(255, 255, 255, 0.60),
+            TextAlign::Left,
             None,
         );
         b.push_text(
             "ab-loop-indicator-label",
             ZIndex::STATS_AND_AB_LOOP,
-            RectPx::new(rect.x + 14.0, rect.y + 5.0, rect.width - 28.0, 18.0),
-            label,
-            FontRole::Ui,
-            12.0,
+            RectPx::new(prefix_x + prefix_w + 6.0, rect.y + 7.0, range_w + 2.0, 16.0),
+            range_text,
+            FontRole::Mono,
+            11.5,
             600,
-            [1.0; 4],
-            TextAlign::Center,
+            rgba(255, 255, 255, 0.96),
+            TextAlign::Left,
             None,
         );
         if state.anim.ab_pulse_phase > 1e-4 {
@@ -4506,46 +4870,39 @@ fn build_overlays(
             };
             let count_w = measure_text_width(
                 &format!("{count}"),
-                FontRole::Ui,
+                FontRole::Mono,
                 count_font,
                 700,
                 0.0,
                 state.font_config,
             )
-            .max(16.0);
+            .max(12.0);
             let unit = if count == 1 { "frame" } else { "frames" };
             let unit_w =
-                measure_text_width(unit, FontRole::Ui, 11.0, 600, 0.0, state.font_config).max(32.0);
-            let chip_w = 8.0 + count_w + 4.0 + unit_w + 11.0;
+                measure_text_width(unit, FontRole::Mono, 10.5, 600, 0.0, state.font_config)
+                    .max(32.0);
+            let chip_w = 9.0 + count_w + 4.0 + unit_w + 9.0;
             let title_txt = "Burst Capturing";
             let title_w =
                 measure_text_width(title_txt, FontRole::Ui, 12.0, 600, 0.0, state.font_config);
             let (pts_txt, pts_w) = if let Some(ref p) = state.recording_pts {
                 let t = format!("({p})");
-                let w = measure_text_width(&t, FontRole::Ui, 11.0, 500, 0.0, state.font_config);
+                let w = measure_text_width(&t, FontRole::Mono, 11.0, 500, 0.0, state.font_config);
                 (Some(t), w + 6.0)
             } else {
                 (None, 0.0)
             };
-            let pill_w = (12.0 + 14.0 + 18.0 + title_w + pts_w + 12.0 + chip_w + 12.0).max(229.6);
-            let rect = RectPx::new((main_w - pill_w) * 0.5, 48.0, pill_w, 30.0);
+            let pill_h = 32.0;
+            let pill_w = (12.0 + 14.0 + 9.0 + title_w + pts_w + 9.0 + chip_w + 7.0).max(220.0);
+            let rect = RectPx::new((main_w - pill_w) * 0.5, 48.0, pill_w, pill_h);
             let pill_cp = b.checkpoint();
-            let mut burst_glass = GlassRect::new(
-                rect.x,
-                rect.y,
-                rect.width,
-                rect.height,
-                RootTokens::RADIUS_FULL,
-                ThemeMode::Dark,
-            )
-            .with_backdrop_rule(CssBackdropRule::RecordingIndicator, ThemeMode::Dark);
-            if theme.mode == ThemeMode::Light {
-                burst_glass.fill_color_0 = theme.volume_osd_bg;
-                burst_glass.fill_color_1 = theme.volume_osd_bg;
-                burst_glass.border_color_0 = rgba(255, 255, 255, 0.14);
-                burst_glass.border_color_1 = rgba(255, 255, 255, 0.14);
-                burst_glass.border_color_2 = rgba(255, 255, 255, 0.14);
-            }
+            let burst_glass = hud_frosted_glass(
+                rect,
+                [pill_h * 0.5; 4],
+                rgba(14, 17, 24, 0.72),
+                rgba(255, 255, 255, 0.12),
+                false,
+            );
             b.push_custom_glass(
                 "recording-burst-pill",
                 ZIndex::RECORDING_BURST_PILL,
@@ -4559,19 +4916,19 @@ fn build_overlays(
                 ZIndex::RECORDING_BURST_PILL,
                 SvgId::RecordingCam,
                 SvgVariant::Default,
-                RectPx::new(rect.x + 12.0, rect.y + 8.0, 14.0, 14.0),
+                RectPx::new(rect.x + 12.0, rect.y + 9.0, 14.0, 14.0),
                 [0xff, 0x3b, 0x30, cam_alpha],
                 None,
             );
             b.push_text(
                 "recording-burst-title",
                 ZIndex::RECORDING_BURST_PILL,
-                RectPx::new(rect.x + 36.0, rect.y + 6.0, title_w + 2.0, 18.0),
+                RectPx::new(rect.x + 35.0, rect.y + 7.0, title_w + 2.0, 18.0),
                 title_txt,
                 FontRole::Ui,
                 12.0,
                 600,
-                [1.0; 4],
+                rgba(255, 255, 255, 0.96),
                 TextAlign::Left,
                 None,
             );
@@ -4579,28 +4936,28 @@ fn build_overlays(
                 b.push_text(
                     "recording-burst-pts",
                     ZIndex::RECORDING_BURST_PILL,
-                    RectPx::new(rect.x + 36.0 + title_w + 6.0, rect.y + 6.5, pts_w, 18.0),
+                    RectPx::new(rect.x + 35.0 + title_w + 6.0, rect.y + 7.5, pts_w, 17.0),
                     pts,
-                    FontRole::Ui,
+                    FontRole::Mono,
                     11.0,
                     500,
-                    rgba(255, 255, 255, 0.65),
+                    rgba(255, 255, 255, 0.58),
                     TextAlign::Left,
                     None,
                 );
             }
             let badge_r = RectPx::new(
-                rect.x + rect.width - chip_w - 12.0,
+                rect.x + rect.width - chip_w - 7.0,
                 rect.y + 5.0,
                 chip_w,
-                20.0,
+                22.0,
             );
             b.push_solid(
                 "recording-burst-badge-bg",
                 ZIndex::RECORDING_BURST_PILL,
                 badge_r,
                 rgba(255, 255, 255, 0.10),
-                [999.0; 4],
+                [11.0; 4],
                 1.0,
                 rgba(255, 255, 255, 0.10),
                 None,
@@ -4609,9 +4966,9 @@ fn build_overlays(
                 b.push_text(
                     "recording-burst-count-flash",
                     ZIndex::RECORDING_BURST_PILL,
-                    RectPx::new(badge_r.x + 8.0, badge_r.y + 2.0, count_w, 16.0),
+                    RectPx::new(badge_r.x + 9.0, badge_r.y + 3.0, count_w, 16.0),
                     format!("{count}"),
-                    FontRole::Ui,
+                    FontRole::Mono,
                     count_font,
                     700,
                     [1.0, 0.25, 0.25, flash_ratio.clamp(0.4, 1.0)],
@@ -4622,9 +4979,9 @@ fn build_overlays(
             b.push_text(
                 "recording-burst-count",
                 ZIndex::RECORDING_BURST_PILL,
-                RectPx::new(badge_r.x + 8.0, badge_r.y + 2.0, count_w, 16.0),
+                RectPx::new(badge_r.x + 9.0, badge_r.y + 3.0, count_w, 16.0),
                 format!("{count}"),
-                FontRole::Ui,
+                FontRole::Mono,
                 count_font,
                 700,
                 [1.0; 4],
@@ -4635,16 +4992,16 @@ fn build_overlays(
                 "recording-burst-unit",
                 ZIndex::RECORDING_BURST_PILL,
                 RectPx::new(
-                    badge_r.x + 8.0 + count_w + 4.0,
-                    badge_r.y + 2.5,
+                    badge_r.x + 9.0 + count_w + 4.0,
+                    badge_r.y + 3.5,
                     unit_w,
                     15.0,
                 ),
                 unit,
-                FontRole::Ui,
+                FontRole::Mono,
                 10.5,
-                500,
-                rgba(255, 255, 255, 0.65),
+                600,
+                rgba(255, 255, 255, 0.72),
                 TextAlign::Left,
                 None,
             );
@@ -4665,72 +5022,90 @@ fn build_overlays(
             }
         }
         RecordingIndicatorMode::ClipActive { elapsed_ds } => {
-            // Flush top-center bezel tab (`border-radius: 0 0 10px 10px`, `main.css:768-860`)
-            let rect = RectPx::new((main_w - 110.0) * 0.5, 0.0, 110.0, 28.0);
-            let mut glass =
-                GlassRect::new(rect.x, rect.y, rect.width, rect.height, 0.0, theme.mode)
-                    .with_chameleon_skin(ChameleonSkin::None, theme.mode)
-                    .with_backdrop_rule(CssBackdropRule::RecordingClipActive, theme.mode);
-            glass.corner_radii = [0.0, 0.0, 10.0, 10.0];
-            glass.border_width = 0.0;
+            // Single clean Frosted Cinema top bezel notch (zero double-stacked opaque box,
+            // dynamic auto-width, pulsing REC dot).
+            let mins = elapsed_ds / 600;
+            let secs = (elapsed_ds % 600) / 10;
+            let tenths = elapsed_ds % 10;
+            let timer_str = format!("{mins:02}:{secs:02}.{tenths}");
+            let timer_w = measure_text_width(&timer_str, FontRole::Mono, 12.0, 700, 0.36, state.font_config);
+            let notch_h = 30.0;
+            let notch_w = (12.0 + 7.0 + 9.0 + timer_w + 10.0 + 1.0 + 10.0 + 20.0 + 8.0).max(122.0);
+            let rect = RectPx::new((main_w - notch_w) * 0.5, 0.0, notch_w, notch_h);
+            // Shift glass up by 1px and clip at y >= 0 so `border-top: none` draws cleanly on a single surface.
+            let glass = hud_frosted_glass(
+                RectPx::new(rect.x, -1.0, rect.width, rect.height + 1.0),
+                [0.0, 0.0, 11.0, 11.0],
+                rgba(12, 15, 22, 0.80),
+                rgba(255, 255, 255, 0.12),
+                true,
+            );
+            let notch_clip = RectPx::new(rect.x - 24.0, 0.0, rect.width + 48.0, rect.height + 28.0);
             b.push_custom_glass(
                 "recording-clip-bezel-tab",
                 ZIndex::MODAL_OVERLAY,
                 glass,
                 Some(CssBackdropRule::RecordingClipActive),
+                Some(notch_clip),
+            );
+            // Breathing red REC indicator dot
+            let dot_alpha = rec_breath.opacity.clamp(0.45, 1.0);
+            let dot_cx = rect.x + 12.0 + 3.5;
+            let dot_cy = rect.y + notch_h * 0.5;
+            b.push_solid(
+                "recording-clip-rec-glow",
+                ZIndex::MODAL_OVERLAY,
+                RectPx::new(dot_cx - 6.0, dot_cy - 6.0, 12.0, 12.0),
+                rgba(255, 59, 48, 0.32 * dot_alpha),
+                [6.0; 4],
+                0.0,
+                [0.0; 4],
                 None,
             );
-            // `border-top: none !important` (`main.css:775`): extend y=-1 clipped to y>=0 so no top border draws.
             b.push_solid(
-                "recording-clip-bezel-bg",
+                "recording-clip-rec-dot",
                 ZIndex::MODAL_OVERLAY,
-                RectPx::new(rect.x, -1.0, rect.width, rect.height + 1.0),
-                rgba(10, 12, 18, 0.92),
-                [0.0, 0.0, 10.0, 10.0],
-                1.0,
-                rgba(255, 255, 255, 0.15),
-                Some(RectPx::new(
-                    rect.x - 1.0,
-                    0.0,
-                    rect.width + 2.0,
-                    rect.height + 1.0,
-                )),
+                RectPx::new(dot_cx - 3.5, dot_cy - 3.5, 7.0, 7.0),
+                rgba(255, 59, 48, dot_alpha),
+                [3.5; 4],
+                0.0,
+                [0.0; 4],
+                None,
             );
-            let mins = elapsed_ds / 600;
-            let secs = (elapsed_ds % 600) / 10;
-            let tenths = elapsed_ds % 10;
+            let timer_x = rect.x + 12.0 + 7.0 + 9.0;
             b.push_text_spaced(
                 "recording-clip-timer",
                 ZIndex::MODAL_OVERLAY,
-                RectPx::new(rect.x + 10.0, 5.0, 54.0, 18.0),
-                format!("{mins:02}:{secs:02}.{tenths}"),
+                RectPx::new(timer_x, rect.y + 6.0, timer_w + 4.0, 18.0),
+                timer_str,
                 FontRole::Mono,
                 12.0,
                 700,
-                0.48,
+                0.36,
                 [1.0; 4],
                 TextAlign::Left,
                 None,
             );
+            let div_x = rect.x + rect.width - 8.0 - 20.0 - 10.0 - 1.0;
             b.push_solid(
                 "recording-clip-divider",
                 ZIndex::MODAL_OVERLAY,
-                RectPx::new(rect.x + 69.0, 8.0, 1.0, 12.0),
-                rgba(255, 255, 255, 0.2),
+                RectPx::new(div_x, rect.y + 9.0, 1.0, 12.0),
+                rgba(255, 255, 255, 0.16),
                 [0.0; 4],
                 0.0,
                 [0.0; 4],
                 None,
             );
-            let stop_rect = RectPx::new(rect.x + rect.width - 30.0, 4.0, 20.0, 20.0);
+            let stop_rect = RectPx::new(rect.x + rect.width - 28.0, rect.y + 5.0, 20.0, 20.0);
             let stop_cp = b.checkpoint();
-            let stop_alpha = rec_breath.opacity.clamp(0.65, 1.0);
+            let stop_alpha = rec_breath.opacity.clamp(0.75, 1.0);
             b.push_solid(
                 "recording-stop-btn-bg",
                 ZIndex::RECORDING_STOP_BTN,
                 stop_rect,
                 rgba(225, 29, 72, stop_alpha),
-                [5.0; 4],
+                [6.0; 4],
                 0.0,
                 [0.0; 4],
                 None,
@@ -4740,7 +5115,7 @@ fn build_overlays(
                 ZIndex::RECORDING_STOP_BTN,
                 SvgId::RecordingStopSquare,
                 SvgVariant::Default,
-                RectPx::new(stop_rect.x + 5.0, stop_rect.y + 5.0, 10.0, 10.0),
+                RectPx::new(stop_rect.x + 5.5, stop_rect.y + 5.5, 9.0, 9.0),
                 [255; 4],
                 None,
             );
@@ -4750,7 +5125,6 @@ fn build_overlays(
                 stop_rect.expanded(6.0),
                 CursorHint::Pointer,
             );
-            // Electron `.recording-stop-btn.btn-pop` spring (recordingBtnPop).
             if state.anim.clip_stop_pop_t > 0.0 {
                 let t = 1.0 - (state.anim.clip_stop_pop_t / 0.4).clamp(0.0, 1.0);
                 let kf = evaluate_keyframe(KeyframeId::RecordingBtnPop, t, state.motion_profile);
@@ -4769,53 +5143,64 @@ fn build_overlays(
             } else {
                 0.0
             };
-            let rect = RectPx::new((main_w - 110.0) * 0.5, exit_y, 110.0, 28.0);
-            let mut glass =
-                GlassRect::new(rect.x, rect.y, rect.width, rect.height, 0.0, theme.mode)
-                    .with_chameleon_skin(ChameleonSkin::None, theme.mode)
-                    .with_backdrop_rule(CssBackdropRule::RecordingClipActive, theme.mode);
-            glass.corner_radii = [0.0, 0.0, 10.0, 10.0];
-            glass.border_width = 0.0;
+            let saving_txt = "Saving clip...";
+            let saving_w =
+                measure_text_width(saving_txt, FontRole::Ui, 12.0, 600, 0.0, state.font_config);
+            let notch_h = 30.0;
+            let notch_w = (12.0 + saving_w + 10.0 + 1.0 + 10.0 + 20.0 + 8.0).max(146.0);
+            let rect = RectPx::new((main_w - notch_w) * 0.5, exit_y, notch_w, notch_h);
+            let glass = hud_frosted_glass(
+                RectPx::new(rect.x, rect.y - 1.0, rect.width, rect.height + 1.0),
+                [0.0, 0.0, 11.0, 11.0],
+                rgba(12, 15, 22, 0.80),
+                rgba(255, 255, 255, 0.12),
+                true,
+            );
+            let notch_clip = RectPx::new(
+                rect.x - 24.0,
+                rect.y.max(0.0),
+                rect.width + 48.0,
+                rect.height + 28.0,
+            );
             b.push_custom_glass(
                 "recording-clip-bezel-tab",
                 ZIndex::MODAL_OVERLAY,
                 glass,
                 Some(CssBackdropRule::RecordingClipActive),
-                None,
-            );
-            b.push_solid(
-                "recording-clip-bezel-bg",
-                ZIndex::MODAL_OVERLAY,
-                RectPx::new(rect.x, rect.y - 1.0, rect.width, rect.height + 1.0),
-                rgba(10, 12, 18, 0.92),
-                [0.0, 0.0, 10.0, 10.0],
-                1.0,
-                rgba(255, 255, 255, 0.15),
-                Some(RectPx::new(
-                    rect.x - 1.0,
-                    rect.y,
-                    rect.width + 2.0,
-                    rect.height + 1.0,
-                )),
+                Some(notch_clip),
             );
             b.push_text(
                 "recording-clip-saving-lbl",
                 ZIndex::MODAL_OVERLAY,
-                RectPx::new(rect.x + 8.0, rect.y + 5.0, 70.0, 18.0),
-                "Saving clip...",
+                RectPx::new(rect.x + 12.0, rect.y + 6.0, saving_w + 4.0, 18.0),
+                saving_txt,
                 FontRole::Ui,
-                11.5,
+                12.0,
                 600,
-                [1.0; 4],
+                rgba(255, 255, 255, 0.92),
                 TextAlign::Left,
                 None,
             );
-            let stop_rect = RectPx::new(rect.x + rect.width - 30.0, rect.y + 4.0, 20.0, 20.0);
+            let div_x = rect.x + rect.width - 8.0 - 20.0 - 10.0 - 1.0;
+            b.push_solid(
+                "recording-clip-divider",
+                ZIndex::MODAL_OVERLAY,
+                RectPx::new(div_x, rect.y + 9.0, 1.0, 12.0),
+                rgba(255, 255, 255, 0.16),
+                [0.0; 4],
+                0.0,
+                [0.0; 4],
+                None,
+            );
+            let stop_rect = RectPx::new(rect.x + rect.width - 28.0, rect.y + 5.0, 20.0, 20.0);
             let morph_t = (1.0 - (state.anim.clip_folder_t / 0.35)).clamp(0.0, 1.0);
+            // Keep button crisp crimson (#e11d48) while saving spinner is visible and transition
+            // cleanly into emerald (#10b981) right around the icon flip at morph_t == 0.5.
+            let color_t = ((morph_t - 0.35) / 0.30).clamp(0.0, 1.0);
             let stop_color = [
-                0.88 * (1.0 - morph_t) + 0.16 * morph_t,
-                0.12 * (1.0 - morph_t) + 0.75 * morph_t,
-                0.28 * (1.0 - morph_t) + 0.36 * morph_t,
+                0.882 * (1.0 - color_t) + 0.063 * color_t,
+                0.114 * (1.0 - color_t) + 0.725 * color_t,
+                0.282 * (1.0 - color_t) + 0.506 * color_t,
                 1.0,
             ];
             b.push_solid(
@@ -4823,19 +5208,20 @@ fn build_overlays(
                 ZIndex::RECORDING_STOP_BTN,
                 stop_rect,
                 stop_color,
-                [5.0; 4],
+                [6.0; 4],
                 0.0,
                 [0.0; 4],
                 None,
             );
             if morph_t < 0.5 {
-                b.push_svg(
-                    "recording-stop-square",
+                b.push_svg_rotated(
+                    "recording-clip-saving-spinner",
                     ZIndex::RECORDING_STOP_BTN,
-                    SvgId::RecordingStopSquare,
+                    SvgId::ToastSpinnerArc,
                     SvgVariant::Default,
-                    RectPx::new(stop_rect.x + 5.0, stop_rect.y + 5.0, 10.0, 10.0),
+                    RectPx::new(stop_rect.x + 4.0, stop_rect.y + 4.0, 12.0, 12.0),
                     [255; 4],
+                    state.anim.spinner_phase * 360.0,
                     None,
                 );
             } else {
@@ -4844,7 +5230,7 @@ fn build_overlays(
                     ZIndex::RECORDING_STOP_BTN,
                     SvgId::RecordingStopFolder,
                     SvgVariant::Default,
-                    RectPx::new(stop_rect.x + 4.0, stop_rect.y + 4.0, 12.0, 12.0),
+                    RectPx::new(stop_rect.x + 4.5, stop_rect.y + 4.5, 11.0, 11.0),
                     [255; 4],
                     None,
                 );
@@ -4858,24 +5244,28 @@ fn build_overlays(
                 } else {
                     format!("{n} Frames")
                 };
-                let pill_w = 248.0;
-                let rect = RectPx::new((main_w - pill_w) * 0.5, 48.0, pill_w, 30.0);
-                let mut saved_glass = GlassRect::new(
-                    rect.x,
-                    rect.y,
-                    rect.width,
-                    rect.height,
-                    RootTokens::RADIUS_FULL,
-                    ThemeMode::Dark,
-                )
-                .with_backdrop_rule(CssBackdropRule::RecordingIndicator, ThemeMode::Dark);
-                if theme.mode == ThemeMode::Light {
-                    saved_glass.fill_color_0 = theme.volume_osd_bg;
-                    saved_glass.fill_color_1 = theme.volume_osd_bg;
-                    saved_glass.border_color_0 = rgba(255, 255, 255, 0.14);
-                    saved_glass.border_color_1 = rgba(255, 255, 255, 0.14);
-                    saved_glass.border_color_2 = rgba(255, 255, 255, 0.14);
-                }
+                let label_txt = "Saved to Screenshots";
+                let label_w =
+                    measure_text_width(label_txt, FontRole::Ui, 12.0, 600, 0.0, state.font_config);
+                let chip_txt_w = measure_text_width(
+                    &count_txt,
+                    FontRole::Mono,
+                    11.0,
+                    600,
+                    0.0,
+                    state.font_config,
+                );
+                let chip_w = (chip_txt_w + 18.0).max(64.0);
+                let pill_h = 32.0;
+                let pill_w = (12.0 + 14.0 + 9.0 + label_w + 9.0 + chip_w + 7.0).max(248.0);
+                let rect = RectPx::new((main_w - pill_w) * 0.5, 48.0, pill_w, pill_h);
+                let saved_glass = hud_frosted_glass(
+                    rect,
+                    [pill_h * 0.5; 4],
+                    rgba(14, 17, 24, 0.72),
+                    rgba(255, 255, 255, 0.12),
+                    false,
+                );
                 b.push_custom_glass(
                     "recording-saved-pill",
                     ZIndex::RECORDING_BURST_PILL,
@@ -4883,47 +5273,53 @@ fn build_overlays(
                     Some(CssBackdropRule::RecordingIndicator),
                     None,
                 );
+                // Emerald folder logo on the left per user decision (Card 05)
                 b.push_svg(
                     "recording-saved-folder",
                     ZIndex::RECORDING_BURST_PILL,
                     SvgId::RecordingSavedFolder,
                     SvgVariant::Default,
-                    RectPx::new(rect.x + 12.0, rect.y + 8.0, 14.0, 14.0),
+                    RectPx::new(rect.x + 12.0, rect.y + 9.0, 14.0, 14.0),
                     [0x34, 0xd3, 0x99, 255],
                     None,
                 );
                 b.push_text(
                     "recording-saved-text",
                     ZIndex::RECORDING_BURST_PILL,
-                    RectPx::new(rect.x + 32.0, rect.y + 6.0, 142.0, 18.0),
-                    "Saved to Screenshots",
+                    RectPx::new(rect.x + 35.0, rect.y + 7.0, label_w + 2.0, 18.0),
+                    label_txt,
                     FontRole::Ui,
                     12.0,
                     600,
-                    [1.0; 4],
+                    rgba(255, 255, 255, 0.96),
                     TextAlign::Left,
                     None,
                 );
-                let badge_r = RectPx::new(rect.x + 174.0, rect.y + 5.0, 64.0, 20.0);
+                let badge_r = RectPx::new(
+                    rect.x + rect.width - chip_w - 7.0,
+                    rect.y + 5.0,
+                    chip_w,
+                    22.0,
+                );
                 b.push_solid(
                     "recording-saved-count-bg",
                     ZIndex::RECORDING_BURST_PILL,
                     badge_r,
                     rgba(52, 211, 153, 0.16),
-                    [999.0; 4],
+                    [11.0; 4],
                     1.0,
-                    rgba(52, 211, 153, 0.35),
+                    rgba(52, 211, 153, 0.36),
                     None,
                 );
                 b.push_text(
                     "recording-saved-count",
                     ZIndex::RECORDING_BURST_PILL,
-                    RectPx::new(badge_r.x + 4.0, badge_r.y + 2.0, badge_r.width - 8.0, 16.0),
+                    RectPx::new(badge_r.x + 4.0, badge_r.y + 3.0, badge_r.width - 8.0, 16.0),
                     count_txt,
-                    FontRole::Ui,
-                    10.5,
+                    FontRole::Mono,
+                    11.0,
                     600,
-                    rgba8(0x34, 0xd3, 0x99, 255),
+                    rgba8(0x6e, 0xe7, 0xb7, 255),
                     TextAlign::Center,
                     None,
                 );
@@ -4934,55 +5330,59 @@ fn build_overlays(
                     CursorHint::Pointer,
                 );
             } else {
-                // Clip saved morph (`main.css:908-935`, `controls.js:1798-1840`): green folder morph in flush bezel tab
-                let rect = RectPx::new((main_w - 110.0) * 0.5, 0.0, 110.0, 28.0);
-                let mut glass =
-                    GlassRect::new(rect.x, rect.y, rect.width, rect.height, 0.0, theme.mode)
-                        .with_chameleon_skin(ChameleonSkin::None, theme.mode)
-                        .with_backdrop_rule(CssBackdropRule::RecordingClipActive, theme.mode);
-                glass.corner_radii = [0.0, 0.0, 10.0, 10.0];
-                glass.border_width = 0.0;
+                // Clip saved morph: single clean emerald-bordered frosted bezel notch
+                let saved_txt = "Saved";
+                let saved_w =
+                    measure_text_width(saved_txt, FontRole::Ui, 12.0, 600, 0.0, state.font_config);
+                let notch_h = 30.0;
+                let notch_w = (12.0 + saved_w + 10.0 + 1.0 + 10.0 + 20.0 + 8.0).max(106.0);
+                let rect = RectPx::new((main_w - notch_w) * 0.5, 0.0, notch_w, notch_h);
+                let glass = hud_frosted_glass(
+                    RectPx::new(rect.x, -1.0, rect.width, rect.height + 1.0),
+                    [0.0, 0.0, 11.0, 11.0],
+                    rgba(12, 15, 22, 0.80),
+                    rgba(52, 211, 153, 0.45),
+                    true,
+                );
+                let notch_clip =
+                    RectPx::new(rect.x - 24.0, 0.0, rect.width + 48.0, rect.height + 28.0);
                 b.push_custom_glass(
                     "recording-saved-pill",
                     ZIndex::MODAL_OVERLAY,
                     glass,
                     Some(CssBackdropRule::RecordingClipActive),
-                    None,
-                );
-                b.push_solid(
-                    "recording-clip-saved-bg",
-                    ZIndex::MODAL_OVERLAY,
-                    RectPx::new(rect.x, -1.0, rect.width, rect.height + 1.0),
-                    rgba(10, 12, 18, 0.92),
-                    [0.0, 0.0, 10.0, 10.0],
-                    1.0,
-                    rgba(16, 185, 129, 0.45),
-                    Some(RectPx::new(
-                        rect.x - 1.0,
-                        0.0,
-                        rect.width + 2.0,
-                        rect.height + 1.0,
-                    )),
+                    Some(notch_clip),
                 );
                 b.push_text(
                     "recording-saved-text",
                     ZIndex::MODAL_OVERLAY,
-                    RectPx::new(rect.x + 10.0, 5.0, 58.0, 18.0),
-                    "Saved",
+                    RectPx::new(rect.x + 12.0, rect.y + 6.0, saved_w + 4.0, 18.0),
+                    saved_txt,
                     FontRole::Ui,
                     12.0,
                     600,
-                    rgba8(0x34, 0xd3, 0x99, 255),
+                    rgba8(0x6e, 0xe7, 0xb7, 255),
                     TextAlign::Left,
                     None,
                 );
-                let folder_btn = RectPx::new(rect.x + rect.width - 30.0, 4.0, 20.0, 20.0);
+                let div_x = rect.x + rect.width - 8.0 - 20.0 - 10.0 - 1.0;
+                b.push_solid(
+                    "recording-clip-divider",
+                    ZIndex::MODAL_OVERLAY,
+                    RectPx::new(div_x, rect.y + 9.0, 1.0, 12.0),
+                    rgba(255, 255, 255, 0.16),
+                    [0.0; 4],
+                    0.0,
+                    [0.0; 4],
+                    None,
+                );
+                let folder_btn = RectPx::new(rect.x + rect.width - 28.0, rect.y + 5.0, 20.0, 20.0);
                 b.push_solid(
                     "recording-saved-folder-bg",
                     ZIndex::RECORDING_STOP_BTN,
                     folder_btn,
                     rgba8(0x10, 0xb9, 0x81, 255),
-                    [5.0; 4],
+                    [6.0; 4],
                     0.0,
                     [0.0; 4],
                     None,
@@ -4992,7 +5392,7 @@ fn build_overlays(
                     ZIndex::RECORDING_STOP_BTN,
                     SvgId::RecordingStopFolder,
                     SvgVariant::Default,
-                    RectPx::new(folder_btn.x + 4.0, folder_btn.y + 4.0, 12.0, 12.0),
+                    RectPx::new(folder_btn.x + 4.5, folder_btn.y + 4.5, 11.0, 11.0),
                     [255; 4],
                     None,
                 );
@@ -5007,25 +5407,31 @@ fn build_overlays(
     }
 
     // Screenshot Preview & Delete/Restore Carousel
-    let top = if state.stats_overlay.visible {
-        296.0
+    let (card_x, top, card_w, preview_img_h) = if state.mini_player {
+        let x = 10.0_f32;
+        let t = 36.0_f32;
+        let cw = (w * 0.30).clamp(108.0, 180.0);
+        let aspect = state.video_aspect_ratio.clamp(0.5, 2.5);
+        let img_h = ((cw - 8.0) / aspect).clamp(54.0, (h - t - 52.0).max(54.0));
+        (x, t, cw, img_h)
     } else {
-        86.0
+        let t = if state.stats_overlay.visible {
+            296.0
+        } else {
+            86.0
+        };
+        let aspect = state.video_aspect_ratio.clamp(0.5, 2.5);
+        let img_h = (252.0_f32 / aspect).clamp(90.0, 260.0);
+        (24.0_f32, t, 260.0_f32, img_h)
     };
     let mut notice_anchor_y: Option<f32> = None;
-    let preview_aspect = state.video_aspect_ratio.clamp(0.5, 2.5);
-    let preview_img_w = 252.0_f32;
-    let preview_img_h = (preview_img_w / preview_aspect).clamp(90.0, 260.0);
+    let preview_img_w = card_w - 8.0;
     let preview_card_h = preview_img_h + 8.0;
-    match if state.mini_player {
-        CarouselMode::Hidden
-    } else {
-        state.carousel_mode
-    } {
+    match state.carousel_mode {
         CarouselMode::Hidden => {}
         CarouselMode::SinglePreview => {
             let preview_cp = b.checkpoint();
-            let rect = RectPx::new(24.0, top, 260.0, preview_card_h);
+            let rect = RectPx::new(card_x, top, card_w, preview_card_h);
             notice_anchor_y = Some(rect.y + rect.height + 10.0);
             b.push_glass(
                 "screenshot-preview",
@@ -5276,9 +5682,9 @@ fn build_overlays(
             // Compact top-left widget (`top: 86px, left: 24px, width: 260px`)
             // matching golden `overlay-screenshot-carousel-1280x720.png`
             let carousel_cp = b.checkpoint();
-            let cw = 260.0_f32;
+            let cw = card_w;
             let ch = preview_card_h;
-            let rect = RectPx::new(24.0, top, cw, ch);
+            let rect = RectPx::new(card_x, top, cw, ch);
             notice_anchor_y = Some(rect.y + ch + 10.0);
             let is_restoring_carousel = state.carousel_mode == CarouselMode::RestoreCarousel
                 && state
@@ -5565,35 +5971,80 @@ fn build_overlays(
     if let Some(notice) = &state.screenshot_notice {
         let notice_cp = b.checkpoint();
         let ny = notice_anchor_y.unwrap_or(top);
-        let nw = (measure_text_width(notice, FontRole::Ui, 12.0, 500, 0.2, state.font_config)
-            + 28.0)
-            .clamp(120.0, 260.0);
-        let nrect = RectPx::new(24.0, ny, nw, 30.0);
-        b.push_solid(
+        let lower_notice = notice.to_ascii_lowercase();
+        let notice_icon = if lower_notice.contains("restore") {
+            Some(SvgId::NoticeUndo)
+        } else if lower_notice.contains("delete") {
+            Some(SvgId::NoticeCameraOff)
+        } else {
+            None
+        };
+        let (font_sz, pad_x, icon_sz, icon_gap, min_nw, max_nw, nh) = if state.mini_player {
+            (
+                11.0,
+                10.0,
+                12.0,
+                6.0,
+                110.0,
+                (w - card_x * 2.0).clamp(110.0, 250.0),
+                28.0,
+            )
+        } else {
+            (12.0, 12.0, 14.0, 8.0, 120.0, 280.0, 32.0)
+        };
+        let icon_total = if notice_icon.is_some() {
+            icon_sz + icon_gap
+        } else {
+            0.0
+        };
+        let txt_w = measure_text_width(notice, FontRole::Ui, font_sz, 500, 0.1, state.font_config);
+        let nw = (pad_x + icon_total + txt_w + pad_x + 2.0).clamp(min_nw, max_nw);
+        let nrect = RectPx::new(card_x, ny, nw, nh);
+        let notice_glass = hud_frosted_glass(
+            nrect,
+            [nh * 0.5; 4],
+            rgba(14, 17, 24, 0.72),
+            rgba(255, 255, 255, 0.12),
+            false,
+        );
+        b.push_custom_glass(
             "screenshot-notice",
             ZIndex::SCREENSHOT_NOTICE,
-            nrect,
-            rgba(14, 16, 22, 0.85),
-            [9.0; 4],
-            1.0,
-            rgba(255, 255, 255, 0.16),
+            notice_glass,
+            Some(CssBackdropRule::ScreenshotNotice),
             None,
         );
+        if let Some(svg_id) = notice_icon {
+            b.push_svg(
+                "screenshot-notice-icon",
+                ZIndex::SCREENSHOT_NOTICE,
+                svg_id,
+                SvgVariant::Default,
+                RectPx::new(
+                    nrect.x + pad_x,
+                    nrect.y + (nh - icon_sz) * 0.5,
+                    icon_sz,
+                    icon_sz,
+                ),
+                [255, 255, 255, 184],
+                None,
+            );
+        }
         b.push_text_spaced(
             "screenshot-notice-text",
             ZIndex::SCREENSHOT_NOTICE,
             RectPx::new(
-                nrect.x + 14.0,
+                nrect.x + pad_x + icon_total,
                 nrect.y,
-                (nrect.width - 28.0).max(24.0),
+                (nrect.width - pad_x * 2.0 - icon_total).max(24.0),
                 nrect.height,
             ),
             notice.clone(),
             FontRole::Ui,
-            12.0,
+            font_sz,
             500,
-            0.2,
-            [1.0, 1.0, 1.0, 0.95],
+            0.1,
+            [1.0, 1.0, 1.0, 0.96],
             TextAlign::Left,
             None,
         );
@@ -5629,21 +6080,30 @@ fn build_overlays(
         }
     }
 
-    // Toast Stack (max 3, bottom: 80px centered horizontally per `animations.css:178-202`)
+    // Unified Frosted Cinema Toast Stack (max 3, bottom: 80px centered horizontally,
+    // variable-height aware stacking with 8px vertical gap).
+    let mut toast_stack_bottom_y = h - 80.0;
     for (i, toast) in state.toasts.iter().take(MAX_VISIBLE_TOASTS).enumerate() {
         let toast_cp = b.checkpoint();
         let is_update_avail = toast.kind == ToastKind::UpdateAvailable;
         let is_update_ok = toast.kind == ToastKind::UpdateSuccess;
-        let is_update = is_update_avail || is_update_ok;
         let is_error = toast.kind == ToastKind::Error || !toast.actions.is_empty();
-        let text_w = measure_text_width(
-            &toast.message,
-            FontRole::Ui,
-            13.0,
-            500,
-            0.0,
-            state.font_config,
-        );
+        let fg = rgba(255, 255, 255, 0.96);
+
+        let ClassifiedInfoToast {
+            message: display_msg,
+            icon: info_icon,
+            tone: info_tone,
+        } = if !is_update_avail && !is_update_ok && !is_error {
+            classify_info_toast(&toast.message)
+        } else {
+            ClassifiedInfoToast {
+                message: toast.message.clone(),
+                icon: None,
+                tone: InfoToastTone::Neutral,
+            }
+        };
+        let text_w = measure_text_width(&display_msg, FontRole::Ui, 13.0, 500, 0.0, state.font_config);
         let ver_str = toast.version_tag.as_deref().map(|v| {
             if v.starts_with('v') {
                 v.to_string()
@@ -5652,20 +6112,23 @@ fn build_overlays(
             }
         });
         let ver_w = ver_str.as_deref().map_or(0.0, |v| {
-            measure_text_width(v, FontRole::Mono, 11.0, 600, 0.0, state.font_config) + 20.0
+            measure_text_width(v, FontRole::Mono, 10.5, 600, 0.0, state.font_config) + 14.0
         });
         let action_lbl = if toast.downloading {
             "Updating..."
         } else {
-            "Update Now"
+            "Update"
         };
         let action_w = if is_update_avail {
-            measure_text_width(action_lbl, FontRole::Ui, 11.5, 600, 0.0, state.font_config) + 34.0
+            let lbl_w = measure_text_width(action_lbl, FontRole::Ui, 11.5, 600, 0.0, state.font_config);
+            if toast.downloading {
+                (10.0 + 12.0 + 6.0 + lbl_w + 10.0).max(86.0)
+            } else {
+                (lbl_w + 20.0).max(58.0)
+            }
         } else {
             0.0
         };
-        // Error toasts may carry up to two action buttons. Measure them before
-        // sizing the pill so the message and the action row cannot overlap.
         let action_widths: Vec<f32> = if is_error {
             toast
                 .actions
@@ -5678,144 +6141,203 @@ fn build_overlays(
                         600,
                         0.0,
                         state.font_config,
-                    ) + 16.0)
-                        .max(52.0)
+                    ) + 20.0)
+                        .max(54.0)
                 })
                 .collect()
         } else {
             Vec::new()
         };
-        let actions_total: f32 = action_widths.iter().map(|width| width + 6.0).sum();
-        let tw = if is_update_avail {
-            (40.0 + text_w + 10.0 + ver_w + action_w + 36.0).clamp(280.0, (w - 24.0).min(560.0))
+        let actions_group_w: f32 = if action_widths.is_empty() {
+            0.0
+        } else {
+            action_widths.iter().sum::<f32>()
+                + (action_widths.len().saturating_sub(1) as f32) * 6.0
+        };
+        let actions_slot_w = if actions_group_w > 0.0 {
+            actions_group_w + 10.0
+        } else {
+            0.0
+        };
+
+        let wrap_line_h = (13.0_f32 * 1.35).round();
+        let (tw, th, is_multiline, text_box_h, err_actions_stacked) = if is_update_avail {
+            let ver_slot = if ver_w > 0.0 { ver_w + 8.0 } else { 0.0 };
+            let width = (12.0 + 16.0 + 9.0 + text_w + ver_slot + 10.0 + action_w + 6.0 + 20.0 + 10.0)
+                .clamp(240.0, (w - 24.0).min(560.0));
+            (width, 38.0, false, 18.0, false)
         } else if is_update_ok {
-            (38.0 + text_w + 36.0).clamp(180.0, (w - 24.0).min(460.0))
+            let width = (14.0 + 16.0 + 9.0 + text_w + 8.0 + 20.0 + 10.0)
+                .clamp(180.0, (w - 24.0).min(480.0));
+            (width, 38.0, false, 18.0, false)
         } else if is_error {
-            // 14px left pad + text + 6px gap + 28px close hit + actions + 14px right pad.
-            (text_w + 48.0 + actions_total)
-                .clamp(140.0, (w - 24.0).min(560.0))
-                .min(w - 24.0)
+            let max_err_w = (w - 24.0).min(560.0);
+            let inline_chrome_w = 14.0 + 16.0 + 9.0 + actions_slot_w + 8.0 + 20.0 + 10.0;
+            let raw_w = inline_chrome_w + text_w;
+            if raw_w <= max_err_w {
+                let width = raw_w.clamp(160.0, max_err_w);
+                (width, 38.0, false, 18.0, false)
+            } else if toast.actions.is_empty() || (max_err_w - inline_chrome_w) >= 140.0 {
+                // Multi-line error wrap alongside icon and (if present) right-aligned action buttons.
+                let avail_w = (max_err_w - inline_chrome_w).max(80.0);
+                let (mw, mh, lines) = measure_wrapped_text(
+                    &display_msg,
+                    FontRole::Ui,
+                    13.0,
+                    wrap_line_h,
+                    avail_w,
+                    500,
+                    state.font_config,
+                );
+                let multi = lines > 1;
+                let width = if multi {
+                    (inline_chrome_w + mw + 4.0).clamp(160.0, max_err_w)
+                } else {
+                    max_err_w
+                };
+                let height = (mh + 16.0).max(38.0);
+                (width, height, multi, mh, false)
+            } else {
+                // Narrow viewport with action buttons: stack actions cleanly on a 2nd row below wrapped message.
+                let top_chrome_w = 14.0 + 16.0 + 9.0 + 8.0 + 20.0 + 10.0;
+                let avail_w = (max_err_w - top_chrome_w).max(80.0);
+                let (mw, mh, _) = measure_wrapped_text(
+                    &display_msg,
+                    FontRole::Ui,
+                    13.0,
+                    wrap_line_h,
+                    avail_w,
+                    500,
+                    state.font_config,
+                );
+                let top_h = mh.max(20.0);
+                let width = (top_chrome_w + mw + 4.0)
+                    .max(39.0 + actions_group_w + 14.0)
+                    .clamp(160.0, max_err_w);
+                let height = 10.0 + top_h + 8.0 + 24.0 + 10.0;
+                (width, height, true, top_h, true)
+            }
         } else {
-            (text_w + 40.0).clamp(120.0, 320.0).min(w - 24.0)
+            // Unified Info toast: widened max 440px, monochrome SVG icon + dynamic auto-height wrap
+            let max_info_w = (w - 24.0).min(440.0);
+            let icon_slot = info_icon.map_or(0.0, |ico| ico.width + 9.0);
+            let chrome_w = 14.0 + icon_slot + 14.0;
+            let raw_w = chrome_w + text_w + 2.0;
+            if raw_w <= max_info_w {
+                let width = raw_w.clamp(76.0, max_info_w);
+                (width, 36.0, false, 18.0, false)
+            } else {
+                let avail_w = (max_info_w - chrome_w).max(80.0);
+                let (mw, mh, lines) = measure_wrapped_text(
+                    &display_msg,
+                    FontRole::Ui,
+                    13.0,
+                    wrap_line_h,
+                    avail_w,
+                    500,
+                    state.font_config,
+                );
+                let multi = lines > 1;
+                let width = (chrome_w + mw + 4.0).clamp(160.0, max_info_w);
+                let height = if multi {
+                    (mh + 16.0).max(46.0)
+                } else {
+                    36.0
+                };
+                (width, height, multi, mh, false)
+            }
         };
-        let th = 40.0;
-        let rect = RectPx::new((w - tw) * 0.5, h - 80.0 - th - (i as f32) * 48.0, tw, th);
-        let (bg, border, fg, rule) = if is_update {
-            let (bg, br, fg) = theme.update_pill_colors();
-            (bg, br, fg, Some(CssBackdropRule::ToastUpdatePill))
+
+        let rect = RectPx::new((w - tw) * 0.5, toast_stack_bottom_y - th, tw, th);
+        toast_stack_bottom_y = rect.y - 8.0;
+
+        let (glass_fill, glass_border) = if is_error {
+            (rgba(34, 13, 18, 0.84), rgba(244, 63, 94, 0.42))
+        } else if is_update_ok || info_tone == InfoToastTone::Success {
+            (rgba(11, 30, 22, 0.82), rgba(52, 211, 153, 0.38))
+        } else if info_tone == InfoToastTone::Warning {
+            (rgba(34, 24, 10, 0.82), rgba(245, 158, 11, 0.38))
         } else {
-            let (bg, br, fg) = theme.toast_colors();
-            (bg, br, fg, None)
+            (rgba(14, 17, 24, 0.76), rgba(255, 255, 255, 0.12))
         };
-        if let Some(r) = rule {
-            let _ = (bg, border);
-            b.push_glass(
-                format!("toast-{}", toast.id),
-                ZIndex::TOAST_CONTAINER,
-                rect,
-                if is_update { 20.0 } else { 10.0 },
-                Some(r),
-                ChameleonSkin::None,
-                theme,
-                None,
-            );
-        } else {
-            b.push_solid(
-                format!("toast-{}", toast.id),
-                ZIndex::TOAST_CONTAINER,
-                rect,
-                bg,
-                [10.0; 4],
-                1.0,
-                border,
-                None,
-            );
-        }
+        let corner_r = if is_multiline { 12.0 } else { th * 0.5 };
+        let toast_glass = hud_frosted_glass(rect, [corner_r; 4], glass_fill, glass_border, false);
+        b.push_custom_glass(
+            format!("toast-{}", toast.id),
+            ZIndex::TOAST_CONTAINER,
+            toast_glass,
+            Some(CssBackdropRule::ToastUpdatePill),
+            None,
+        );
+
         if is_update_avail {
-            let badge_r = RectPx::new(rect.x + 10.0, rect.y + 8.0, 24.0, 24.0);
-            b.push_solid(
-                format!("toast-icon-badge-{}", toast.id),
-                ZIndex::TOAST_CONTAINER,
-                badge_r,
-                with_alpha(theme.accent, 0.16),
-                [12.0; 4],
-                0.0,
-                [0.0; 4],
-                Some(rect),
-            );
+            // Card 08: Clean accent download icon (NO hardcoded clashing sky-blue pulse dot)
+            let ico_x = rect.x + 12.0;
             b.push_svg(
                 format!("toast-icon-{}", toast.id),
                 ZIndex::TOAST_CONTAINER,
                 SvgId::ToastUpdateBadge,
                 SvgVariant::Default,
-                RectPx::new(badge_r.x + 5.5, badge_r.y + 5.5, 13.0, 13.0),
+                RectPx::new(ico_x, rect.y + (th - 16.0) * 0.5, 16.0, 16.0),
                 rgba_f32_to_u8(theme.accent),
                 Some(rect),
             );
-            // Electron `.toast-pulse-dot` (2s pulseToastDot).
-            let dot_r = RectPx::new(badge_r.x + badge_r.width - 2.0, badge_r.y - 2.0, 6.0, 6.0);
-            let dot_cp = b.checkpoint();
-            b.push_solid(
-                format!("toast-pulse-dot-{}", toast.id),
-                ZIndex::TOAST_CONTAINER + 1,
-                dot_r,
-                rgba8(0x38, 0xbd, 0xf8, 255),
-                [3.0; 4],
-                0.0,
-                [0.0; 4],
-                Some(rect),
+            let close_r = RectPx::new(rect.x + rect.width - 30.0, rect.y + (th - 20.0) * 0.5, 20.0, 20.0);
+            let act_r = RectPx::new(
+                close_r.x - 6.0 - action_w,
+                rect.y + (th - 24.0) * 0.5,
+                action_w,
+                24.0,
             );
-            let dot_kf = evaluate_keyframe(
-                KeyframeId::PulseToastDot,
-                (state.anim.elapsed_secs / 2.0).fract(),
-                state.motion_profile,
-            );
-            b.apply_subtree_anim(dot_cp, dot_r.x + 3.0, dot_r.y + 3.0, dot_kf, false);
-            let close_r = RectPx::new(rect.x + rect.width - 28.0, rect.y + 9.0, 22.0, 22.0);
-            let act_r = RectPx::new(close_r.x - 6.0 - action_w, rect.y + 7.0, action_w, 26.0);
-            let msg_max_w = (act_r.x - (badge_r.x + badge_r.width + 8.0) - ver_w - 6.0).max(40.0);
+            let msg_x = ico_x + 16.0 + 9.0;
+            let avail_before_act = (act_r.x - 8.0 - msg_x).max(0.0);
+            let show_ver = ver_str.is_some() && avail_before_act >= ver_w + 8.0 + 48.0;
+            let ver_slot = if show_ver { ver_w + 8.0 } else { 0.0 };
+            let msg_max_w = (avail_before_act - ver_slot).max(0.0);
             let msg_w = text_w.min(msg_max_w);
             b.push_text(
                 format!("toast-msg-{}", toast.id),
                 ZIndex::TOAST_CONTAINER,
-                RectPx::new(badge_r.x + badge_r.width + 8.0, rect.y + 10.0, msg_w, 20.0),
-                toast.message.clone(),
+                RectPx::new(msg_x, rect.y + (th - 18.0) * 0.5, (msg_w + 2.0).min(msg_max_w), 18.0),
+                display_msg,
                 FontRole::Ui,
                 13.0,
                 500,
                 fg,
-                TextAlign::Center,
+                TextAlign::Left,
                 Some(rect),
             );
-            if let Some(ver) = &ver_str {
-                let ver_r = RectPx::new(
-                    badge_r.x + badge_r.width + 14.0 + msg_w,
-                    rect.y + 10.0,
-                    (ver_w - 6.0).max(32.0),
-                    20.0,
-                );
-                b.push_solid(
-                    format!("toast-ver-bg-{}", toast.id),
-                    ZIndex::TOAST_CONTAINER,
-                    ver_r,
-                    rgba(255, 255, 255, 0.08),
-                    [6.0; 4],
-                    1.0,
-                    rgba(255, 255, 255, 0.14),
-                    Some(rect),
-                );
-                b.push_text(
-                    format!("toast-ver-txt-{}", toast.id),
-                    ZIndex::TOAST_CONTAINER,
-                    RectPx::new(ver_r.x + 2.0, ver_r.y + 2.0, ver_r.width - 4.0, 16.0),
-                    ver.clone(),
-                    FontRole::Mono,
-                    11.0,
-                    600,
-                    fg,
-                    TextAlign::Center,
-                    Some(rect),
-                );
+            if show_ver {
+                if let Some(ver) = &ver_str {
+                    let ver_r = RectPx::new(
+                        msg_x + msg_w + 8.0,
+                        rect.y + (th - 20.0) * 0.5,
+                        ver_w.max(32.0).min((act_r.x - 8.0 - (msg_x + msg_w + 8.0)).max(0.0)),
+                        20.0,
+                    );
+                    b.push_solid(
+                        format!("toast-ver-bg-{}", toast.id),
+                        ZIndex::TOAST_CONTAINER,
+                        ver_r,
+                        rgba(255, 255, 255, 0.09),
+                        [6.0; 4],
+                        1.0,
+                        rgba(255, 255, 255, 0.12),
+                        Some(rect),
+                    );
+                    b.push_text(
+                        format!("toast-ver-txt-{}", toast.id),
+                        ZIndex::TOAST_CONTAINER,
+                        RectPx::new(ver_r.x + 2.0, ver_r.y + 2.0, (ver_r.width - 4.0).max(0.0), 16.0),
+                        ver.clone(),
+                        FontRole::Mono,
+                        10.5,
+                        600,
+                        rgba(255, 255, 255, 0.84),
+                        TextAlign::Center,
+                        Some(rect),
+                    );
+                }
             }
             let act_hov = !toast.downloading && b.is_hovered(HitTarget::ToastUpdateNow);
             b.push_solid(
@@ -5823,70 +6345,54 @@ fn build_overlays(
                 ZIndex::TOAST_CONTAINER,
                 act_r,
                 if toast.downloading {
-                    with_alpha(theme.accent, 0.45)
+                    with_alpha(theme.accent, 0.50)
                 } else if act_hov {
                     theme.accent_hover
                 } else {
                     theme.accent
                 },
-                [13.0; 4],
+                [12.0; 4],
                 0.0,
                 [0.0; 4],
                 Some(rect),
             );
             if toast.downloading {
-                let spin_cx = act_r.x + 14.0;
-                let spin_cy = act_r.y + 13.0;
-                b.push_solid(
+                // Smooth rotating vector arc spinner
+                b.push_svg_rotated(
                     format!("toast-spinner-{}", toast.id),
                     ZIndex::TOAST_CONTAINER + 1,
-                    RectPx::new(spin_cx - 5.0, spin_cy - 5.0, 10.0, 10.0),
-                    rgba(255, 255, 255, 0.2),
-                    [5.0; 4],
-                    1.5,
-                    rgba(255, 255, 255, 0.4),
+                    SvgId::ToastSpinnerArc,
+                    SvgVariant::Default,
+                    RectPx::new(act_r.x + 9.0, act_r.y + 6.0, 12.0, 12.0),
+                    [255; 4],
+                    state.anim.spinner_phase * 360.0,
                     Some(rect),
                 );
-                let angle = state.anim.spinner_phase * std::f32::consts::TAU;
-                b.push_solid(
-                    format!("toast-spinner-head-{}", toast.id),
-                    ZIndex::TOAST_CONTAINER + 1,
-                    RectPx::new(
-                        spin_cx + angle.cos() * 4.0 - 1.5,
-                        spin_cy + angle.sin() * 4.0 - 1.5,
-                        3.0,
-                        3.0,
-                    ),
-                    [1.0, 1.0, 1.0, 1.0],
-                    [1.5; 4],
-                    0.0,
-                    [0.0; 4],
+                b.push_text(
+                    format!("toast-update-lbl-{}", toast.id),
+                    ZIndex::TOAST_CONTAINER,
+                    RectPx::new(act_r.x + 26.0, act_r.y + 3.0, act_r.width - 32.0, 18.0),
+                    action_lbl,
+                    FontRole::Ui,
+                    11.5,
+                    600,
+                    [1.0; 4],
+                    TextAlign::Left,
                     Some(rect),
                 );
             } else {
-                b.push_svg(
-                    format!("toast-update-ico-{}", toast.id),
+                b.push_text(
+                    format!("toast-update-lbl-{}", toast.id),
                     ZIndex::TOAST_CONTAINER,
-                    SvgId::ToastUpdateAction,
-                    SvgVariant::Default,
-                    RectPx::new(act_r.x + 9.0, act_r.y + 7.0, 12.0, 12.0),
-                    [255; 4],
+                    RectPx::new(act_r.x, act_r.y + 3.0, act_r.width, 18.0),
+                    action_lbl,
+                    FontRole::Ui,
+                    11.5,
+                    600,
+                    [1.0; 4],
+                    TextAlign::Center,
                     Some(rect),
                 );
-            }
-            b.push_text(
-                format!("toast-update-lbl-{}", toast.id),
-                ZIndex::TOAST_CONTAINER,
-                RectPx::new(act_r.x + 24.0, act_r.y + 4.0, act_r.width - 30.0, 18.0),
-                action_lbl,
-                FontRole::Ui,
-                11.5,
-                600,
-                [1.0; 4],
-                TextAlign::Left,
-                Some(rect),
-            );
-            if !toast.downloading {
                 b.push_hit(
                     HitTarget::ToastUpdateNow,
                     ZIndex::TOAST_CONTAINER + 1,
@@ -5894,13 +6400,26 @@ fn build_overlays(
                     CursorHint::Pointer,
                 );
             }
+            let close_hov = b.is_hovered(HitTarget::ToastDismiss(toast.id));
+            if close_hov {
+                b.push_solid(
+                    format!("toast-close-hov-{}", toast.id),
+                    ZIndex::TOAST_CONTAINER,
+                    close_r,
+                    rgba(255, 255, 255, 0.12),
+                    [10.0; 4],
+                    0.0,
+                    [0.0; 4],
+                    Some(rect),
+                );
+            }
             b.push_svg(
                 format!("toast-close-{}", toast.id),
                 ZIndex::TOAST_CONTAINER,
                 SvgId::ToastUpdateClose,
                 SvgVariant::Default,
-                RectPx::new(close_r.x + 5.5, close_r.y + 5.5, 11.0, 11.0),
-                rgba_f32_to_u8(fg),
+                RectPx::new(close_r.x + 4.5, close_r.y + 4.5, 11.0, 11.0),
+                if close_hov { [255; 4] } else { [255, 255, 255, 150] },
                 Some(rect),
             );
             b.push_hit(
@@ -5915,30 +6434,48 @@ fn build_overlays(
                 ZIndex::TOAST_CONTAINER,
                 SvgId::ToastSuccessCheck,
                 SvgVariant::Default,
-                RectPx::new(rect.x + 12.0, rect.y + 13.0, 14.0, 14.0),
-                [0x22, 0xc5, 0x5e, 255],
+                RectPx::new(rect.x + 14.0, rect.y + (th - 16.0) * 0.5, 16.0, 16.0),
+                [0x34, 0xd3, 0x99, 255],
                 Some(rect),
             );
-            let close_r = RectPx::new(rect.x + rect.width - 28.0, rect.y + 9.0, 22.0, 22.0);
+            let close_r = RectPx::new(rect.x + rect.width - 30.0, rect.y + (th - 20.0) * 0.5, 20.0, 20.0);
             b.push_text(
                 format!("toast-msg-{}", toast.id),
                 ZIndex::TOAST_CONTAINER,
-                RectPx::new(rect.x + 32.0, rect.y + 10.0, rect.width - 66.0, 20.0),
-                toast.message.clone(),
+                RectPx::new(
+                    rect.x + 39.0,
+                    rect.y + (th - 18.0) * 0.5,
+                    (close_r.x - (rect.x + 39.0) - 8.0).max(0.0),
+                    18.0,
+                ),
+                display_msg,
                 FontRole::Ui,
                 13.0,
                 500,
                 fg,
-                TextAlign::Center,
+                TextAlign::Left,
                 Some(rect),
             );
+            let close_hov = b.is_hovered(HitTarget::ToastDismiss(toast.id));
+            if close_hov {
+                b.push_solid(
+                    format!("toast-close-hov-{}", toast.id),
+                    ZIndex::TOAST_CONTAINER,
+                    close_r,
+                    rgba(255, 255, 255, 0.12),
+                    [10.0; 4],
+                    0.0,
+                    [0.0; 4],
+                    Some(rect),
+                );
+            }
             b.push_svg(
                 format!("toast-close-{}", toast.id),
                 ZIndex::TOAST_CONTAINER,
                 SvgId::ToastUpdateClose,
                 SvgVariant::Default,
-                RectPx::new(close_r.x + 5.5, close_r.y + 5.5, 11.0, 11.0),
-                rgba_f32_to_u8(fg),
+                RectPx::new(close_r.x + 4.5, close_r.y + 4.5, 11.0, 11.0),
+                if close_hov { [255; 4] } else { [255, 255, 255, 150] },
                 Some(rect),
             );
             b.push_hit(
@@ -5948,14 +6485,52 @@ fn build_overlays(
                 CursorHint::Pointer,
             );
         } else if is_error {
-            let close_r = RectPx::new(rect.x + rect.width - 28.0, rect.y + 9.0, 22.0, 22.0);
+            // Card 07: Crimson alert icon + FIXED left-to-right button order (primary first, ghost second)
+            let err_svg = if toast.actions.is_empty() {
+                SvgId::ToastErrorAlert
+            } else {
+                SvgId::ToastWarningAlert
+            };
+            let err_ico_y = if err_actions_stacked {
+                rect.y + 11.0
+            } else {
+                rect.y + (th - 16.0) * 0.5
+            };
+            b.push_svg(
+                format!("toast-err-ico-{}", toast.id),
+                ZIndex::TOAST_CONTAINER,
+                err_svg,
+                SvgVariant::Default,
+                RectPx::new(rect.x + 14.0, err_ico_y, 16.0, 16.0),
+                [0xfb, 0x71, 0x85, 255],
+                Some(rect),
+            );
+            let close_y = if err_actions_stacked {
+                rect.y + 9.0
+            } else {
+                rect.y + (th - 20.0) * 0.5
+            };
+            let close_r = RectPx::new(rect.x + rect.width - 30.0, close_y, 20.0, 20.0);
+            let close_hov = b.is_hovered(HitTarget::ToastDismiss(toast.id));
+            if close_hov {
+                b.push_solid(
+                    format!("toast-close-hov-{}", toast.id),
+                    ZIndex::TOAST_CONTAINER,
+                    close_r,
+                    rgba(255, 255, 255, 0.12),
+                    [10.0; 4],
+                    0.0,
+                    [0.0; 4],
+                    Some(rect),
+                );
+            }
             b.push_svg(
                 format!("toast-close-{}", toast.id),
                 ZIndex::TOAST_CONTAINER,
                 SvgId::ToastErrorClose,
                 SvgVariant::Default,
-                RectPx::new(close_r.x + 5.5, close_r.y + 5.5, 11.0, 11.0),
-                rgba_f32_to_u8(fg),
+                RectPx::new(close_r.x + 4.5, close_r.y + 4.5, 11.0, 11.0),
+                if close_hov { [255; 4] } else { [255, 255, 255, 150] },
                 Some(rect),
             );
             b.push_hit(
@@ -5964,36 +6539,62 @@ fn build_overlays(
                 close_r,
                 CursorHint::Pointer,
             );
-            let mut cur_act_x = close_r.x - 6.0;
+            // Lay out actions strictly LEFT-TO-RIGHT so idx=0 (Retry) is on the left and idx=1 (Update yt-dlp) is on the right.
+            let (actions_start_x, actions_y) = if err_actions_stacked {
+                let start_x = (rect.x + 39.0)
+                    .min((rect.x + rect.width - 12.0 - actions_group_w).max(rect.x + 12.0));
+                (start_x, rect.y + 10.0 + text_box_h + 8.0)
+            } else {
+                (close_r.x - 8.0 - actions_group_w, rect.y + (th - 24.0) * 0.5)
+            };
+            let mut cur_x = actions_start_x;
             for (idx, (act, aw)) in toast.actions.iter().zip(action_widths.iter()).enumerate() {
                 let aw = *aw;
-                cur_act_x -= aw;
-                let act_r = RectPx::new(cur_act_x, rect.y + 7.0, aw, 26.0);
-                cur_act_x -= 6.0;
+                let act_r = RectPx::new(cur_x, actions_y, aw, 24.0);
+                cur_x += aw + 6.0;
                 let is_hov = b.is_hovered(HitTarget::ToastAction(toast.id, idx));
+                let (btn_bg, btn_bw, btn_border, btn_fg) = if idx == 0 {
+                    (
+                        if is_hov {
+                            theme.accent_hover
+                        } else {
+                            theme.accent
+                        },
+                        0.0,
+                        [0.0; 4],
+                        [1.0; 4],
+                    )
+                } else {
+                    (
+                        if is_hov {
+                            rgba(255, 255, 255, 0.16)
+                        } else {
+                            rgba(255, 255, 255, 0.08)
+                        },
+                        1.0,
+                        rgba(255, 255, 255, 0.18),
+                        rgba(255, 255, 255, 0.92),
+                    )
+                };
                 b.push_solid(
                     format!("toast-action-bg-{}-{idx}", toast.id),
                     ZIndex::TOAST_CONTAINER,
                     act_r,
-                    if is_hov {
-                        rgba(244, 63, 94, 0.35)
-                    } else {
-                        rgba(244, 63, 94, 0.2)
-                    },
-                    [6.0; 4],
-                    1.0,
-                    rgba(244, 63, 94, 0.4),
+                    btn_bg,
+                    [12.0; 4],
+                    btn_bw,
+                    btn_border,
                     Some(rect),
                 );
                 b.push_text(
                     format!("toast-action-label-{}-{idx}", toast.id),
                     ZIndex::TOAST_CONTAINER,
-                    RectPx::new(act_r.x, act_r.y + 4.0, act_r.width, 18.0),
+                    RectPx::new(act_r.x, act_r.y + 3.0, act_r.width, 18.0),
                     act.label.clone(),
                     FontRole::Ui,
                     11.5,
                     600,
-                    [1.0; 4],
+                    btn_fg,
                     TextAlign::Center,
                     Some(rect),
                 );
@@ -6004,32 +6605,103 @@ fn build_overlays(
                     CursorHint::Pointer,
                 );
             }
-            let msg_max_w = (cur_act_x - (rect.x + 14.0)).max(40.0);
-            b.push_text(
-                format!("toast-msg-{}", toast.id),
-                ZIndex::TOAST_CONTAINER,
-                RectPx::new(rect.x + 14.0, rect.y + 10.0, text_w.min(msg_max_w), 20.0),
-                toast.message.clone(),
-                FontRole::Ui,
-                13.0,
-                500,
-                fg,
-                TextAlign::Left,
-                Some(rect),
-            );
+            let msg_x = rect.x + 39.0;
+            let msg_right_limit = if toast.actions.is_empty() || err_actions_stacked {
+                close_r.x - 8.0
+            } else {
+                actions_start_x - 10.0
+            };
+            let msg_max_w = (msg_right_limit - msg_x).max(0.0);
+            if is_multiline {
+                let msg_y = if err_actions_stacked {
+                    rect.y + 10.0
+                } else {
+                    rect.y + (th - text_box_h) * 0.5
+                };
+                b.push_text_wrapped(
+                    format!("toast-msg-{}", toast.id),
+                    ZIndex::TOAST_CONTAINER,
+                    RectPx::new(msg_x, msg_y, msg_max_w, text_box_h),
+                    display_msg,
+                    FontRole::Ui,
+                    13.0,
+                    500,
+                    fg,
+                    TextAlign::Left,
+                    Some(rect),
+                );
+            } else {
+                b.push_text(
+                    format!("toast-msg-{}", toast.id),
+                    ZIndex::TOAST_CONTAINER,
+                    RectPx::new(
+                        msg_x,
+                        rect.y + (th - 18.0) * 0.5,
+                        text_w.min(msg_max_w),
+                        18.0,
+                    ),
+                    display_msg,
+                    FontRole::Ui,
+                    13.0,
+                    500,
+                    fg,
+                    TextAlign::Left,
+                    Some(rect),
+                );
+            }
         } else {
-            b.push_text_wrapped(
-                format!("toast-msg-{}", toast.id),
-                ZIndex::TOAST_CONTAINER,
-                RectPx::new(rect.x + 12.0, rect.y + 5.0, rect.width - 24.0, 30.0),
-                toast.message.clone(),
-                FontRole::Ui,
-                13.0,
-                500,
-                fg,
-                TextAlign::Center,
-                Some(rect),
-            );
+            // Card 06: Unified Frosted Info Toast with crisp monochrome SVG icon & auto-height wrap
+            let mut msg_x = rect.x + 14.0;
+            if let Some(ico) = info_icon {
+                b.push_svg(
+                    format!("toast-info-ico-{}", toast.id),
+                    ZIndex::TOAST_CONTAINER,
+                    ico.svg,
+                    SvgVariant::Default,
+                    RectPx::new(msg_x, rect.y + (th - ico.height) * 0.5, ico.width, ico.height),
+                    ico.tint,
+                    Some(rect),
+                );
+                msg_x += ico.width + 9.0;
+            }
+            let avail_w = (rect.x + rect.width - 14.0 - msg_x).max(24.0);
+            let align = if info_icon.is_some() || is_multiline {
+                TextAlign::Left
+            } else {
+                TextAlign::Center
+            };
+            if is_multiline {
+                b.push_text_wrapped(
+                    format!("toast-msg-{}", toast.id),
+                    ZIndex::TOAST_CONTAINER,
+                    RectPx::new(
+                        msg_x,
+                        rect.y + (th - text_box_h) * 0.5,
+                        avail_w,
+                        text_box_h,
+                    ),
+                    display_msg,
+                    FontRole::Ui,
+                    13.0,
+                    500,
+                    fg,
+                    align,
+                    Some(rect),
+                );
+            } else {
+                b.push_text(
+                    format!("toast-msg-{}", toast.id),
+                    ZIndex::TOAST_CONTAINER,
+                    RectPx::new(msg_x, rect.y + (th - 18.0) * 0.5, avail_w, 18.0),
+                    display_msg,
+                    FontRole::Ui,
+                    13.0,
+                    500,
+                    fg,
+                    align,
+                    Some(rect),
+                );
+            }
             b.push_hit(
                 HitTarget::ToastDismiss(toast.id),
                 ZIndex::TOAST_CONTAINER,
@@ -8416,7 +9088,7 @@ fn build_modal(
                             BehCtrl::Select(motion_lbl.to_string(), 120.0),
                         ),
                         (
-                            "Seek Step (Arrow Keys)",
+                            "Seek Step",
                             "seek-step",
                             HitTarget::SettingsSeekStepSelect,
                             BehCtrl::Select(seek_lbl, 156.0),
@@ -12208,8 +12880,7 @@ fn compute_audio_modal_extra_h(state: &UiState, w: f32) -> f32 {
 /// Computes the exact maximum vertical scroll offset for compact modals (`Equalizer`, `Subtitles`, `Audio`)
 /// matching `build_modal` geometry identically on short viewports (e.g. `640x360`).
 pub fn modal_scroll_max(state: &UiState) -> f32 {
-    let h = state.viewport_h.max(240.0);
-    let w = state.viewport_w.max(320.0);
+    let (w, h) = clamped_viewport(state);
     let bp = BreakpointState::evaluate(w, h, state.playlist.open);
     match state.active_modal {
         Some(ModalId::Equalizer) => {
@@ -12548,8 +13219,20 @@ fn tooltip_text_for_target(state: &UiState, target: &HitTarget) -> Option<String
             },
             shortcut_suffix(state, "toggle-mini-player")
         )),
-        HitTarget::MiniPlayerRewind10 => Some("Rewind 10s".to_string()),
-        HitTarget::MiniPlayerForward10 => Some("Forward 10s".to_string()),
+        HitTarget::MiniPlayerRewind10 => Some(format!("Rewind {}s", state.seek_step_secs)),
+        HitTarget::MiniPlayerForward10 => Some(format!("Forward {}s", state.seek_step_secs)),
+        HitTarget::MiniPlayerScreenshot => Some(format!(
+            "Screenshot{}",
+            shortcut_suffix(state, "screenshot")
+        )),
+        HitTarget::MiniPlayerDeleteScreenshot => Some(format!(
+            "Delete Screenshot{}",
+            shortcut_suffix(state, "delete-latest-screenshot")
+        )),
+        HitTarget::MiniPlayerRestoreScreenshot => Some(format!(
+            "Restore Screenshot{}",
+            shortcut_suffix(state, "restore-latest-screenshot")
+        )),
         HitTarget::FullscreenToggle => Some(format!(
             "Fullscreen{}",
             shortcut_suffix(state, "toggle-fullscreen")

@@ -14,17 +14,17 @@ use crate::error::ShaderError;
 use crate::types::{parse_hex_rgb, EffectInstanceConfig, EffectLifecycle, GridMotionConfig};
 
 pub const SORA_REGULAR_TTF: &[u8] =
-    include_bytes!("../../../../hybrid-player/assets/fonts/Sora-Regular.ttf");
+    include_bytes!("../../../../assets/fonts/Sora-Regular.ttf");
 pub const SORA_SEMIBOLD_TTF: &[u8] =
-    include_bytes!("../../../../hybrid-player/assets/fonts/Sora-SemiBold.ttf");
+    include_bytes!("../../../../assets/fonts/Sora-SemiBold.ttf");
 pub const SORA_BOLD_TTF: &[u8] =
-    include_bytes!("../../../../hybrid-player/assets/fonts/Sora-Bold.ttf");
+    include_bytes!("../../../../assets/fonts/Sora-Bold.ttf");
 pub const IBM_PLEX_SANS_REGULAR_TTF: &[u8] =
-    include_bytes!("../../../../hybrid-player/assets/fonts/IBMPlexSans-Regular.ttf");
+    include_bytes!("../../../../assets/fonts/IBMPlexSans-Regular.ttf");
 pub const IBM_PLEX_SANS_MEDIUM_TTF: &[u8] =
-    include_bytes!("../../../../hybrid-player/assets/fonts/IBMPlexSans-Medium.ttf");
+    include_bytes!("../../../../assets/fonts/IBMPlexSans-Medium.ttf");
 pub const IBM_PLEX_SANS_SEMIBOLD_TTF: &[u8] =
-    include_bytes!("../../../../hybrid-player/assets/fonts/IBMPlexSans-SemiBold.ttf");
+    include_bytes!("../../../../assets/fonts/IBMPlexSans-SemiBold.ttf");
 
 /// Maximum longest edge when decoding custom GridMotion images (`settings.js:90`).
 pub const MAX_IMAGE_DIM: u32 = 1440;

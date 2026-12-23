@@ -1,6 +1,6 @@
 # Phase 0 Golden Reference Captures
 
-Captured from the live Electron `hybrid-player` application (`v12.6.0`, Electron `^40.10.2`, Playwright `_electron.launch`) on `2026-11-12` into `.rust-migration/golden/`. Full machine-readable metadata is in [capture-manifest.json](file:///c:/Users/abdul/OneDrive/Documents/rust%20vidplayer/.rust-migration/golden/capture-manifest.json).
+Captured from the live Electron `hybrid-player` application (`v12.6.0`, Electron `^40.10.2`, Playwright `_electron.launch`) on `2026-11-12` into `.rust-migration/golden/`. Full machine-readable metadata is in [capture-manifest.json](capture-manifest.json). Intentional Rust divergences from these frozen Phase-0 Electron goldens are documented in [APPROVED_DEVIATIONS.md](../APPROVED_DEVIATIONS.md).
 
 ## Captured Screenshots (27 PNGs)
 
@@ -44,7 +44,7 @@ Captured from the live Electron `hybrid-player` application (`v12.6.0`, Electron
 | `playlist-open-1280x720.png` | Open `#playlistPanel` (`320px` right drawer) | `56598` |
 | `overlay-clip-bezel-tab-1280x720.png` | Top bezel clip tab (`#recordingIndicator.active.clip-active`, `00:00.0` + stop button) | `42755` |
 | `overlay-burst-pill-1280x720.png` | Burst screenshot recording pill (`#recordingIndicator.active`, count `12`) | `48301` |
-| `overlay-screenshot-carousel-1280x720.png` | `#screenshotPreview.carousel-mode` (`2 / 2` synthetic SMPTE-style test PNG) | `63045` |
+| `overlay-screenshot-carousel-1280x720.png` | `#screenshotPreview.carousel-mode` (`2 / 2` synthetic SMPTE-style test PNG; captured at `1920x1020` physical = `1536x816` logical @ `1.25x` DPR) | `63045` |
 | `playback-sample-1280x720.png` | Active `libmpv` video playback (`hybrid-player/test-sample.mp4`) + full player control bar | `292064` |
 
 ## Particles Golden Recapture (`shader-particles-1280x720.png`)

@@ -1900,7 +1900,7 @@ impl UiState {
         };
     }
 
-    /// Filters the 52 `SHORTCUT_CATALOG` actions for Settings UI search.
+    /// Filters the 53 `SHORTCUT_CATALOG` actions for Settings UI search.
     pub fn filtered_shortcuts(&self) -> Vec<(&'static str, &'static str, &'static str, String)> {
         let q = self.shortcut_search_query.trim().to_ascii_lowercase();
         SHORTCUT_CATALOG

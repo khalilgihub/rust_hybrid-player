@@ -130,6 +130,15 @@ fn glsl_mod(x: f32, y: f32) -> f32 {
     return x - y * floor(x / y);
 }
 
+// Abramowitz & Stegun 7.1.26 approximation to erf(x), max error < 1.5e-7.
+fn erf_approx(x: f32) -> f32 {
+    let sign_x = select(-1.0, 1.0, x >= 0.0);
+    let ax = abs(x);
+    let t = 1.0 / (1.0 + 0.3275911 * ax);
+    let y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-ax * ax);
+    return sign_x * y;
+}
+
 // IQ SDF rounded box with per-corner radii:
 // r.x = top_right, r.y = bottom_right, r.z = top_left, r.w = bottom_left
 fn sd_rounded_box_4(p: vec2<f32>, b: vec2<f32>, r_in: vec4<f32>) -> f32 {
@@ -279,18 +288,18 @@ fn fs_sdf_glass(in: GlassVertexOut) -> @location(0) vec4<f32> {
     let inner_cov = smoothstep(aa, -aa, d + border_w);
     let border_cov = max(outer_cov - inner_cov, 0.0);
 
-    // Drop shadow behind outer box
+    // Drop shadow behind outer box using true CSS Gaussian box-shadow (erfc) falloff:
+    // 50% alpha right at the shadow edge, smooth anti-aliased transition inside,
+    // and rapid clean taper outside (no muddy black halo).
     var shadow_alpha = 0.0;
     if (in.shadow_color.a > 0.001 && in.shadow_geom.z > 0.001) {
         let s_center = in.local_px - in.shadow_geom.xy;
         let s_half = max(in.half_size + vec2<f32>(in.shadow_geom.w), vec2<f32>(1.0));
         let s_radii = max(in.radii + vec4<f32>(in.shadow_geom.w), vec4<f32>(0.0));
         let d_shadow = sd_rounded_box_4(s_center, s_half, s_radii);
-        let sigma = max(in.shadow_geom.z * 0.45, 0.5);
-        shadow_alpha = exp(-max(d_shadow, 0.0) * max(d_shadow, 0.0) / (2.0 * sigma * sigma)) * in.shadow_color.a;
-        if (d_shadow < 0.0) {
-            shadow_alpha = in.shadow_color.a;
-        }
+        let sigma = max(in.shadow_geom.z * 0.5, 0.5);
+        let cov = 0.5 * (1.0 - erf_approx(d_shadow / (sigma * 1.41421356)));
+        shadow_alpha = clamp(cov, 0.0, 1.0) * in.shadow_color.a;
     }
 
     // Optional outer ring (e.g. 0 0 0 1px rgba(255,255,255,0.08))
