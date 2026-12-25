@@ -1,0 +1,2384 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Hybrid Player — 3 Draggable Playlist UI Designs</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <style>
+    :root {
+      --stage-bg: #07080c;
+      --stage-surface: #0e1017;
+      --stage-border: rgba(255, 255, 255, 0.08);
+      --stage-text: #f1f5f9;
+      --stage-muted: #8b94a7;
+    }
+
+    *,
+    *::before,
+    *::after {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      margin: 0;
+      padding: 0;
+      background: radial-gradient(circle at 18% 0%, #14192b 0%, #07080c 48%, #050608 100%);
+      color: var(--stage-text);
+      font-family: "Inter", system-ui, -apple-system, sans-serif;
+      min-height: 100vh;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    button,
+    input {
+      font-family: inherit;
+    }
+
+    button:focus-visible,
+    input:focus-visible,
+    [tabindex]:focus-visible {
+      outline: 2px solid #60a5fa;
+      outline-offset: 2px;
+    }
+
+    /* Showcase Shell */
+    .showcase {
+      max-width: 1460px;
+      margin: 0 auto;
+      padding: 28px 24px 48px;
+    }
+
+    .showcase-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 28px;
+      padding-bottom: 20px;
+      border-bottom: 1px solid var(--stage-border);
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: #4ade80;
+      margin-bottom: 8px;
+    }
+
+    .eyebrow-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: #4ade80;
+      box-shadow: 0 0 10px rgba(74, 222, 128, 0.7);
+    }
+
+    .showcase-title {
+      margin: 0;
+      font-family: "Space Grotesk", "Inter", sans-serif;
+      font-size: clamp(22px, 2.8vw, 30px);
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: #ffffff;
+    }
+
+    .showcase-sub {
+      margin: 6px 0 0;
+      font-size: 14px;
+      color: var(--stage-muted);
+      max-width: 680px;
+      line-height: 1.5;
+    }
+
+    .showcase-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .mode-pill {
+      display: inline-flex;
+      background: rgba(255, 255, 255, 0.04);
+      border: 1px solid var(--stage-border);
+      border-radius: 10px;
+      padding: 3px;
+      gap: 4px;
+    }
+
+    .mode-btn {
+      border: 0;
+      background: transparent;
+      color: var(--stage-muted);
+      font-size: 12.5px;
+      font-weight: 500;
+      padding: 7px 12px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: background 150ms ease, color 150ms ease;
+    }
+
+    .mode-btn.is-active {
+      background: rgba(255, 255, 255, 0.11);
+      color: #ffffff;
+    }
+
+    .reset-all-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      border: 1px solid var(--stage-border);
+      background: rgba(255, 255, 255, 0.04);
+      color: #cbd5e1;
+      font-size: 12.5px;
+      font-weight: 500;
+      padding: 8px 12px;
+      border-radius: 9px;
+      cursor: pointer;
+      transition: background 150ms ease, border-color 150ms ease;
+    }
+
+    .reset-all-btn:hover {
+      background: rgba(255, 255, 255, 0.09);
+      border-color: rgba(255, 255, 255, 0.18);
+    }
+
+    /* Comparison Grid */
+    .designs-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 24px;
+      align-items: start;
+    }
+
+    @media (max-width: 1180px) {
+      .designs-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 780px) {
+      .designs-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .design-column {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .design-column.is-hidden {
+      display: none;
+    }
+
+    .design-meta {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 0 2px;
+    }
+
+    .design-tag {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--tag-color, #4ade80);
+      margin-bottom: 3px;
+    }
+
+    .design-name {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+      color: #f8fafc;
+    }
+
+    .design-desc {
+      margin: 3px 0 0;
+      font-size: 12.5px;
+      color: var(--stage-muted);
+      line-height: 1.45;
+    }
+
+    .dock-toggle-btn {
+      flex-shrink: 0;
+      border: 1px solid var(--stage-border);
+      background: rgba(255, 255, 255, 0.04);
+      color: #cbd5e1;
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 5px 10px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: background 150ms ease, color 150ms ease;
+    }
+
+    .dock-toggle-btn:hover {
+      background: rgba(255, 255, 255, 0.1);
+      color: #ffffff;
+    }
+
+    /* Optional Player Dock Stage */
+    .player-stage {
+      display: none;
+      grid-template-columns: 1fr 370px;
+      background: #030406;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 14px;
+      overflow: hidden;
+      min-height: 620px;
+      box-shadow: 0 28px 70px rgba(0, 0, 0, 0.65);
+    }
+
+    .player-stage.is-active {
+      display: grid;
+    }
+
+    @media (max-width: 900px) {
+      .player-stage.is-active {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .mock-video-viewport {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      background:
+        radial-gradient(circle at 50% 44%, rgba(34, 197, 94, 0.12), transparent 55%),
+        radial-gradient(circle at 20% 20%, rgba(56, 189, 248, 0.08), transparent 45%),
+        #050608;
+      padding: 18px 22px;
+      min-height: 320px;
+    }
+
+    .mock-window-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: #94a3b8;
+    }
+
+    .mock-window-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 500;
+      color: #e2e8f0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .mock-video-center {
+      text-align: center;
+      margin: auto;
+      padding: 24px;
+    }
+
+    .mock-play-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 14px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      font-size: 12px;
+      color: #cbd5e1;
+      margin-bottom: 12px;
+    }
+
+    .mock-now-title {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 600;
+      color: #f8fafc;
+    }
+
+    .mock-now-sub {
+      margin: 6px 0 0;
+      font-size: 13px;
+      color: #64748b;
+    }
+
+    .mock-player-controls {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding-top: 12px;
+      border-top: 1px solid rgba(255, 255, 255, 0.06);
+    }
+
+    .mock-scrubber {
+      width: 100%;
+      height: 4px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.14);
+      overflow: hidden;
+    }
+
+    .mock-scrubber-fill {
+      width: 34%;
+      height: 100%;
+      background: #22c55e;
+      border-radius: 999px;
+    }
+
+    .mock-control-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: #94a3b8;
+    }
+
+    .stage-dock-slot {
+      border-left: 1px solid rgba(255, 255, 255, 0.09);
+      display: flex;
+      flex-direction: column;
+    }
+
+    .stage-dock-slot .playlist-shell {
+      border-radius: 0;
+      border: 0;
+      height: 100%;
+      min-height: 620px;
+      box-shadow: none;
+    }
+
+    /* Shared Playlist Interactive Shell */
+    .playlist-shell {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      height: 620px;
+      border-radius: 14px;
+      overflow: hidden;
+      user-select: none;
+      box-shadow: 0 22px 54px rgba(0, 0, 0, 0.55);
+    }
+
+    .playlist-list {
+      position: relative;
+      flex: 1;
+      overflow-y: auto;
+      overflow-x: hidden;
+      padding: 6px 0;
+    }
+
+    .playlist-list::-webkit-scrollbar {
+      width: 6px;
+    }
+
+    .playlist-list::-webkit-scrollbar-thumb {
+      background: rgba(255, 255, 255, 0.14);
+      border-radius: 999px;
+    }
+
+    .playlist-item {
+      position: relative;
+      display: flex;
+      align-items: center;
+      cursor: pointer;
+      transition: background 150ms ease, border-color 150ms ease, opacity 180ms ease, scale 180ms ease, translate 180ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .playlist-item.is-placeholder {
+      opacity: 1;
+      background: rgba(0, 0, 0, 0.24) !important;
+      border-color: transparent !important;
+      border-radius: 8px;
+      box-shadow: inset 0 2px 10px rgba(0, 0, 0, 0.45);
+    }
+
+    .playlist-item.is-placeholder > * {
+      opacity: 0 !important;
+      pointer-events: none;
+    }
+
+    /* Parting Wave drag behavior (neighbors gently push apart around the clean recessed slot) */
+    .drag-floating-clone {
+      position: fixed;
+      z-index: 9999;
+      pointer-events: none;
+      margin: 0 !important;
+      scale: 1.022;
+      opacity: 1 !important;
+    }
+
+    .playlist-list.is-reordering .playlist-item.is-above-slot {
+      translate: 0 -3px;
+    }
+
+    .playlist-list.is-reordering .playlist-item.is-below-slot {
+      translate: 0 3px;
+    }
+
+    /* 4 Lifted Looks for Parting Wave (Design 1) */
+    /* 1. Inner Pill: rounded card + straight floating emerald capsule inside */
+    .theme-native .drag-floating-clone.lift-pill {
+      background: #1b1d26 !important;
+      border: 1px solid rgba(255, 255, 255, 0.14) !important;
+      border-radius: 10px !important;
+      box-shadow: 0 22px 48px rgba(0, 0, 0, 0.8) !important;
+    }
+
+    .theme-native .drag-floating-clone.lift-pill.is-active {
+      background: #142a1e !important;
+      border-color: rgba(74, 222, 128, 0.25) !important;
+      padding-left: 14px;
+    }
+
+    .theme-native .drag-floating-clone.lift-pill.is-active::before {
+      content: "";
+      position: absolute;
+      left: 6px;
+      top: 9px;
+      bottom: 9px;
+      width: 3px;
+      border-radius: 999px;
+      background: #4ade80;
+      box-shadow: 0 0 10px rgba(74, 222, 128, 0.5);
+    }
+
+    /* 2. Sharp Edge: crisp 2px flat corners matching the docked rows + straight 3px left bar */
+    .theme-native .drag-floating-clone.lift-sharp {
+      background: #1b1d26 !important;
+      border: 1px solid rgba(255, 255, 255, 0.12) !important;
+      border-radius: 2px !important;
+      box-shadow: 0 20px 44px rgba(0, 0, 0, 0.82) !important;
+    }
+
+    .theme-native .drag-floating-clone.lift-sharp.is-active {
+      background: #142a1e !important;
+      border-left: 3px solid #4ade80 !important;
+    }
+
+    /* 3. Emerald Ring: full-perimeter rounded emerald glow, no side bar conflict */
+    .theme-native .drag-floating-clone.lift-ring {
+      background: #1b1d26 !important;
+      border: 1.5px solid rgba(255, 255, 255, 0.24) !important;
+      border-radius: 10px !important;
+      box-shadow: 0 22px 48px rgba(0, 0, 0, 0.82) !important;
+    }
+
+    .theme-native .drag-floating-clone.lift-ring.is-active {
+      background: #13281c !important;
+      border: 1.5px solid rgba(74, 222, 128, 0.68) !important;
+      box-shadow: 0 22px 48px rgba(0, 0, 0, 0.82), 0 0 22px rgba(74, 222, 128, 0.18) !important;
+    }
+
+    /* 4. Frosted Glass: translucent glass pill with crisp top highlight */
+    .theme-native .drag-floating-clone.lift-glass {
+      background: rgba(24, 27, 36, 0.84) !important;
+      backdrop-filter: blur(14px) saturate(140%);
+      -webkit-backdrop-filter: blur(14px) saturate(140%);
+      border: 1px solid rgba(255, 255, 255, 0.16) !important;
+      border-radius: 10px !important;
+      box-shadow: 0 24px 52px rgba(0, 0, 0, 0.78), inset 0 1px 0 rgba(255, 255, 255, 0.18) !important;
+    }
+
+    .theme-native .drag-floating-clone.lift-glass.is-active {
+      background: rgba(16, 42, 28, 0.86) !important;
+      border-color: rgba(74, 222, 128, 0.44) !important;
+      box-shadow: 0 24px 52px rgba(0, 0, 0, 0.78), inset 0 1px 0 rgba(134, 239, 172, 0.28), 0 0 24px rgba(34, 197, 94, 0.16) !important;
+    }
+
+    .theme-cinema .drag-floating-clone {
+      background: #181c28 !important;
+      border-color: rgba(56, 189, 248, 0.45) !important;
+      border-radius: 10px !important;
+      box-shadow: 0 20px 44px rgba(0, 0, 0, 0.8) !important;
+    }
+
+    .theme-cinema .drag-floating-clone.is-active {
+      background: #132536 !important;
+    }
+
+    .theme-studio .drag-floating-clone {
+      background: #1c1a17 !important;
+      border: 1px solid rgba(249, 115, 22, 0.45) !important;
+      border-radius: 4px !important;
+      box-shadow: 0 20px 44px rgba(0, 0, 0, 0.8) !important;
+    }
+
+    .theme-studio .drag-floating-clone.is-active {
+      background: #271b13 !important;
+    }
+
+    .drop-indicator {
+      display: none !important;
+    }
+
+    .drag-handle {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      cursor: grab;
+      touch-action: none;
+      border: 0;
+      background: transparent;
+      padding: 0;
+      transition: color 150ms ease, opacity 150ms ease, background 150ms ease;
+    }
+
+    .drag-handle:active {
+      cursor: grabbing;
+    }
+
+    .icon-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border: 0;
+      background: transparent;
+      cursor: pointer;
+      padding: 0;
+      transition: background 140ms ease, color 140ms ease, opacity 140ms ease;
+    }
+
+    .empty-state {
+      padding: 44px 20px;
+      text-align: center;
+      font-size: 13px;
+      color: #64748b;
+    }
+
+    .empty-state button {
+      margin-top: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(255, 255, 255, 0.05);
+      color: #e2e8f0;
+      padding: 6px 12px;
+      border-radius: 7px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+
+    /* =========================================================================
+       DESIGN 1: REFINED NATIVE (Obsidian + Emerald Precision)
+       Evolves the user's current screenshot cleanly with tactile drag & metadata
+       ========================================================================= */
+    .theme-native {
+      font-family: "Plus Jakarta Sans", "Inter", sans-serif;
+      background: #14151b;
+      border: 1px solid #262936;
+      color: #eef0f6;
+    }
+
+    .theme-native .pl-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 13px 14px;
+      border-bottom: 1px solid #222531;
+    }
+
+    .theme-native .pl-header-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 14px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .theme-native .pl-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 12px;
+      border-bottom: 1px solid #222531;
+      background: #171820;
+    }
+
+    .theme-native .pl-tool-group {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .theme-native .icon-btn {
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      color: #9ba1b3;
+    }
+
+    .theme-native .icon-btn:hover {
+      background: rgba(255, 255, 255, 0.07);
+      color: #ffffff;
+    }
+
+    .theme-native .icon-btn.is-on {
+      background: rgba(34, 197, 94, 0.16);
+      color: #4ade80;
+    }
+
+    .theme-native .pl-search-wrap {
+      padding: 10px 12px;
+      border-bottom: 1px solid #222531;
+    }
+
+    .theme-native .pl-anim-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 7px 12px;
+      border-bottom: 1px solid #222531;
+      background: #121318;
+    }
+
+    .theme-native .pl-anim-label {
+      font-size: 10.5px;
+      font-weight: 600;
+      color: #6b7280;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+      flex-shrink: 0;
+    }
+
+    .theme-native .pl-anim-pills {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+
+    .theme-native .anim-pill {
+      border: 1px solid #262936;
+      background: #181a22;
+      color: #9ba1b3;
+      font-size: 10.5px;
+      font-weight: 500;
+      padding: 3px 7px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+    }
+
+    .theme-native .anim-pill:hover {
+      color: #f8fafc;
+      border-color: #3a4054;
+    }
+
+    .theme-native .anim-pill.is-active {
+      background: rgba(34, 197, 94, 0.16);
+      border-color: rgba(74, 222, 128, 0.5);
+      color: #4ade80;
+    }
+
+    .theme-native .pl-search-box {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+
+    .theme-native .pl-search-icon {
+      position: absolute;
+      left: 10px;
+      color: #6b7280;
+      pointer-events: none;
+    }
+
+    .theme-native .pl-search-input {
+      width: 100%;
+      height: 34px;
+      border-radius: 8px;
+      border: 1px solid #2a2e3d;
+      background: #1c1e27;
+      color: #eef0f6;
+      font-size: 13px;
+      padding: 0 10px 0 32px;
+      transition: border-color 150ms ease, background 150ms ease;
+    }
+
+    .theme-native .pl-search-input::placeholder {
+      color: #6f7689;
+    }
+
+    .theme-native .pl-search-input:focus {
+      outline: none;
+      border-color: #22c55e;
+      background: #20232e;
+    }
+
+    .theme-native .playlist-item {
+      gap: 8px;
+      padding: 10px 10px 10px 8px;
+      border-left: 3px solid transparent;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.03);
+    }
+
+    .theme-native .playlist-item:hover {
+      background: rgba(255, 255, 255, 0.04);
+    }
+
+    .theme-native .playlist-item.is-active {
+      background: linear-gradient(90deg, rgba(34, 197, 94, 0.19) 0%, rgba(34, 197, 94, 0.08) 100%);
+      border-left-color: #4ade80;
+    }
+
+    .theme-native .drag-handle {
+      width: 34px;
+      height: 30px;
+      border-radius: 7px;
+      color: #6b7280;
+      opacity: 0.85;
+    }
+
+    .theme-native .playlist-item.is-active .drag-handle {
+      color: #8ee88a;
+      background: rgba(255, 255, 255, 0.06);
+      opacity: 1;
+    }
+
+    .theme-native .playlist-item:hover .drag-handle,
+    .theme-native .drag-handle:focus-visible {
+      opacity: 1;
+      color: #cbd5e1;
+      background: rgba(255, 255, 255, 0.08);
+    }
+
+    .theme-native .track-index {
+      width: 22px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 11.5px;
+      color: #7d8597;
+      flex-shrink: 0;
+    }
+
+    .theme-native .playlist-item.is-active .track-index {
+      color: #4ade80;
+    }
+
+    .theme-native .track-body {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .theme-native .track-title {
+      font-size: 13px;
+      font-weight: 500;
+      color: #e4e7ef;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .theme-native .playlist-item.is-active .track-title {
+      color: #ffffff;
+      font-weight: 600;
+    }
+
+    .theme-native .track-sub {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 3px;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 10.5px;
+      color: #788093;
+    }
+
+    .theme-native .playlist-item.is-active .track-sub {
+      color: #86efac;
+    }
+
+    .theme-native .row-actions {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      flex-shrink: 0;
+    }
+
+    .theme-native .nudge-btn {
+      width: 22px;
+      height: 22px;
+      border-radius: 5px;
+      color: #7d8597;
+      opacity: 0;
+    }
+
+    .theme-native .playlist-item:hover .nudge-btn,
+    .theme-native .playlist-item:focus-within .nudge-btn {
+      opacity: 1;
+    }
+
+    .theme-native .nudge-btn:hover {
+      background: rgba(255, 255, 255, 0.08);
+      color: #f8fafc;
+    }
+
+    .theme-native .remove-btn {
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      color: #7d8597;
+    }
+
+    .theme-native .remove-btn:hover {
+      background: rgba(239, 68, 68, 0.16);
+      color: #f87171;
+    }
+
+    .theme-native .pl-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 14px;
+      border-top: 1px solid #222531;
+      background: #121319;
+      font-size: 12px;
+      color: #8790a3;
+    }
+
+    .theme-native .drag-hint {
+      font-size: 11px;
+      color: #636b7d;
+    }
+
+    /* =========================================================================
+       DESIGN 2: CINEMA QUEUE (Pinned Now Playing + Thumbnail Cards)
+       Visual theater drawer with 16:9 mini-frames and distinct Up Next queue
+       ========================================================================= */
+    .theme-cinema {
+      font-family: "Inter", sans-serif;
+      background: #0b0d13;
+      border: 1px solid rgba(148, 163, 184, 0.16);
+      color: #f1f5f9;
+    }
+
+    .theme-cinema .pl-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 13px 14px 10px;
+    }
+
+    .theme-cinema .pl-title {
+      font-family: "Space Grotesk", sans-serif;
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .theme-cinema .pl-badge {
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.15);
+      color: #38bdf8;
+    }
+
+    .theme-cinema .pl-controls {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .theme-cinema .icon-btn {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      color: #94a3b8;
+    }
+
+    .theme-cinema .icon-btn:hover {
+      background: rgba(255, 255, 255, 0.08);
+      color: #ffffff;
+    }
+
+    .theme-cinema .icon-btn.is-on {
+      background: rgba(56, 189, 248, 0.18);
+      color: #38bdf8;
+    }
+
+    /* Pinned Now Playing Card */
+    .theme-cinema .now-playing-card {
+      margin: 2px 12px 10px;
+      padding: 11px;
+      border-radius: 12px;
+      background: linear-gradient(145deg, rgba(30, 41, 59, 0.85) 0%, rgba(15, 23, 42, 0.95) 100%);
+      border: 1px solid rgba(56, 189, 248, 0.3);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    }
+
+    .theme-cinema .np-eyebrow {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: #38bdf8;
+      margin-bottom: 8px;
+    }
+
+    .theme-cinema .np-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .theme-cinema .np-thumb {
+      width: 68px;
+      height: 40px;
+      border-radius: 7px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: linear-gradient(135deg, #0284c7, #1e1b4b);
+      color: #ffffff;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .theme-cinema .np-info {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .theme-cinema .np-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: #f8fafc;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .theme-cinema .np-meta {
+      margin-top: 3px;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 10.5px;
+      color: #94a3b8;
+    }
+
+    .theme-cinema .np-progress {
+      margin-top: 9px;
+      height: 3px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.12);
+      overflow: hidden;
+    }
+
+    .theme-cinema .np-progress > span {
+      display: block;
+      width: 34%;
+      height: 100%;
+      background: linear-gradient(90deg, #38bdf8, #818cf8);
+    }
+
+    .theme-cinema .queue-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 0 12px 10px;
+    }
+
+    .theme-cinema .pl-search-input {
+      flex: 1;
+      height: 32px;
+      border-radius: 8px;
+      border: 1px solid rgba(148, 163, 184, 0.18);
+      background: #131722;
+      color: #f1f5f9;
+      font-size: 12.5px;
+      padding: 0 10px;
+    }
+
+    .theme-cinema .pl-search-input:focus {
+      outline: none;
+      border-color: #38bdf8;
+    }
+
+    .theme-cinema .queue-label {
+      padding: 4px 14px 4px;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: #64748b;
+      display: flex;
+      justify-content: space-between;
+    }
+
+    .theme-cinema .playlist-list {
+      padding: 4px 10px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .theme-cinema .playlist-item {
+      gap: 9px;
+      padding: 8px;
+      border-radius: 10px;
+      background: #131620;
+      border: 1px solid rgba(255, 255, 255, 0.06);
+    }
+
+    .theme-cinema .playlist-item:hover {
+      background: #191d2b;
+      border-color: rgba(148, 163, 184, 0.22);
+    }
+
+    .theme-cinema .playlist-item.is-active {
+      background: rgba(56, 189, 248, 0.1);
+      border-color: rgba(56, 189, 248, 0.45);
+    }
+
+    .theme-cinema .drag-handle {
+      width: 28px;
+      height: 34px;
+      color: #64748b;
+    }
+
+    .theme-cinema .playlist-item:hover .drag-handle {
+      color: #e2e8f0;
+    }
+
+    .theme-cinema .card-thumb {
+      position: relative;
+      width: 58px;
+      height: 36px;
+      border-radius: 6px;
+      flex-shrink: 0;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: rgba(255, 255, 255, 0.9);
+      font-family: "JetBrains Mono", monospace;
+      font-size: 10px;
+      font-weight: 600;
+    }
+
+    .theme-cinema .thumb-dur {
+      position: absolute;
+      right: 3px;
+      bottom: 3px;
+      padding: 1px 4px;
+      border-radius: 4px;
+      background: rgba(0, 0, 0, 0.78);
+      font-family: "JetBrains Mono", monospace;
+      font-size: 9px;
+      color: #f8fafc;
+    }
+
+    .theme-cinema .card-info {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .theme-cinema .card-title {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: #e2e8f0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .theme-cinema .playlist-item.is-active .card-title {
+      color: #ffffff;
+      font-weight: 600;
+    }
+
+    .theme-cinema .card-tags {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 4px;
+    }
+
+    .theme-cinema .codec-pill {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 9.5px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.06);
+      color: #94a3b8;
+    }
+
+    .theme-cinema .order-pill {
+      font-size: 10.5px;
+      color: #64748b;
+    }
+
+    .theme-cinema .card-actions {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      align-items: center;
+    }
+
+    .theme-cinema .mini-btn {
+      width: 22px;
+      height: 18px;
+      border-radius: 4px;
+      color: #64748b;
+    }
+
+    .theme-cinema .mini-btn:hover {
+      background: rgba(255, 255, 255, 0.09);
+      color: #f8fafc;
+    }
+
+    .theme-cinema .pl-footer {
+      padding: 10px 14px;
+      border-top: 1px solid rgba(255, 255, 255, 0.07);
+      background: #090b10;
+      display: flex;
+      justify-content: space-between;
+      font-size: 11.5px;
+      color: #64748b;
+    }
+
+    /* =========================================================================
+       DESIGN 3: TACTILE STUDIO RACK (Power-User Media Deck)
+       Broadcast amber accent, drag-rail, filter chips, keyboard + nudge precision
+       ========================================================================= */
+    .theme-studio {
+      font-family: "DM Sans", "Inter", sans-serif;
+      background: #121110;
+      border: 1px solid #2c2825;
+      color: #f5f5f4;
+    }
+
+    .theme-studio .pl-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 14px;
+      border-bottom: 1px solid #26221f;
+      background: #161412;
+    }
+
+    .theme-studio .pl-brand {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      font-size: 13.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: #fafaf9;
+    }
+
+    .theme-studio .tally-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 2px;
+      background: #f97316;
+      box-shadow: 0 0 10px rgba(249, 115, 22, 0.75);
+    }
+
+    .theme-studio .pl-toolbar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 9px 12px;
+      border-bottom: 1px solid #26221f;
+    }
+
+    .theme-studio .pl-search-input {
+      flex: 1;
+      height: 30px;
+      border-radius: 6px;
+      border: 1px solid #2e2a27;
+      background: #1b1917;
+      color: #f5f5f4;
+      font-size: 12.5px;
+      padding: 0 9px;
+    }
+
+    .theme-studio .pl-search-input:focus {
+      outline: none;
+      border-color: #f97316;
+    }
+
+    .theme-studio .icon-btn {
+      width: 30px;
+      height: 30px;
+      border-radius: 6px;
+      border: 1px solid #2c2825;
+      background: #191715;
+      color: #a8a29e;
+    }
+
+    .theme-studio .icon-btn:hover {
+      border-color: #44403c;
+      color: #fafaf9;
+    }
+
+    .theme-studio .icon-btn.is-on {
+      border-color: rgba(249, 115, 22, 0.55);
+      background: rgba(249, 115, 22, 0.16);
+      color: #fb923c;
+    }
+
+    .theme-studio .filter-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 7px 12px;
+      border-bottom: 1px solid #26221f;
+      background: #151311;
+    }
+
+    .theme-studio .chip-row {
+      display: flex;
+      gap: 5px;
+    }
+
+    .theme-studio .filter-chip {
+      border: 1px solid #2e2a27;
+      background: transparent;
+      color: #a8a29e;
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 8px;
+      border-radius: 5px;
+      cursor: pointer;
+    }
+
+    .theme-studio .filter-chip.is-active {
+      background: #f97316;
+      border-color: #f97316;
+      color: #121110;
+    }
+
+    .theme-studio .kbd-tip {
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 10px;
+      color: #78716c;
+    }
+
+    .theme-studio .playlist-list {
+      padding: 0;
+    }
+
+    .theme-studio .playlist-item {
+      border-bottom: 1px solid #211e1b;
+      padding: 0;
+      min-height: 52px;
+      background: #121110;
+    }
+
+    .theme-studio .playlist-item:hover {
+      background: #1a1816;
+    }
+
+    .theme-studio .playlist-item.is-active {
+      background: rgba(249, 115, 22, 0.1);
+    }
+
+    .theme-studio .drag-rail {
+      width: 38px;
+      align-self: stretch;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #171513;
+      border-right: 1px solid #24201d;
+      color: #57534e;
+      cursor: grab;
+      touch-action: none;
+      flex-shrink: 0;
+    }
+
+    .theme-studio .playlist-item:hover .drag-rail {
+      color: #fb923c;
+      background: #1f1c19;
+    }
+
+    .theme-studio .playlist-item.is-active .drag-rail {
+      background: rgba(249, 115, 22, 0.18);
+      color: #fb923c;
+    }
+
+    .theme-studio .rack-content {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 10px;
+    }
+
+    .theme-studio .rack-index {
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 11px;
+      font-weight: 600;
+      color: #78716c;
+      width: 22px;
+      flex-shrink: 0;
+    }
+
+    .theme-studio .playlist-item.is-active .rack-index {
+      color: #fb923c;
+    }
+
+    .theme-studio .rack-text {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .theme-studio .rack-title {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: #e7e5e4;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .theme-studio .playlist-item.is-active .rack-title {
+      color: #ffffff;
+      font-weight: 700;
+    }
+
+    .theme-studio .rack-meta {
+      margin-top: 2px;
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 10.5px;
+      color: #78716c;
+      display: flex;
+      gap: 8px;
+    }
+
+    .theme-studio .rack-time {
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 11px;
+      color: #a8a29e;
+      flex-shrink: 0;
+    }
+
+    .theme-studio .rack-controls {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      flex-shrink: 0;
+    }
+
+    .theme-studio .rack-mini {
+      width: 22px;
+      height: 22px;
+      border-radius: 4px;
+      color: #78716c;
+    }
+
+    .theme-studio .rack-mini:hover {
+      background: rgba(255, 255, 255, 0.08);
+      color: #fafaf9;
+    }
+
+    .theme-studio .pl-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 9px 12px;
+      border-top: 1px solid #26221f;
+      background: #161412;
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 11px;
+      color: #a8a29e;
+    }
+
+    /* Active Equalizer Bars Indicator */
+    .eq-bars {
+      display: inline-block;
+      vertical-align: middle;
+    }
+
+    .eq-bars rect {
+      transform-box: fill-box;
+      transform-origin: bottom center;
+      animation: eqPulse 0.9s ease-in-out infinite alternate;
+    }
+
+    .eq-bars rect:nth-child(2) {
+      animation-delay: -0.35s;
+    }
+
+    .eq-bars rect:nth-child(3) {
+      animation-delay: -0.7s;
+    }
+
+    @keyframes eqPulse {
+      0% { transform: scaleY(0.38); }
+      100% { transform: scaleY(1); }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *,
+      *::before,
+      *::after {
+        transition-duration: 0.01ms !important;
+        animation-duration: 0.01ms !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="showcase">
+    <header class="showcase-header">
+      <div>
+        <div class="eyebrow">
+          <span class="eyebrow-dot"></span>
+          Interactive Playlist Prototypes · Drag Up &amp; Down
+        </div>
+        <h1 class="showcase-title">3 Playlist Sidebar Designs for Hybrid Player</h1>
+        <p class="showcase-sub">
+          Grab any video row by its grip handle (or press and drag anywhere on a row) to reorder your queue up and down in real time.
+          Also supports clicking a row to play, searching, shuffling, looping, and keyboard/button nudging.
+        </p>
+      </div>
+
+      <div class="showcase-actions">
+        <div class="mode-pill" role="tablist" aria-label="View mode">
+          <button type="button" class="mode-btn is-active" data-view="compare" role="tab" aria-selected="true">
+            Compare All 3
+          </button>
+          <button type="button" class="mode-btn" data-view="dock" role="tab" aria-selected="false">
+            Player Dock Preview
+          </button>
+        </div>
+        <button type="button" class="reset-all-btn" id="resetAllBtn">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+            <path d="M3 3v5h5" />
+          </svg>
+          Reset Sample Queue
+        </button>
+      </div>
+    </header>
+
+    <!-- Single-Design Docked Preview Stage -->
+    <section class="player-stage" id="playerStage" aria-label="Docked player preview">
+      <div class="mock-video-viewport">
+        <div class="mock-window-bar">
+          <div class="mock-window-title">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="#4ade80" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4" /></svg>
+            <span id="stageNowPlayingTop">Hybrid Player</span>
+          </div>
+          <div class="mode-pill" role="tablist" aria-label="Switch docked playlist design">
+            <button type="button" class="mode-btn is-active" data-dock-tab="native">01 Native</button>
+            <button type="button" class="mode-btn" data-dock-tab="cinema">02 Cinema</button>
+            <button type="button" class="mode-btn" data-dock-tab="studio">03 Studio</button>
+          </div>
+          <span id="stageDesignLabel" style="display:none;">Design 1</span>
+        </div>
+
+        <div class="mock-video-center">
+          <div class="mock-play-badge">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4" /></svg>
+            Playing from Queue
+          </div>
+          <h2 class="mock-now-title" id="stageNowTitle">[Anime Time] My Hero Academia Movie 4</h2>
+          <p class="mock-now-sub" id="stageNowMeta">Track 1 · 1:50:14 · 1080p HEVC</p>
+        </div>
+
+        <div class="mock-player-controls">
+          <div class="mock-scrubber"><div class="mock-scrubber-fill"></div></div>
+          <div class="mock-control-row">
+            <span>37:24 / 1:50:14</span>
+            <span>Drag items in the right sidebar to reorder next-up playback</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="stage-dock-slot" id="stageDockSlot"></div>
+    </section>
+
+    <!-- 3-Column Comparison Grid -->
+    <main class="designs-grid" id="designsGrid">
+      <!-- DESIGN 1 -->
+      <article class="design-column" data-design-col="native">
+        <div class="design-meta">
+          <div>
+            <div class="design-tag" style="--tag-color: #4ade80;">Design 01 · Refined Native</div>
+            <h2 class="design-name">Obsidian &amp; Emerald</h2>
+            <p class="design-desc">Closest to your current sidebar, upgraded with a tactile drag grip, crisp insertion bar, and duration/codec tags.</p>
+          </div>
+          <button type="button" class="dock-toggle-btn" data-dock="native">Preview in Player</button>
+        </div>
+        <div id="mount-native"></div>
+      </article>
+
+      <!-- DESIGN 2 -->
+      <article class="design-column" data-design-col="cinema">
+        <div class="design-meta">
+          <div>
+            <div class="design-tag" style="--tag-color: #38bdf8;">Design 02 · Cinema Queue</div>
+            <h2 class="design-name">Pinned Hero + Video Cards</h2>
+            <p class="design-desc">Pins the active video at the top and turns the remaining queue into draggable cards with 16:9 thumbnails and codec badges.</p>
+          </div>
+          <button type="button" class="dock-toggle-btn" data-dock="cinema">Preview in Player</button>
+        </div>
+        <div id="mount-cinema"></div>
+      </article>
+
+      <!-- DESIGN 3 -->
+      <article class="design-column" data-design-col="studio">
+        <div class="design-meta">
+          <div>
+            <div class="design-tag" style="--tag-color: #fb923c;">Design 03 · Studio Rack</div>
+            <h2 class="design-name">High-Density Power Deck</h2>
+            <p class="design-desc">Dedicated left drag-rail, quick status filter chips, up/down nudge buttons, and total remaining queue runtime in the footer.</p>
+          </div>
+          <button type="button" class="dock-toggle-btn" data-dock="studio">Preview in Player</button>
+        </div>
+        <div id="mount-studio"></div>
+      </article>
+    </main>
+  </div>
+
+  <div class="drop-indicator" id="dropIndicator"></div>
+
+  <script>
+    const INITIAL_ITEMS = [
+      {
+        id: "mha-movie",
+        title: "[Anime Time] My Hero Academia Movie 4: You're Next.mkv",
+        duration: "1:50:14",
+        seconds: 6614,
+        res: "1080p",
+        codec: "HEVC",
+        watched: false,
+        gradient: "linear-gradient(135deg, #16a34a 0%, #0f172a 100%)"
+      },
+      {
+        id: "mha-102",
+        title: "[Anime Time] My Hero Academia - 102.mkv",
+        duration: "23:42",
+        seconds: 1422,
+        res: "1080p",
+        codec: "HEVC",
+        watched: true,
+        gradient: "linear-gradient(135deg, #2563eb 0%, #1e1b4b 100%)"
+      },
+      {
+        id: "mha-103",
+        title: "[Anime Time] My Hero Academia - 103.mkv",
+        duration: "23:40",
+        seconds: 1420,
+        res: "1080p",
+        codec: "HEVC",
+        watched: false,
+        gradient: "linear-gradient(135deg, #7c3aed 0%, #1e1b4b 100%)"
+      },
+      {
+        id: "mha-104",
+        title: "[Anime Time] My Hero Academia - 104.mkv",
+        duration: "23:45",
+        seconds: 1425,
+        res: "1080p",
+        codec: "HEVC",
+        watched: false,
+        gradient: "linear-gradient(135deg, #db2777 0%, #1f122b 100%)"
+      },
+      {
+        id: "mha-105",
+        title: "[Anime Time] My Hero Academia - 105.mkv",
+        duration: "23:38",
+        seconds: 1418,
+        res: "1080p",
+        codec: "10-bit",
+        watched: false,
+        gradient: "linear-gradient(135deg, #ea580c 0%, #1c140f 100%)"
+      },
+      {
+        id: "dandadan-07",
+        title: "[SubsPlease] Dandadan - 07 (1080p).mkv",
+        duration: "23:50",
+        seconds: 1430,
+        res: "1080p",
+        codec: "x264",
+        watched: false,
+        gradient: "linear-gradient(135deg, #0891b2 0%, #0f172a 100%)"
+      }
+    ];
+
+    const EXTRA_SAMPLES = [
+      { title: "[Anime Time] My Hero Academia - 106.mkv", duration: "23:41", seconds: 1421, res: "1080p", codec: "HEVC", gradient: "linear-gradient(135deg, #059669 0%, #0f172a 100%)" },
+      { title: "[SubsPlease] Frieren - 28 (1080p).mkv", duration: "24:10", seconds: 1450, res: "1080p", codec: "AV1", gradient: "linear-gradient(135deg, #4f46e5 0%, #111827 100%)" },
+      { title: "[Judas] Solo Leveling - 12 (1080p).mkv", duration: "23:55", seconds: 1435, res: "1080p", codec: "HEVC", gradient: "linear-gradient(135deg, #dc2626 0%, #18181b 100%)" }
+    ];
+
+    const ICONS = {
+      grip: `<svg width="22" height="14" viewBox="0 0 32 20" fill="currentColor" aria-hidden="true"><rect x="2" y="2" width="3" height="3" rx="0.7"/><rect x="7.5" y="2" width="22.5" height="3" rx="0.9"/><rect x="2" y="8.5" width="3" height="3" rx="0.7"/><rect x="7.5" y="8.5" width="22.5" height="3" rx="0.9"/><rect x="2" y="15" width="3" height="3" rx="0.7"/><rect x="7.5" y="15" width="22.5" height="3" rx="0.9"/></svg>`,
+      playing: `<svg class="eq-bars" width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="2" y="5" width="2.8" height="9" rx="1"/><rect x="6.6" y="2" width="2.8" height="12" rx="1"/><rect x="11.2" y="6.5" width="2.8" height="7.5" rx="1"/></svg>`,
+      plus: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>`,
+      shuffle: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg>`,
+      loop: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18.178 8c5.096 0 5.096 8 0 8-5.095 0-7.133-8-12.739-8-4.585 0-4.585 8 0 8 5.606 0 7.644-8 12.74-8z"/></svg>`,
+      trash: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg>`,
+      search: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>`,
+      play: `<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>`,
+      close: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>`,
+      up: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18 15-6-6-6 6"/></svg>`,
+      down: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>`,
+      chevronRight: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>`
+    };
+
+    function createStore(variant) {
+      return {
+        variant,
+        items: INITIAL_ITEMS.map((item) => ({ ...item })),
+        activeId: INITIAL_ITEMS[0].id,
+        query: "",
+        shuffle: false,
+        loop: true,
+        filter: "all", // used in studio
+        liftLook: "pill", // "pill" | "sharp" | "ring" | "glass"
+        sampleCounter: 0
+      };
+    }
+
+    const stores = {
+      native: createStore("native"),
+      cinema: createStore("cinema"),
+      studio: createStore("studio")
+    };
+
+    const ACCENTS = {
+      native: "#4ade80",
+      cinema: "#38bdf8",
+      studio: "#fb923c"
+    };
+
+    function escapeHtml(str) {
+      return str
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function formatTotalTime(items) {
+      const totalSec = items.reduce((acc, it) => acc + it.seconds, 0);
+      const h = Math.floor(totalSec / 3600);
+      const m = Math.floor((totalSec % 3600) / 60);
+      return h > 0 ? `${h}h ${m}m` : `${m}m`;
+    }
+
+    function getFilteredItems(store) {
+      const q = store.query.trim().toLowerCase();
+      return store.items.filter((item) => {
+        if (store.variant === "studio" && store.filter === "unwatched" && item.watched) {
+          return false;
+        }
+        if (q && !item.title.toLowerCase().includes(q)) {
+          return false;
+        }
+        return true;
+      });
+    }
+
+    function moveItem(store, fromIndex, toIndex) {
+      if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0 || toIndex >= store.items.length) return;
+      const [moved] = store.items.splice(fromIndex, 1);
+      store.items.splice(toIndex, 0, moved);
+      renderVariant(store.variant);
+      updatePlayerStage();
+    }
+
+    function addSampleItem(store) {
+      const tpl = EXTRA_SAMPLES[store.sampleCounter % EXTRA_SAMPLES.length];
+      store.sampleCounter += 1;
+      store.items.push({
+        ...tpl,
+        id: `${store.variant}-extra-${Date.now()}-${store.sampleCounter}`,
+        watched: false
+      });
+      renderVariant(store.variant);
+      updatePlayerStage();
+    }
+
+    function shuffleItems(store) {
+      store.shuffle = !store.shuffle;
+      const active = store.items.find((i) => i.id === store.activeId);
+      const rest = store.items.filter((i) => i.id !== store.activeId);
+      for (let i = rest.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [rest[i], rest[j]] = [rest[j], rest[i]];
+      }
+      store.items = active ? [active, ...rest] : rest;
+      renderVariant(store.variant);
+      updatePlayerStage();
+    }
+
+    function renderNative(store) {
+      const visible = getFilteredItems(store);
+      const listHtml = visible.length
+        ? visible
+            .map((item) => {
+              const realIdx = store.items.findIndex((x) => x.id === item.id);
+              const isActive = item.id === store.activeId;
+              return `
+                <div class="playlist-item ${isActive ? "is-active" : ""}" data-id="${item.id}" tabindex="0" role="listitem" aria-label="${escapeHtml(item.title)}">
+                  <button type="button" class="drag-handle" data-drag-handle title="Drag up or down to reorder" aria-label="Drag ${escapeHtml(item.title)}">
+                    ${ICONS.grip}
+                  </button>
+                  <span class="track-index">${isActive ? ICONS.playing : realIdx + 1}</span>
+                  <div class="track-body">
+                    <div class="track-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</div>
+                    <div class="track-sub">
+                      <span>${item.duration}</span>
+                      <span>·</span>
+                      <span>${item.res} ${item.codec}</span>
+                    </div>
+                  </div>
+                  <div class="row-actions">
+                    <button type="button" class="icon-btn nudge-btn" data-move="up" title="Move up" aria-label="Move up">${ICONS.up}</button>
+                    <button type="button" class="icon-btn nudge-btn" data-move="down" title="Move down" aria-label="Move down">${ICONS.down}</button>
+                    <button type="button" class="icon-btn remove-btn" data-remove title="Remove from playlist" aria-label="Remove">${ICONS.close}</button>
+                  </div>
+                </div>
+              `;
+            })
+            .join("")
+        : `<div class="empty-state">No matching videos.<br/><button type="button" data-restore>Restore Sample Queue</button></div>`;
+
+      return `
+        <div class="playlist-shell theme-native" data-playlist="native">
+          <div class="pl-header">
+            <div class="pl-header-left">
+              <span style="color:#8790a3;display:inline-flex;">${ICONS.chevronRight}</span>
+              <span>Playlist</span>
+            </div>
+            <span style="font-size:11px;color:#4ade80;font-weight:600;">Drag Enabled</span>
+          </div>
+
+          <div class="pl-toolbar">
+            <div class="pl-tool-group">
+              <button type="button" class="icon-btn" data-action="add" title="Add sample video" aria-label="Add video">${ICONS.plus}</button>
+              <button type="button" class="icon-btn ${store.shuffle ? "is-on" : ""}" data-action="shuffle" title="Shuffle playlist" aria-label="Shuffle">${ICONS.shuffle}</button>
+              <button type="button" class="icon-btn ${store.loop ? "is-on" : ""}" data-action="loop" title="Loop playlist" aria-label="Loop">${ICONS.loop}</button>
+              <button type="button" class="icon-btn" data-action="clear" title="Clear playlist" aria-label="Clear playlist">${ICONS.trash}</button>
+            </div>
+            <span style="font-size:11px;color:#6c7386;">${formatTotalTime(store.items)}</span>
+          </div>
+
+          <div class="pl-search-wrap">
+            <div class="pl-search-box">
+              <span class="pl-search-icon">${ICONS.search}</span>
+              <input class="pl-search-input" type="text" placeholder="Search playlist..." value="${escapeHtml(store.query)}" aria-label="Search playlist" />
+            </div>
+          </div>
+
+          <div class="pl-anim-bar" aria-label="Parting wave lifted card look">
+            <span class="pl-anim-label">Lift Look</span>
+            <div class="pl-anim-pills">
+              <button type="button" class="anim-pill ${store.liftLook === "pill" ? "is-active" : ""}" data-lift-look="pill">Inner Pill</button>
+              <button type="button" class="anim-pill ${store.liftLook === "sharp" ? "is-active" : ""}" data-lift-look="sharp">Sharp Edge</button>
+              <button type="button" class="anim-pill ${store.liftLook === "ring" ? "is-active" : ""}" data-lift-look="ring">Emerald Ring</button>
+              <button type="button" class="anim-pill ${store.liftLook === "glass" ? "is-active" : ""}" data-lift-look="glass">Frosted Glass</button>
+            </div>
+          </div>
+
+          <div class="playlist-list" role="list">
+            ${listHtml}
+          </div>
+
+          <div class="pl-footer">
+            <span>${store.items.length} items</span>
+            <span class="drag-hint">Drag grip or row · Alt+↑/↓</span>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderCinema(store) {
+      const visible = getFilteredItems(store);
+      const activeItem = store.items.find((x) => x.id === store.activeId) || store.items[0];
+      const listHtml = visible.length
+        ? visible
+            .map((item) => {
+              const realIdx = store.items.findIndex((x) => x.id === item.id);
+              const isActive = item.id === store.activeId;
+              return `
+                <div class="playlist-item ${isActive ? "is-active" : ""}" data-id="${item.id}" tabindex="0" role="listitem" aria-label="${escapeHtml(item.title)}">
+                  <button type="button" class="drag-handle" data-drag-handle title="Drag card up or down" aria-label="Drag ${escapeHtml(item.title)}">
+                    ${ICONS.grip}
+                  </button>
+                  <div class="card-thumb" style="background:${item.gradient};">
+                    ${isActive ? ICONS.playing : `#${realIdx + 1}`}
+                    <span class="thumb-dur">${item.duration}</span>
+                  </div>
+                  <div class="card-info">
+                    <div class="card-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</div>
+                    <div class="card-tags">
+                      <span class="codec-pill">${item.res}</span>
+                      <span class="codec-pill">${item.codec}</span>
+                      <span class="order-pill">${isActive ? "Playing" : `Queue #${realIdx + 1}`}</span>
+                    </div>
+                  </div>
+                  <div class="card-actions">
+                    <button type="button" class="icon-btn mini-btn" data-move="up" title="Move up" aria-label="Move up">${ICONS.up}</button>
+                    <button type="button" class="icon-btn mini-btn" data-move="down" title="Move down" aria-label="Move down">${ICONS.down}</button>
+                  </div>
+                  <button type="button" class="icon-btn mini-btn" data-remove title="Remove" aria-label="Remove">${ICONS.close}</button>
+                </div>
+              `;
+            })
+            .join("")
+        : `<div class="empty-state">Queue is empty.<br/><button type="button" data-restore>Restore Sample Queue</button></div>`;
+
+      return `
+        <div class="playlist-shell theme-cinema" data-playlist="cinema">
+          <div class="pl-header">
+            <div class="pl-title">
+              <span>Queue</span>
+              <span class="pl-badge">${store.items.length}</span>
+            </div>
+            <div class="pl-controls">
+              <button type="button" class="icon-btn" data-action="add" title="Add video" aria-label="Add video">${ICONS.plus}</button>
+              <button type="button" class="icon-btn ${store.shuffle ? "is-on" : ""}" data-action="shuffle" title="Shuffle" aria-label="Shuffle">${ICONS.shuffle}</button>
+              <button type="button" class="icon-btn ${store.loop ? "is-on" : ""}" data-action="loop" title="Loop" aria-label="Loop">${ICONS.loop}</button>
+              <button type="button" class="icon-btn" data-action="clear" title="Clear" aria-label="Clear">${ICONS.trash}</button>
+            </div>
+          </div>
+
+          ${
+            activeItem
+              ? `
+            <div class="now-playing-card">
+              <div class="np-eyebrow">
+                <span>Now Playing</span>
+                <span>${activeItem.res} · ${activeItem.codec}</span>
+              </div>
+              <div class="np-row">
+                <div class="np-thumb" style="background:${activeItem.gradient};">
+                  ${ICONS.playing}
+                </div>
+                <div class="np-info">
+                  <div class="np-title" title="${escapeHtml(activeItem.title)}">${escapeHtml(activeItem.title)}</div>
+                  <div class="np-meta">37:24 / ${activeItem.duration}</div>
+                </div>
+              </div>
+              <div class="np-progress"><span></span></div>
+            </div>
+          `
+              : ""
+          }
+
+          <div class="queue-bar">
+            <input class="pl-search-input" type="text" placeholder="Filter queue..." value="${escapeHtml(store.query)}" aria-label="Filter queue" />
+          </div>
+
+          <div class="queue-label">
+            <span>Up Next · Drag to Reorder</span>
+            <span>${formatTotalTime(store.items)}</span>
+          </div>
+
+          <div class="playlist-list" role="list">
+            ${listHtml}
+          </div>
+
+          <div class="pl-footer">
+            <span>Loop: ${store.loop ? "On" : "Off"}</span>
+            <span>Drag cards up/down</span>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderStudio(store) {
+      const visible = getFilteredItems(store);
+      const listHtml = visible.length
+        ? visible
+            .map((item) => {
+              const realIdx = store.items.findIndex((x) => x.id === item.id);
+              const isActive = item.id === store.activeId;
+              return `
+                <div class="playlist-item ${isActive ? "is-active" : ""}" data-id="${item.id}" tabindex="0" role="listitem" aria-label="${escapeHtml(item.title)}">
+                  <button type="button" class="drag-rail" data-drag-handle title="Grab rail to drag up or down" aria-label="Drag ${escapeHtml(item.title)}">
+                    ${ICONS.grip}
+                  </button>
+                  <div class="rack-content">
+                    <span class="rack-index">${isActive ? ICONS.playing : String(realIdx + 1).padStart(2, "0")}</span>
+                    <div class="rack-text">
+                      <div class="rack-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</div>
+                      <div class="rack-meta">
+                        <span>${item.res}</span>
+                        <span>${item.codec}</span>
+                        <span>${item.watched ? "WATCHED" : "QUEUED"}</span>
+                      </div>
+                    </div>
+                    <span class="rack-time">${item.duration}</span>
+                    <div class="rack-controls">
+                      <button type="button" class="icon-btn rack-mini" data-move="up" title="Move up" aria-label="Move up">${ICONS.up}</button>
+                      <button type="button" class="icon-btn rack-mini" data-move="down" title="Move down" aria-label="Move down">${ICONS.down}</button>
+                      <button type="button" class="icon-btn rack-mini" data-remove title="Remove" aria-label="Remove">${ICONS.close}</button>
+                    </div>
+                  </div>
+                </div>
+              `;
+            })
+            .join("")
+        : `<div class="empty-state">No tracks in current filter.<br/><button type="button" data-restore>Restore Sample Queue</button></div>`;
+
+      return `
+        <div class="playlist-shell theme-studio" data-playlist="studio">
+          <div class="pl-header">
+            <div class="pl-brand">
+              <span class="tally-dot"></span>
+              <span>Playlist Deck</span>
+            </div>
+            <span style="font-family:'IBM Plex Mono',monospace;font-size:11px;color:#a8a29e;">${store.items.length} TRACKS</span>
+          </div>
+
+          <div class="pl-toolbar">
+            <input class="pl-search-input" type="text" placeholder="Search files..." value="${escapeHtml(store.query)}" aria-label="Search files" />
+            <button type="button" class="icon-btn" data-action="add" title="Append file" aria-label="Add file">${ICONS.plus}</button>
+            <button type="button" class="icon-btn ${store.shuffle ? "is-on" : ""}" data-action="shuffle" title="Shuffle" aria-label="Shuffle">${ICONS.shuffle}</button>
+            <button type="button" class="icon-btn ${store.loop ? "is-on" : ""}" data-action="loop" title="Loop" aria-label="Loop">${ICONS.loop}</button>
+            <button type="button" class="icon-btn" data-action="clear" title="Clear deck" aria-label="Clear deck">${ICONS.trash}</button>
+          </div>
+
+          <div class="filter-strip">
+            <div class="chip-row">
+              <button type="button" class="filter-chip ${store.filter === "all" ? "is-active" : ""}" data-filter="all">All</button>
+              <button type="button" class="filter-chip ${store.filter === "unwatched" ? "is-active" : ""}" data-filter="unwatched">Unwatched</button>
+            </div>
+            <span class="kbd-tip">RAIL DRAG / ↑↓</span>
+          </div>
+
+          <div class="playlist-list" role="list">
+            ${listHtml}
+          </div>
+
+          <div class="pl-footer">
+            <span>TOTAL: ${formatTotalTime(store.items)}</span>
+            <span>${store.loop ? "LOOP ON" : "LOOP OFF"}</span>
+          </div>
+        </div>
+      `;
+    }
+
+    const renderers = {
+      native: renderNative,
+      cinema: renderCinema,
+      studio: renderStudio
+    };
+
+    let currentView = "compare";
+    let dockedVariant = "native";
+
+    function renderVariant(variant) {
+      const store = stores[variant];
+      const mount =
+        currentView === "dock" && dockedVariant === variant
+          ? document.getElementById("stageDockSlot")
+          : document.getElementById(`mount-${variant}`);
+
+      if (!mount) return;
+      const scrollEl = mount.querySelector(".playlist-list");
+      const prevScroll = scrollEl ? scrollEl.scrollTop : 0;
+
+      mount.innerHTML = renderers[variant](store);
+
+      const newScrollEl = mount.querySelector(".playlist-list");
+      if (newScrollEl) newScrollEl.scrollTop = prevScroll;
+
+      wirePlaylistEvents(mount, store);
+    }
+
+    function updatePlayerStage() {
+      const store = stores[dockedVariant];
+      const active = store.items.find((i) => i.id === store.activeId) || store.items[0];
+      const idx = active ? store.items.indexOf(active) + 1 : 0;
+      const names = {
+        native: "Design 01 · Obsidian & Emerald",
+        cinema: "Design 02 · Cinema Queue",
+        studio: "Design 03 · Studio Rack"
+      };
+      document.getElementById("stageDesignLabel").textContent = names[dockedVariant];
+      if (active) {
+        document.getElementById("stageNowPlayingTop").textContent = active.title;
+        document.getElementById("stageNowTitle").textContent = active.title;
+        document.getElementById("stageNowMeta").textContent = `Track ${idx} of ${store.items.length} · ${active.duration} · ${active.res} ${active.codec}`;
+      } else {
+        document.getElementById("stageNowPlayingTop").textContent = "Hybrid Player — Empty Queue";
+        document.getElementById("stageNowTitle").textContent = "No video selected";
+        document.getElementById("stageNowMeta").textContent = "Add or restore tracks in the sidebar";
+      }
+    }
+
+    /* Smooth Pointer Drag-and-Drop with Live FLIP Slot Shifting & Tactile Jiggle */
+    function startPointerDrag(e, rowEl, store, listEl) {
+      if (e.button !== undefined && e.button !== 0) return;
+
+      const itemId = rowEl.dataset.id;
+      const startY = e.clientY;
+      const startX = e.clientX;
+      const rowRect = rowEl.getBoundingClientRect();
+      const offsetY = startY - rowRect.top;
+
+      let dragging = false;
+      let clone = null;
+      let cloneWrapper = null;
+
+      function beginDrag() {
+        dragging = true;
+        cloneWrapper = document.createElement("div");
+        cloneWrapper.className = `theme-${store.variant}`;
+        cloneWrapper.style.position = "fixed";
+        cloneWrapper.style.zIndex = "9999";
+        cloneWrapper.style.pointerEvents = "none";
+        cloneWrapper.style.left = "0";
+        cloneWrapper.style.top = "0";
+        cloneWrapper.style.width = "0";
+        cloneWrapper.style.height = "0";
+
+        clone = rowEl.cloneNode(true);
+        clone.classList.add("drag-floating-clone", `lift-${store.liftLook}`);
+        clone.style.width = `${rowRect.width}px`;
+        clone.style.height = `${rowRect.height}px`;
+        clone.style.left = `${rowRect.left}px`;
+        clone.style.top = `${rowRect.top}px`;
+        cloneWrapper.appendChild(clone);
+        document.body.appendChild(cloneWrapper);
+
+        rowEl.classList.add("is-placeholder");
+        listEl.classList.add("is-reordering");
+        updateNeighborClasses();
+      }
+
+      function updateNeighborClasses() {
+        const rows = Array.from(listEl.querySelectorAll(".playlist-item"));
+        const pIdx = rows.indexOf(rowEl);
+        rows.forEach((r, i) => {
+          r.classList.toggle("is-above-slot", r !== rowEl && i === pIdx - 1);
+          r.classList.toggle("is-below-slot", r !== rowEl && i === pIdx + 1);
+        });
+      }
+
+      function flipMoveRow(targetIndex) {
+        const rows = Array.from(listEl.querySelectorAll(".playlist-item"));
+        const currentIndex = rows.indexOf(rowEl);
+        if (targetIndex === currentIndex || targetIndex < 0 || targetIndex >= rows.length) return;
+
+        const siblings = rows.filter((r) => r !== rowEl);
+        const firstTops = new Map();
+        siblings.forEach((r) => firstTops.set(r, r.getBoundingClientRect().top));
+
+        const nonDragged = rows.filter((r) => r !== rowEl);
+        if (targetIndex >= nonDragged.length) {
+          listEl.appendChild(rowEl);
+        } else {
+          listEl.insertBefore(rowEl, nonDragged[targetIndex]);
+        }
+
+        updateNeighborClasses();
+
+        siblings.forEach((r) => {
+          const delta = firstTops.get(r) - r.getBoundingClientRect().top;
+          if (Math.abs(delta) > 0.5) {
+            r.style.transition = "none";
+            r.style.transform = `translateY(${delta}px)`;
+            r.getBoundingClientRect();
+            r.style.transition = "transform 210ms cubic-bezier(0.22, 1, 0.36, 1)";
+            r.style.transform = "translateY(0)";
+          }
+        });
+      }
+
+      function onMove(ev) {
+        const dy = ev.clientY - startY;
+        const dx = ev.clientX - startX;
+
+        if (!dragging) {
+          if (Math.hypot(dx, dy) < 5) return;
+          beginDrag();
+        }
+
+        clone.style.top = `${ev.clientY - offsetY}px`;
+
+        const listRect = listEl.getBoundingClientRect();
+        if (ev.clientY < listRect.top + 32) {
+          listEl.scrollTop -= 8;
+        } else if (ev.clientY > listRect.bottom - 32) {
+          listEl.scrollTop += 8;
+        }
+
+        const pointerContentY = (ev.clientY - listRect.top) + listEl.scrollTop;
+        const rows = Array.from(listEl.querySelectorAll(".playlist-item"));
+        let targetIndex = 0;
+        for (const r of rows) {
+          if (r === rowEl) continue;
+          const rMid = r.offsetTop + r.offsetHeight / 2;
+          if (pointerContentY > rMid) {
+            targetIndex += 1;
+          }
+        }
+        flipMoveRow(targetIndex);
+      }
+
+      function onUp() {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onUp);
+
+        if (dragging) {
+          if (cloneWrapper) cloneWrapper.remove();
+          rowEl.classList.remove("is-placeholder");
+          listEl.classList.remove("is-reordering");
+          listEl.querySelectorAll(".is-above-slot, .is-below-slot").forEach((el) => {
+            el.classList.remove("is-above-slot", "is-below-slot");
+          });
+
+          // Commit final DOM slot order back into store.items
+          const nextEl = rowEl.nextElementSibling;
+          const prevEl = rowEl.previousElementSibling;
+          const fromIdx = store.items.findIndex((x) => x.id === itemId);
+
+          if (fromIdx !== -1) {
+            let toIdx = fromIdx;
+            if (nextEl && nextEl.dataset && nextEl.dataset.id) {
+              toIdx = store.items.findIndex((x) => x.id === nextEl.dataset.id);
+              if (fromIdx < toIdx) toIdx -= 1;
+            } else if (prevEl && prevEl.dataset && prevEl.dataset.id) {
+              toIdx = store.items.findIndex((x) => x.id === prevEl.dataset.id);
+              if (fromIdx > toIdx) toIdx += 1;
+            }
+            if (toIdx !== fromIdx) {
+              moveItem(store, fromIdx, toIdx);
+            } else {
+              renderVariant(store.variant);
+            }
+          }
+
+          rowEl.dataset.justDragged = "1";
+          setTimeout(() => {
+            delete rowEl.dataset.justDragged;
+          }, 80);
+        }
+      }
+
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onUp);
+    }
+
+    function wirePlaylistEvents(container, store) {
+      const searchInput = container.querySelector(".pl-search-input");
+      if (searchInput) {
+        searchInput.addEventListener("input", (e) => {
+          const pos = e.target.selectionStart;
+          store.query = e.target.value;
+          renderVariant(store.variant);
+          const nextInput = container.querySelector(".pl-search-input");
+          if (nextInput) {
+            nextInput.focus();
+            nextInput.setSelectionRange(pos, pos);
+          }
+        });
+      }
+
+      container.querySelectorAll("[data-action]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const action = btn.dataset.action;
+          if (action === "add") addSampleItem(store);
+          if (action === "shuffle") shuffleItems(store);
+          if (action === "loop") {
+            store.loop = !store.loop;
+            renderVariant(store.variant);
+          }
+          if (action === "clear") {
+            store.items = [];
+            store.activeId = null;
+            renderVariant(store.variant);
+            updatePlayerStage();
+          }
+        });
+      });
+
+      container.querySelectorAll("[data-filter]").forEach((chip) => {
+        chip.addEventListener("click", () => {
+          store.filter = chip.dataset.filter;
+          renderVariant(store.variant);
+        });
+      });
+
+      container.querySelectorAll("[data-lift-look]").forEach((pill) => {
+        pill.addEventListener("click", () => {
+          store.liftLook = pill.dataset.liftLook;
+          renderVariant(store.variant);
+        });
+      });
+
+      const restoreBtn = container.querySelector("[data-restore]");
+      if (restoreBtn) {
+        restoreBtn.addEventListener("click", () => {
+          stores[store.variant] = createStore(store.variant);
+          renderVariant(store.variant);
+          updatePlayerStage();
+        });
+      }
+
+      const listEl = container.querySelector(".playlist-list");
+      container.querySelectorAll(".playlist-item").forEach((row) => {
+        const id = row.dataset.id;
+
+        // Allow dragging from grip handle OR anywhere on the row (excluding buttons)
+        row.addEventListener("pointerdown", (e) => {
+          const isButton = e.target.closest("button");
+          const isHandle = e.target.closest("[data-drag-handle]");
+          if (isButton && !isHandle) return;
+          startPointerDrag(e, row, store, listEl);
+        });
+
+        // Click row to set active video
+        row.addEventListener("click", (e) => {
+          if (row.dataset.justDragged) return;
+          if (e.target.closest("button")) return;
+          store.activeId = id;
+          renderVariant(store.variant);
+          updatePlayerStage();
+        });
+
+        // Keyboard accessibility: Enter to play, Alt+ArrowUp/Down to reorder
+        row.addEventListener("keydown", (e) => {
+          const idx = store.items.findIndex((x) => x.id === id);
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            store.activeId = id;
+            renderVariant(store.variant);
+            updatePlayerStage();
+          } else if (e.altKey && e.key === "ArrowUp") {
+            e.preventDefault();
+            moveItem(store, idx, Math.max(0, idx - 1));
+          } else if (e.altKey && e.key === "ArrowDown") {
+            e.preventDefault();
+            moveItem(store, idx, Math.min(store.items.length - 1, idx + 1));
+          }
+        });
+
+        const upBtn = row.querySelector('[data-move="up"]');
+        const downBtn = row.querySelector('[data-move="down"]');
+        const removeBtn = row.querySelector("[data-remove]");
+
+        if (upBtn) {
+          upBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const idx = store.items.findIndex((x) => x.id === id);
+            moveItem(store, idx, Math.max(0, idx - 1));
+          });
+        }
+
+        if (downBtn) {
+          downBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const idx = store.items.findIndex((x) => x.id === id);
+            moveItem(store, idx, Math.min(store.items.length - 1, idx + 1));
+          });
+        }
+
+        if (removeBtn) {
+          removeBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            store.items = store.items.filter((x) => x.id !== id);
+            if (store.activeId === id) {
+              store.activeId = store.items[0] ? store.items[0].id : null;
+            }
+            renderVariant(store.variant);
+            updatePlayerStage();
+          });
+        }
+      });
+    }
+
+    function setViewMode(view, focusVariant) {
+      currentView = view;
+      if (focusVariant) dockedVariant = focusVariant;
+
+      document.querySelectorAll(".mode-btn[data-view]").forEach((b) => {
+        const active = b.dataset.view === view;
+        b.classList.toggle("is-active", active);
+        b.setAttribute("aria-selected", active ? "true" : "false");
+      });
+
+      document.querySelectorAll("[data-dock-tab]").forEach((b) => {
+        const active = b.dataset.dockTab === dockedVariant;
+        b.classList.toggle("is-active", active);
+        b.setAttribute("aria-selected", active ? "true" : "false");
+      });
+
+      const stage = document.getElementById("playerStage");
+      const grid = document.getElementById("designsGrid");
+
+      if (view === "dock") {
+        stage.classList.add("is-active");
+        grid.style.display = "none";
+        renderVariant(dockedVariant);
+        updatePlayerStage();
+      } else {
+        stage.classList.remove("is-active");
+        grid.style.display = "grid";
+        renderVariant("native");
+        renderVariant("cinema");
+        renderVariant("studio");
+      }
+    }
+
+    document.querySelectorAll(".mode-btn[data-view]").forEach((btn) => {
+      btn.addEventListener("click", () => setViewMode(btn.dataset.view));
+    });
+
+    document.querySelectorAll("[data-dock-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => setViewMode("dock", btn.dataset.dockTab));
+    });
+
+    document.querySelectorAll("[data-dock]").forEach((btn) => {
+      btn.addEventListener("click", () => setViewMode("dock", btn.dataset.dock));
+    });
+
+    document.getElementById("resetAllBtn").addEventListener("click", () => {
+      stores.native = createStore("native");
+      stores.cinema = createStore("cinema");
+      stores.studio = createStore("studio");
+      setViewMode(currentView);
+    });
+
+    // Initial render
+    setViewMode("compare");
+  </script>
+</body>
+</html>

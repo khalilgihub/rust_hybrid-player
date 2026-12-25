@@ -2027,6 +2027,14 @@ impl MediaBridge {
         true
     }
 
+    pub fn reorder_playlist_item(&mut self, from_idx: usize, to_idx: usize) -> bool {
+        if !self.playlist.reorder(from_idx, to_idx) {
+            return false;
+        }
+        self.sync_playlist_to_ui();
+        true
+    }
+
     pub fn sync_playlist_to_ui(&mut self) {
         let previous_active = self.last_visible_playlist_index;
         let active = self.playlist.current_index;
@@ -4370,7 +4378,10 @@ impl MediaBridge {
                     self.stop_playlist_playback();
                 }
             }
-            HitTarget::PlaylistRow(idx) => self.play_playlist_index(*idx),
+            HitTarget::PlaylistResizeHandle => {}
+            HitTarget::PlaylistDragHandle(idx) | HitTarget::PlaylistRow(idx) => {
+                self.play_playlist_index(*idx)
+            }
             HitTarget::PlaylistRowRemove(idx) => {
                 let was_active = self.playlist.current_index == *idx as isize;
                 self.playlist.remove(*idx);

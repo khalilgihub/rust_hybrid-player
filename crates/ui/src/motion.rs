@@ -796,6 +796,8 @@ pub struct UiAnimationState {
     pub recording_pulse_phase: f32,
     /// Looping A-B loop indicator pulse phase (`0.0..1.0`, `1.5s` period).
     pub ab_pulse_phase: f32,
+    /// Looping playlist active-track equalizer bar phase (`0.0..1.0`, `0.9s` period).
+    pub playlist_eq_phase: f32,
     /// Per-card `#bgAccordionGallery` animated flex weights (`settings.css:1680-1706`).
     pub accordion_weights_initialized: bool,
     pub accordion_card_from_w: [f32; 5],
@@ -863,6 +865,7 @@ impl Default for UiAnimationState {
             spinner_phase: 0.0,
             recording_pulse_phase: 0.0,
             ab_pulse_phase: 0.0,
+            playlist_eq_phase: 0.0,
             accordion_weights_initialized: false,
             accordion_card_from_w: [1.0; 5],
             accordion_card_to_w: [1.0; 5],

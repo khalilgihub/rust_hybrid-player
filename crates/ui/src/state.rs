@@ -19,6 +19,9 @@ use crate::primitives::{HitTarget, VirtualSlice};
 use crate::tokens::{FontConfig, ThemeTokens};
 
 pub const PLAYLIST_ITEM_HEIGHT: f32 = 40.0;
+pub const PLAYLIST_DEFAULT_WIDTH: f32 = 320.0;
+pub const PLAYLIST_MIN_WIDTH: f32 = 240.0;
+pub const PLAYLIST_MAX_WIDTH: f32 = 600.0;
 pub const PLAYLIST_VIRTUALIZE_THRESHOLD: usize = 80;
 pub const PLAYLIST_OVERSCAN_ROWS: usize = 5;
 pub const MAX_VISIBLE_TOASTS: usize = 3;
@@ -250,13 +253,247 @@ pub struct VolumeOsdState {
 }
 
 /// Complete playlist drawer state (`playlist.css:11-286`, `playlist.js:16-590`).
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlaylistUiState {
     pub open: bool,
     pub items: Vec<PlaylistItemEntry>,
     pub current_index: Option<usize>,
     pub search_query: String,
     pub scroll_top_px: f32,
+    pub width_px: f32,
+    pub resizing: bool,
+    pub drag_orig_idx: Option<usize>,
+    pub drag_target_vis_pos: Option<usize>,
+    pub drag_pointer_y: f32,
+    pub drag_grab_offset_y: f32,
+    pub row_offsets_y: Vec<f32>,
+}
+
+impl Default for PlaylistUiState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            items: Vec::new(),
+            current_index: None,
+            search_query: String::new(),
+            scroll_top_px: 0.0,
+            width_px: PLAYLIST_DEFAULT_WIDTH,
+            resizing: false,
+            drag_orig_idx: None,
+            drag_target_vis_pos: None,
+            drag_pointer_y: 0.0,
+            drag_grab_offset_y: 0.0,
+            row_offsets_y: Vec::new(),
+        }
+    }
+}
+
+impl PlaylistUiState {
+    pub fn max_width_for_viewport(viewport_w: f32) -> f32 {
+        (viewport_w - 240.0)
+            .max(PLAYLIST_MIN_WIDTH)
+            .min(PLAYLIST_MAX_WIDTH)
+            .min(viewport_w)
+    }
+
+    pub fn effective_width(&self, viewport_w: f32) -> f32 {
+        let base = if self.width_px > 0.0 {
+            self.width_px
+        } else {
+            PLAYLIST_DEFAULT_WIDTH
+        };
+        if viewport_w <= 640.0 {
+            viewport_w.min(base)
+        } else {
+            base.clamp(PLAYLIST_MIN_WIDTH, Self::max_width_for_viewport(viewport_w))
+        }
+    }
+
+    pub fn clamp_width(&mut self, desired_w: f32, viewport_w: f32) {
+        let max_w = Self::max_width_for_viewport(viewport_w);
+        self.width_px = desired_w.clamp(PLAYLIST_MIN_WIDTH, max_w);
+    }
+
+    /// Computes `(slot_index, orig_index)` pairs in display order when dragging, or normal order otherwise.
+    pub fn visual_slots<'a>(
+        &'a self,
+        filtered: &[(usize, &'a PlaylistItemEntry)],
+    ) -> Vec<(usize, Option<usize>)> {
+        let Some(drag_orig) = self.drag_orig_idx else {
+            return filtered
+                .iter()
+                .enumerate()
+                .map(|(slot, (orig, _))| (slot, Some(*orig)))
+                .collect();
+        };
+        let Some(target_pos) = self.drag_target_vis_pos else {
+            return filtered
+                .iter()
+                .enumerate()
+                .map(|(slot, (orig, _))| (slot, Some(*orig)))
+                .collect();
+        };
+        if !filtered.iter().any(|(orig, _)| *orig == drag_orig) {
+            return filtered
+                .iter()
+                .enumerate()
+                .map(|(slot, (orig, _))| (slot, Some(*orig)))
+                .collect();
+        }
+        let non_dragged: Vec<usize> = filtered
+            .iter()
+            .filter_map(|(orig, _)| (*orig != drag_orig).then_some(*orig))
+            .collect();
+        let total = filtered.len();
+        let tp = target_pos.min(total.saturating_sub(1));
+        let mut out = Vec::with_capacity(total);
+        for slot in 0..total {
+            if slot == tp {
+                out.push((slot, None));
+            } else if slot < tp {
+                out.push((slot, non_dragged.get(slot).copied()));
+            } else {
+                out.push((slot, non_dragged.get(slot - 1).copied()));
+            }
+        }
+        out
+    }
+
+    /// Updates drag target visual slot and injects FLIP offset deltas for smooth live swapping.
+    pub fn set_drag_target_pos(&mut self, next_pos: usize) {
+        let Some(drag_orig) = self.drag_orig_idx else {
+            return;
+        };
+        let filtered_origs: Vec<usize> = {
+            let q = self.search_query.trim().to_ascii_lowercase();
+            self.items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| q.is_empty() || item.name.to_ascii_lowercase().contains(&q))
+                .map(|(idx, _)| idx)
+                .collect()
+        };
+        if filtered_origs.is_empty() {
+            return;
+        }
+        let next_tp = next_pos.min(filtered_origs.len().saturating_sub(1));
+        let old_tp = self.drag_target_vis_pos.unwrap_or(next_tp);
+        if old_tp == next_tp && self.drag_target_vis_pos.is_some() {
+            return;
+        }
+        if self.row_offsets_y.len() != self.items.len() {
+            self.row_offsets_y.resize(self.items.len(), 0.0);
+        }
+        let non_dragged: Vec<usize> = filtered_origs
+            .iter()
+            .copied()
+            .filter(|&orig| orig != drag_orig)
+            .collect();
+        for (i, &orig) in non_dragged.iter().enumerate() {
+            let old_slot = if i < old_tp { i } else { i + 1 };
+            let new_slot = if i < next_tp { i } else { i + 1 };
+            if old_slot != new_slot {
+                self.row_offsets_y[orig] += ((old_slot as isize - new_slot as isize) as f32)
+                    * PLAYLIST_ITEM_HEIGHT;
+            }
+        }
+        self.drag_target_vis_pos = Some(next_tp);
+    }
+
+    /// Computes destination `self.items` index for the currently dragged item.
+    pub fn resolve_drag_destination(&self) -> Option<(usize, usize)> {
+        let drag_orig = self.drag_orig_idx?;
+        let target_pos = self.drag_target_vis_pos?;
+        let filtered = self.filtered_items();
+        let non_dragged: Vec<usize> = filtered
+            .iter()
+            .filter_map(|(orig, _)| (*orig != drag_orig).then_some(*orig))
+            .collect();
+        if non_dragged.is_empty() {
+            return Some((drag_orig, drag_orig));
+        }
+        let to_orig = if target_pos < non_dragged.len() {
+            let next_orig = non_dragged[target_pos];
+            if drag_orig < next_orig {
+                next_orig.saturating_sub(1)
+            } else {
+                next_orig
+            }
+        } else if let Some(&last_orig) = non_dragged.last() {
+            if drag_orig < last_orig {
+                last_orig
+            } else {
+                (last_orig + 1).min(self.items.len().saturating_sub(1))
+            }
+        } else {
+            drag_orig
+        };
+        Some((drag_orig, to_orig))
+    }
+
+    pub fn clear_drag(&mut self) {
+        self.drag_orig_idx = None;
+        self.drag_target_vis_pos = None;
+        self.drag_pointer_y = 0.0;
+        self.drag_grab_offset_y = 0.0;
+    }
+
+    pub fn has_row_animations(&self) -> bool {
+        self.drag_orig_idx.is_some()
+            || self.row_offsets_y.iter().any(|&v| v.abs() > 0.08)
+    }
+
+    pub fn step_row_animations(&mut self, dt: f32) -> bool {
+        if self.row_offsets_y.len() != self.items.len() {
+            self.row_offsets_y.resize(self.items.len(), 0.0);
+        }
+        let mut active = false;
+        if let (Some(drag_orig), Some(tp)) = (self.drag_orig_idx, self.drag_target_vis_pos) {
+            let q = self.search_query.trim().to_ascii_lowercase();
+            let non_dragged: Vec<usize> = self
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(idx, item)| {
+                    *idx != drag_orig && (q.is_empty() || item.name.to_ascii_lowercase().contains(&q))
+                })
+                .map(|(idx, _)| idx)
+                .collect();
+            let alpha = 1.0 - (-dt * 20.0).exp();
+            for (i, &orig) in non_dragged.iter().enumerate() {
+                let slot = if i < tp { i } else { i + 1 };
+                let target = if slot + 1 == tp {
+                    -3.0
+                } else if slot == tp + 1 {
+                    3.0
+                } else {
+                    0.0
+                };
+                let cur = &mut self.row_offsets_y[orig];
+                if (*cur - target).abs() > 0.05 {
+                    *cur += (target - *cur) * alpha;
+                } else {
+                    *cur = target;
+                }
+            }
+            return true;
+        } else {
+            let decay = (-dt * 22.0).exp();
+            for v in &mut self.row_offsets_y {
+                if v.abs() > 0.08 {
+                    *v *= decay;
+                    if v.abs() <= 0.08 {
+                        *v = 0.0;
+                    } else {
+                        active = true;
+                    }
+                } else {
+                    *v = 0.0;
+                }
+            }
+        }
+        active
+    }
 }
 
 impl PlaylistUiState {
@@ -1519,6 +1756,18 @@ impl UiState {
             // opacity 1 rather than resuming a stale phase.
             self.anim.ab_pulse_phase = 0.0;
         }
+        if self.playlist.open
+            && self.playing
+            && self.playlist.current_index.is_some()
+            && self.motion_profile != MotionProfile::Reduced
+        {
+            self.anim.playlist_eq_phase = (self.anim.playlist_eq_phase + dt / 0.9).fract();
+            active = true;
+        }
+        if self.playlist.step_row_animations(dt) {
+            active = true;
+        }
+
         if self.hovered_target.is_some()
             && self.hover_tooltip_elapsed_secs < HOVER_TOOLTIP_DELAY_SECS
         {

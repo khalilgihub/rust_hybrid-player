@@ -309,9 +309,79 @@ impl PlaylistState {
         Some(removed)
     }
 
+    pub fn reorder(&mut self, from_index: usize, to_index: usize) -> bool {
+        let len = self.items.len();
+        if from_index >= len || to_index >= len || from_index == to_index {
+            return false;
+        }
+        let item = self.items.remove(from_index);
+        self.items.insert(to_index, item);
+
+        if self.current_index >= 0 {
+            let cur = self.current_index as usize;
+            let next_cur = if cur == from_index {
+                to_index
+            } else if from_index < cur && to_index >= cur {
+                cur - 1
+            } else if from_index > cur && to_index <= cur {
+                cur + 1
+            } else {
+                cur
+            };
+            self.current_index = next_cur as isize;
+        }
+
+        self.played_shuffle_indices.clear();
+        if self.shuffle && self.current_index >= 0 && (self.current_index as usize) < self.items.len()
+        {
+            self.played_shuffle_indices
+                .insert(self.current_index as usize);
+        }
+        true
+    }
+
     pub fn clear(&mut self) {
         self.items.clear();
         self.current_index = -1;
         self.played_shuffle_indices.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reorder_updates_items_and_preserves_active_track() {
+        let mut pl = PlaylistState::new();
+        pl.add_paths([
+            ("a.mkv".to_string(), false),
+            ("b.mkv".to_string(), false),
+            ("c.mkv".to_string(), false),
+            ("d.mkv".to_string(), false),
+        ]);
+        pl.set_current_index(1); // b.mkv
+
+        // Move active item b (1 -> 3)
+        assert!(pl.reorder(1, 3));
+        let names: Vec<&str> = pl.items.iter().map(|i| i.title.as_str()).collect();
+        assert_eq!(names, ["a.mkv", "c.mkv", "d.mkv", "b.mkv"]);
+        assert_eq!(pl.current_index, 3);
+
+        // Move d (2 -> 0) before active b (at 3 -> stays at 3)
+        assert!(pl.reorder(2, 0));
+        let names: Vec<&str> = pl.items.iter().map(|i| i.title.as_str()).collect();
+        assert_eq!(names, ["d.mkv", "a.mkv", "c.mkv", "b.mkv"]);
+        assert_eq!(pl.current_index, 3);
+
+        // Move d (0 -> 3) past active b (at 3 -> shifts to 2)
+        assert!(pl.reorder(0, 3));
+        let names: Vec<&str> = pl.items.iter().map(|i| i.title.as_str()).collect();
+        assert_eq!(names, ["a.mkv", "c.mkv", "b.mkv", "d.mkv"]);
+        assert_eq!(pl.current_index, 2);
+
+        // No-op & out of bounds
+        assert!(!pl.reorder(1, 1));
+        assert!(!pl.reorder(0, 99));
     }
 }

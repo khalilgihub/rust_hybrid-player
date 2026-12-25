@@ -1633,7 +1633,7 @@ fn workstream_c_welcome_playlist_recording_preview_settings_and_toasts() {
         .iter()
         .any(|t| t.id == "playlist-empty-title" && t.text == "Playlist is empty"));
 
-    // C.2: Playlist search no matches, active ▶ row, "N of M items", scrollbar
+    // C.2: Playlist search no matches, active equalizer row, "N of M items", scrollbar
     s.playlist.items = vec![
         PlaylistItemEntry {
             path: "a.mp4".into(),
@@ -1647,10 +1647,12 @@ fn workstream_c_welcome_playlist_recording_preview_settings_and_toasts() {
     s.playlist.current_index = Some(0);
     s.playlist.search_query = "alpha".into();
     let pl_filtered = ui.build_frame(&s);
-    assert!(pl_filtered
-        .text_runs
-        .iter()
-        .any(|t| t.id == "playlist-row-index-0" && t.text == "▶"));
+    assert!((0..3).all(|bi| {
+        pl_filtered
+            .solid_rects
+            .iter()
+            .any(|r| r.id == format!("playlist-row-eq-0-{bi}"))
+    }));
     assert!(pl_filtered
         .text_runs
         .iter()
@@ -5142,4 +5144,103 @@ fn notification_redesign_review_edge_cases_error_wrap_narrow_update_playlist_and
         exit_notch.clip_rect.is_some_and(|c| c.y >= 0.0),
         "exiting clip notch clip_rect must stay clamped at y >= 0"
     );
+}
+
+#[test]
+fn playlist_resize_and_parting_wave_sharp_edge_drag_work() {
+    use hybrid_core::db::PlaylistItemEntry;
+    use hybrid_ui::primitives::CursorHint;
+    use hybrid_ui::state::{PLAYLIST_MAX_WIDTH, PLAYLIST_MIN_WIDTH};
+
+    let ui = HybridUi::new();
+    let mut state = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        welcome_active: false,
+        playing: true,
+        ..Default::default()
+    };
+    state.playlist.open = true;
+    state.playlist.items = vec![
+        PlaylistItemEntry {
+            path: "01.mkv".into(),
+            name: "Episode 01.mkv".into(),
+        },
+        PlaylistItemEntry {
+            path: "02.mkv".into(),
+            name: "Episode 02.mkv".into(),
+        },
+        PlaylistItemEntry {
+            path: "03.mkv".into(),
+            name: "Episode 03.mkv".into(),
+        },
+        PlaylistItemEntry {
+            path: "04.mkv".into(),
+            name: "Episode 04.mkv".into(),
+        },
+    ];
+    state.playlist.current_index = Some(0);
+
+    // 1. Resize clamping and HitTarget::PlaylistResizeHandle
+    state.playlist.clamp_width(999.0, 1280.0);
+    assert_eq!(state.playlist.effective_width(1280.0), PLAYLIST_MAX_WIDTH);
+    state.playlist.clamp_width(100.0, 1280.0);
+    assert_eq!(state.playlist.effective_width(1280.0), PLAYLIST_MIN_WIDTH);
+    state.playlist.clamp_width(420.0, 1280.0);
+
+    let frame = ui.build_frame(&state);
+    let resize_hit = frame
+        .hit_regions
+        .iter()
+        .find(|h| h.target == HitTarget::PlaylistResizeHandle)
+        .expect("resize handle hit region missing");
+    assert_eq!(resize_hit.cursor, CursorHint::ResizeEw);
+    assert!((resize_hit.rect.x + resize_hit.rect.width * 0.5 - (1280.0 - 420.0)).abs() < 1.0);
+
+    let grip_hit = frame
+        .hit_regions
+        .iter()
+        .find(|h| h.target == HitTarget::PlaylistDragHandle(0))
+        .expect("drag grip hit region missing");
+    assert_eq!(grip_hit.cursor, CursorHint::Grab);
+
+    // 2. Parting Wave drag: dragging row 0 to slot 1 parts rows 1 (above) and 2 (below)
+    state.playlist.drag_orig_idx = Some(0);
+    state.playlist.drag_target_vis_pos = Some(0);
+    state.playlist.drag_pointer_y = 190.0;
+    state.playlist.drag_grab_offset_y = 18.0;
+    state.playlist.set_drag_target_pos(1);
+    for _ in 0..30 {
+        state.playlist.step_row_animations(1.0 / 60.0);
+    }
+    // Item 1 is now at slot 0 (right above pocket at slot 1 -> negative offset)
+    assert!(
+        state.playlist.row_offsets_y[1] < -2.0,
+        "row above pocket should nudge upward, got {}",
+        state.playlist.row_offsets_y[1]
+    );
+    // Item 2 is at slot 2 (right below pocket at slot 1 -> positive offset)
+    assert!(
+        state.playlist.row_offsets_y[2] > 2.0,
+        "row below pocket should nudge downward, got {}",
+        state.playlist.row_offsets_y[2]
+    );
+    // Item 3 is far from pocket -> settles near 0
+    assert!(state.playlist.row_offsets_y[3].abs() < 0.2);
+
+    assert_eq!(state.playlist.resolve_drag_destination(), Some((0, 1)));
+
+    // 3. Sharp Edge floating card + clean borderless recessed pocket rendered
+    let drag_frame = ui.build_frame(&state);
+    assert!(drag_frame
+        .solid_rects
+        .iter()
+        .any(|r| r.id == "playlist-drop-pocket"));
+    let float_bg = drag_frame
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "playlist-drag-float-bg-0")
+        .expect("Sharp Edge floating card background missing");
+    assert_eq!(float_bg.corner_radii, [2.0; 4]);
+    assert!((float_bg.color[3] - 1.0).abs() < 1e-5, "floating card must be opaque");
 }

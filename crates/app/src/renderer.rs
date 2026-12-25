@@ -16,7 +16,9 @@ use hybrid_shaders::{
 };
 use hybrid_ui::fonts::{FontRole, TextEngine};
 use hybrid_ui::icons::{SvgRasterizer, SvgVariant};
-use hybrid_ui::primitives::{CursorHint, HitTarget, RectPx, TextAlign, UiFrameOutput, UiTextRun};
+use hybrid_ui::primitives::{
+    CursorHint, HitRegion, HitTarget, RectPx, TextAlign, UiFrameOutput, UiTextRun,
+};
 use hybrid_ui::state::{
     BgControlInputType, CarouselMode, DropdownKind, ModalId, RecordingIndicatorMode, ToastItem,
     ToastKind, UiState, WindowMaximizeState, BG_CONTROLS_CATALOG, PLAYLIST_ITEM_HEIGHT,
@@ -1455,6 +1457,16 @@ struct DesktopSurfaceState {
     window: Arc<Window>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PlaylistRowDragState {
+    orig_idx: usize,
+    start_x: f32,
+    start_y: f32,
+    grab_offset_y: f32,
+    from_handle: bool,
+    active: bool,
+}
+
 struct DesktopApp {
     rt: Arc<Runtime>,
     cli: AppCliArgs,
@@ -1471,6 +1483,8 @@ struct DesktopApp {
     cursor_dip: (f32, f32),
     mouse_down: bool,
     active_slider_drag: Option<(HitTarget, RectPx)>,
+    playlist_resize_drag: Option<(f32, f32)>,
+    playlist_row_drag: Option<PlaylistRowDragState>,
     last_left_release: Option<(Instant, (f32, f32))>,
     last_mini_drag_press: Option<(Instant, (f32, f32))>,
     suppress_next_left_release: bool,
@@ -1489,6 +1503,127 @@ struct DesktopApp {
 }
 
 impl DesktopApp {
+    fn begin_playlist_drag_if_hit(&mut self, region: &HitRegion) -> bool {
+        if region.target == HitTarget::PlaylistResizeHandle {
+            let cur_w = self
+                .bridge
+                .ui
+                .playlist
+                .effective_width(self.bridge.ui.viewport_w);
+            self.playlist_resize_drag = Some((self.cursor_dip.0, cur_w));
+            self.bridge.ui.playlist.resizing = true;
+            return true;
+        }
+        if let HitTarget::PlaylistDragHandle(orig_idx) | HitTarget::PlaylistRow(orig_idx) =
+            &region.target
+        {
+            let grab_offset_y = (self.cursor_dip.1 - region.rect.y).clamp(0.0, 39.0);
+            self.playlist_row_drag = Some(PlaylistRowDragState {
+                orig_idx: *orig_idx,
+                start_x: self.cursor_dip.0,
+                start_y: self.cursor_dip.1,
+                grab_offset_y,
+                from_handle: matches!(region.target, HitTarget::PlaylistDragHandle(_)),
+                active: false,
+            });
+            return true;
+        }
+        false
+    }
+
+    fn update_playlist_drag_at_cursor(&mut self) -> bool {
+        if let Some((start_x, start_w)) = self.playlist_resize_drag {
+            let next_w = start_w + (start_x - self.cursor_dip.0);
+            self.bridge
+                .ui
+                .playlist
+                .clamp_width(next_w, self.bridge.ui.viewport_w);
+            return true;
+        }
+        if let Some(mut drag) = self.playlist_row_drag {
+            let dy = self.cursor_dip.1 - drag.start_y;
+            let dx = self.cursor_dip.0 - drag.start_x;
+            let threshold = if drag.from_handle { 2.0 } else { 5.0 };
+            if !drag.active && dy.hypot(dx) >= threshold {
+                drag.active = true;
+                let filtered = self.bridge.ui.playlist.filtered_items();
+                let init_pos = filtered
+                    .iter()
+                    .position(|(orig, _)| *orig == drag.orig_idx)
+                    .unwrap_or(0);
+                self.bridge.ui.playlist.drag_orig_idx = Some(drag.orig_idx);
+                self.bridge.ui.playlist.drag_target_vis_pos = Some(init_pos);
+                self.bridge.ui.playlist.drag_grab_offset_y = drag.grab_offset_y;
+                self.bridge.ui.playlist.drag_pointer_y = self.cursor_dip.1;
+                self.playlist_row_drag = Some(drag);
+            }
+            if drag.active {
+                let list_y = 138.0;
+                let list_h = (self.bridge.ui.viewport_h - list_y - 36.0).max(40.0);
+                self.bridge.ui.playlist.drag_pointer_y = self.cursor_dip.1;
+
+                let total = self.bridge.ui.playlist.filtered_items().len();
+                let max_scroll = ((total as f32) * PLAYLIST_ITEM_HEIGHT - list_h).max(0.0);
+                if max_scroll > 0.0 {
+                    if self.cursor_dip.1 < list_y + 28.0 {
+                        self.bridge.ui.playlist.scroll_top_px =
+                            (self.bridge.ui.playlist.scroll_top_px - 8.0).clamp(0.0, max_scroll);
+                    } else if self.cursor_dip.1 > list_y + list_h - 28.0 {
+                        self.bridge.ui.playlist.scroll_top_px =
+                            (self.bridge.ui.playlist.scroll_top_px + 8.0).clamp(0.0, max_scroll);
+                    }
+                }
+
+                let pointer_content_y = (self.cursor_dip.1 - list_y)
+                    + self.bridge.ui.playlist.scroll_top_px
+                    + (PLAYLIST_ITEM_HEIGHT * 0.5 - drag.grab_offset_y);
+                let target_pos =
+                    (pointer_content_y / PLAYLIST_ITEM_HEIGHT).floor().max(0.0) as usize;
+                self.bridge.ui.playlist.set_drag_target_pos(target_pos);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn finish_playlist_drag(&mut self) -> bool {
+        if self.playlist_resize_drag.take().is_some() {
+            self.bridge.ui.playlist.resizing = false;
+            self.ui_dirty = true;
+            if let Some(st) = &self.state {
+                st.window.set_cursor(CursorIcon::Default);
+                st.window.request_redraw();
+            }
+            return true;
+        }
+        if let Some(drag) = self.playlist_row_drag.take() {
+            if drag.active {
+                if let Some((from_orig, to_orig)) =
+                    self.bridge.ui.playlist.resolve_drag_destination()
+                {
+                    let len = self.bridge.ui.playlist.items.len();
+                    let mut old_offsets = self.bridge.ui.playlist.row_offsets_y.clone();
+                    old_offsets.resize(len, 0.0);
+                    if from_orig < len && to_orig < len && from_orig != to_orig {
+                        let moved_off = old_offsets.remove(from_orig);
+                        old_offsets.insert(to_orig, moved_off);
+                    }
+                    self.bridge.reorder_playlist_item(from_orig, to_orig);
+                    self.bridge.ui.playlist.row_offsets_y = old_offsets;
+                }
+                self.bridge.ui.playlist.clear_drag();
+                self.pending_video_click = None;
+                self.ui_dirty = true;
+                if let Some(st) = &self.state {
+                    st.window.set_cursor(CursorIcon::Default);
+                    st.window.request_redraw();
+                }
+                return true;
+            }
+        }
+        false
+    }
+
     fn current_input_context(&self) -> InputContext {
         let (x, y) = self.cursor_dip;
         let hover_target = self
@@ -3030,7 +3165,9 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
 
                 let mut needs_redraw = false;
 
-                if let Some((ref slider_target, rect)) = self.active_slider_drag.clone() {
+                if self.update_playlist_drag_at_cursor() {
+                    needs_redraw = true;
+                } else if let Some((ref slider_target, rect)) = self.active_slider_drag.clone() {
                     if *slider_target == HitTarget::VolumeSlider {
                         let boost = self.bridge.ui.volume_boost_enabled;
                         // Track is drawn inset 4px from the slider rect on each
@@ -3201,7 +3338,11 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
 
                 if let Some(st) = &self.state {
                     st.window.set_cursor_visible(true);
-                    let icon = if self.active_slider_drag.is_some() {
+                    let icon = if self.playlist_resize_drag.is_some() {
+                        CursorIcon::EwResize
+                    } else if self.active_slider_drag.is_some()
+                        || self.playlist_row_drag.is_some_and(|d| d.active)
+                    {
                         CursorIcon::Grabbing
                     } else {
                         match hit_region.as_ref().map(|r| r.cursor) {
@@ -3214,6 +3355,7 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                                     CursorIcon::Grab
                                 }
                             }
+                            Some(CursorHint::ResizeEw) => CursorIcon::EwResize,
                             Some(CursorHint::Default) | None => CursorIcon::Default,
                         }
                     };
@@ -3305,6 +3447,7 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                                 }
                             }
                             self.mouse_down = false;
+                        } else if self.begin_playlist_drag_if_hit(&region) {
                         } else if is_slider_target(&region.target) {
                             self.active_slider_drag = Some((region.target.clone(), region.rect));
                             if region.target == HitTarget::ProgressSeek {
@@ -3382,6 +3525,9 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                         if let Some(st) = &self.state {
                             st.window.request_redraw();
                         }
+                        return;
+                    }
+                    if self.finish_playlist_drag() {
                         return;
                     }
                     if let Some((slider_target, rect)) = self.active_slider_drag.take() {
@@ -3602,7 +3748,14 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                 } else if self.bridge.ui.active_modal.is_some() {
                     self.bridge.scroll_compact_modal(scroll_dy);
                 } else if self.bridge.ui.playlist.open
-                    && self.cursor_dip.0 >= (self.bridge.ui.viewport_w - 320.0).max(0.0)
+                    && self.cursor_dip.0
+                        >= (self.bridge.ui.viewport_w
+                            - self
+                                .bridge
+                                .ui
+                                .playlist
+                                .effective_width(self.bridge.ui.viewport_w))
+                        .max(0.0)
                 {
                     let total = self.bridge.ui.playlist.filtered_items().len();
                     let client_h = (self.bridge.ui.viewport_h - 190.0).max(120.0);
@@ -4074,7 +4227,8 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                             });
                         if let Some(region) = hit {
                             self.pending_video_click = None;
-                            if is_slider_target(&region.target) {
+                            if self.begin_playlist_drag_if_hit(&region) {
+                            } else if is_slider_target(&region.target) {
                                 self.active_slider_drag =
                                     Some((region.target.clone(), region.rect));
                                 let rx = if region.rect.width > 0.0 {
@@ -4108,7 +4262,12 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                         }
                     }
                     TouchPhase::Moved => {
-                        if let Some((ref slider_target, rect)) = self.active_slider_drag.clone() {
+                        if self.update_playlist_drag_at_cursor() {
+                            self.ui_dirty = true;
+                            if let Some(st) = &self.state {
+                                st.window.request_redraw();
+                            }
+                        } else if let Some((ref slider_target, rect)) = self.active_slider_drag.clone() {
                             let rx = if rect.width > 0.0 {
                                 ((self.cursor_dip.0 - rect.x) / rect.width).clamp(0.0, 1.0)
                             } else {
@@ -4129,6 +4288,9 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                     }
                     TouchPhase::Ended => {
                         self.mouse_down = false;
+                        if self.finish_playlist_drag() {
+                            return;
+                        }
                         if let Some((slider_target, rect)) = self.active_slider_drag.take() {
                             let rx = if rect.width > 0.0 {
                                 ((self.cursor_dip.0 - rect.x) / rect.width).clamp(0.0, 1.0)
@@ -4173,6 +4335,10 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                     }
                     TouchPhase::Cancelled => {
                         self.mouse_down = false;
+                        self.playlist_resize_drag = None;
+                        self.playlist_row_drag = None;
+                        self.bridge.ui.playlist.resizing = false;
+                        self.bridge.ui.playlist.clear_drag();
                         if let Some((slider_target, _)) = self.active_slider_drag.take() {
                             if slider_target == HitTarget::ProgressSeek {
                                 self.bridge.is_dragging_progress = false;
@@ -4197,6 +4363,10 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
             WindowEvent::Focused(false) => {
                 self.mouse_down = false;
                 self.active_slider_drag = None;
+                self.playlist_resize_drag = None;
+                self.playlist_row_drag = None;
+                self.bridge.ui.playlist.resizing = false;
+                self.bridge.ui.playlist.clear_drag();
                 self.bridge.is_dragging_progress = false;
                 self.bridge.ui.is_dragging_progress = false;
                 self.bridge.flush_eq_debounce();
@@ -4438,6 +4608,11 @@ fn has_active_ui_animations(ui: &UiState) -> bool {
                 | RecordingIndicatorMode::ClipActive { .. }
                 | RecordingIndicatorMode::Saved { .. }
         )
+        || (ui.playlist.open
+            && ui.playing
+            && ui.playlist.current_index.is_some()
+            && ui.motion_profile != hybrid_ui::motion::MotionProfile::Reduced)
+        || ui.playlist.has_row_animations()
         || (ui.ab_loop != hybrid_ui::state::AbLoopState::Off && ui.playing)
         || (ui.hover_tooltip_elapsed_secs < hybrid_ui::state::HOVER_TOOLTIP_DELAY_SECS
             && ui
@@ -4959,6 +5134,8 @@ pub fn run_desktop_app_with_runtime(
         cursor_dip: (0.0, 0.0),
         mouse_down: false,
         active_slider_drag: None,
+        playlist_resize_drag: None,
+        playlist_row_drag: None,
         last_left_release: None,
         last_mini_drag_press: None,
         suppress_next_left_release: false,
@@ -4991,6 +5168,7 @@ fn is_focusable_modal_target(target: &HitTarget) -> bool {
             | HitTarget::BgAccordionSurface
             | HitTarget::ControlsBarSurface
             | HitTarget::PlaylistSurface
+            | HitTarget::PlaylistResizeHandle
             | HitTarget::WelcomeContentSurface
             | HitTarget::VolumeContainerSurface
             | HitTarget::ShortcutScrollArea
@@ -5029,6 +5207,7 @@ fn is_interactive_control_for_space(target: &HitTarget) -> bool {
         | HitTarget::BgAccordionSurface
         | HitTarget::ControlsBarSurface
         | HitTarget::PlaylistSurface
+        | HitTarget::PlaylistResizeHandle
         | HitTarget::WelcomeContentSurface
         | HitTarget::VolumeContainerSurface
         | HitTarget::ShortcutScrollArea

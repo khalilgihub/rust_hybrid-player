@@ -328,6 +328,7 @@ pub enum CursorHint {
     Pointer,
     Text,
     Grab,
+    ResizeEw,
 }
 
 /// Semantic UI hit-test action target for pointer/wheel/drag dispatch.
@@ -374,11 +375,13 @@ pub enum HitTarget {
     CarouselClose,
     SinglePreviewOpenFolder,
     PlaylistClose,
+    PlaylistResizeHandle,
     PlaylistAddFiles,
     PlaylistShuffle,
     PlaylistRepeat,
     PlaylistClear,
     PlaylistSearch,
+    PlaylistDragHandle(usize),
     PlaylistRow(usize),
     PlaylistRowRemove(usize),
     ModalBackdrop,
