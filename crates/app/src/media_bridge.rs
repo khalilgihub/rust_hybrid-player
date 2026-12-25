@@ -8767,7 +8767,10 @@ mod tests {
             now_millis()
         ));
         let _ = std::fs::create_dir_all(&dir);
+        let mock_bin = dir.join("mock-yt-dlp.cmd");
+        std::fs::write(&mock_bin, "@echo off\r\nexit /b 1\r\n").unwrap();
         let mut bridge = MediaBridge::new(dir.clone(), rt);
+        bridge.ytdlp_bin_override = Some(mock_bin);
 
         // C1-01: ensure_pot_ready_blocking drains startup POT check and preserves POT in startup config
         bridge.ensure_pot_ready_blocking(Duration::from_millis(500));
