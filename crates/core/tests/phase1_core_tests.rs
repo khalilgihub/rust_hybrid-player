@@ -857,10 +857,16 @@ fn binary_resolver_from_env_and_repo_root_app_dir() {
     use hybrid_core::binary_resolver::BinarySearchPaths;
 
     let search = BinarySearchPaths::from_env();
-    assert!(
-        search.app_dir.is_some(),
-        "expected BinarySearchPaths::from_env() to locate hybrid-player/src/main"
-    );
+    let repo_has_hybrid_player = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .is_some_and(|root| root.join("hybrid-player").is_dir());
+    if repo_has_hybrid_player {
+        assert!(
+            search.app_dir.is_some(),
+            "expected BinarySearchPaths::from_env() to locate hybrid-player/src/main"
+        );
+    }
 
     let dir = TempDirGuard::new("hybrid-binary-test-repo-root");
     let repo_root = dir.path();
