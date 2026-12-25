@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -328,6 +329,8 @@ pub struct Preferences {
         skip_serializing_if = "Option::is_none"
     )]
     pub bg_opts_gridmotion: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playlist_width_px: Option<f64>,
 }
 
 impl Default for Preferences {
@@ -360,6 +363,7 @@ impl Default for Preferences {
             bg_opts_particles: None,
             bg_opts_faulty: None,
             bg_opts_gridmotion: None,
+            playlist_width_px: None,
         }
     }
 }
@@ -551,18 +555,14 @@ fn js_string_to_number(raw: &str) -> f64 {
     if trimmed == "-Infinity" {
         return f64::NEG_INFINITY;
     }
-    // Rust accepts `inf`/`nan` spellings that JS `Number()` rejects, and does not
-    // accept leading/trailing whitespace (already trimmed above).
-    if trimmed.eq_ignore_ascii_case("inf")
-        || trimmed.eq_ignore_ascii_case("infinity")
-        || trimmed.eq_ignore_ascii_case("nan")
-        || trimmed.starts_with("inf")
-        || trimmed.starts_with("nan")
-    {
+    // Rust accepts `inf`/`nan` spellings (with or without leading sign) that JS `Number()` rejects.
+    let unsigned = trimmed
+        .strip_prefix('+')
+        .or_else(|| trimmed.strip_prefix('-'))
+        .unwrap_or(trimmed);
+    let unsigned_lower = unsigned.to_ascii_lowercase();
+    if unsigned_lower.starts_with("inf") || unsigned_lower.starts_with("nan") {
         return f64::NAN;
-    }
-    if trimmed.starts_with('+') && trimmed[1..].to_ascii_lowercase().starts_with("inf") {
-        return f64::INFINITY;
     }
     trimmed.parse::<f64>().unwrap_or(f64::NAN)
 }
@@ -758,6 +758,14 @@ pub fn sanitize_preference(key: &str, value: &Value) -> Option<Value> {
                 None
             }
         }
+        "playlistWidthPx" => {
+            let num = js_number(value);
+            if num.is_finite() {
+                serde_json::to_value(clamp_number(num, 200.0, 640.0, 300.0)).ok()
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -805,6 +813,9 @@ impl Preferences {
                 .bg_opts_gridmotion
                 .as_ref()
                 .map(|s| Value::String(s.clone())),
+            "playlistWidthPx" => self
+                .playlist_width_px
+                .and_then(|v| serde_json::to_value(v).ok()),
             _ => None,
         }
     }
@@ -913,6 +924,7 @@ impl Preferences {
             "bgOpts_particles" => self.bg_opts_particles = sanitized.as_str().map(str::to_string),
             "bgOpts_faulty" => self.bg_opts_faulty = sanitized.as_str().map(str::to_string),
             "bgOpts_gridmotion" => self.bg_opts_gridmotion = sanitized.as_str().map(str::to_string),
+            "playlistWidthPx" => self.playlist_width_px = sanitized.as_f64(),
             _ => return false,
         }
         true
@@ -1102,7 +1114,31 @@ pub fn load_database(db_path: &Path) -> LoadDatabaseResult {
         };
     }
 
-    match fs::read_to_string(db_path) {
+    let read_result = {
+        let mut last_res = fs::read_to_string(db_path);
+        for attempt in 0..4u32 {
+            let Err(ref err) = last_res else {
+                break;
+            };
+            let is_transient_lock =
+                matches!(
+                    err.kind(),
+                    std::io::ErrorKind::PermissionDenied
+                        | std::io::ErrorKind::ResourceBusy
+                        | std::io::ErrorKind::WouldBlock
+                ) || matches!(err.raw_os_error(), Some(5) | Some(32) | Some(33));
+            if !is_transient_lock {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(
+                20u64 * (attempt as u64 + 1),
+            ));
+            last_res = fs::read_to_string(db_path);
+        }
+        last_res
+    };
+
+    match read_result {
         Ok(raw) => match serde_json::from_str::<Value>(raw.trim_start_matches('\u{FEFF}')) {
             Ok(Value::Object(root)) => {
                 let mut db = Database::default();
@@ -1216,7 +1252,27 @@ pub fn load_database(db_path: &Path) -> LoadDatabaseResult {
                 }
             }
         },
-        Err(_) => {
+        Err(err) => {
+            let is_transient_or_io_lock =
+                matches!(
+                    err.kind(),
+                    std::io::ErrorKind::PermissionDenied
+                        | std::io::ErrorKind::ResourceBusy
+                        | std::io::ErrorKind::WouldBlock
+                ) || matches!(err.raw_os_error(), Some(5) | Some(32) | Some(33));
+            if is_transient_or_io_lock {
+                return LoadDatabaseResult {
+                    db: Database::default(),
+                    diagnostic: Some(StartupDiagnostic {
+                        level: "warning".to_string(),
+                        code: "DATABASE_LOCKED".to_string(),
+                        message: "Settings database is temporarily locked by another process. Hybrid Player loaded defaults without modifying the existing file.".to_string(),
+                        detail: Some(err.to_string()),
+                        timestamp: now_millis(),
+                    }),
+                    backup_path: None,
+                };
+            }
             let backup_path = backup_unreadable_database(db_path);
             let detail = backup_path
                 .as_ref()
@@ -1237,7 +1293,7 @@ pub fn load_database(db_path: &Path) -> LoadDatabaseResult {
     }
 }
 
-/// Atomically persists `Database` via temp-write + rename with Windows lock fallback (`main.js:1472-1488`).
+/// Atomically persists `Database` via temp-write + `sync_all` + rename with Windows lock fallback (`main.js:1472-1488`).
 pub fn save_database_atomic(db: &Database, db_path: &Path) -> std::io::Result<()> {
     let dir = db_path
         .parent()
@@ -1259,7 +1315,13 @@ pub fn save_database_atomic(db: &Database, db_path: &Path) -> std::io::Result<()
     let serialized = serde_json::to_string_pretty(db)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
-    if let Err(err) = fs::write(&tmp_path, serialized.as_bytes()) {
+    let write_and_sync = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp_path)?;
+        file.write_all(serialized.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_and_sync {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }

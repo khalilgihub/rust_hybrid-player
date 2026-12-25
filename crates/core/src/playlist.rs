@@ -90,6 +90,7 @@ pub struct PlaylistState {
     pub shuffle: bool,
     pub search_query: String,
     played_shuffle_indices: HashSet<usize>,
+    shuffle_history: Vec<usize>,
 }
 
 impl Default for PlaylistState {
@@ -101,6 +102,7 @@ impl Default for PlaylistState {
             shuffle: false,
             search_query: String::new(),
             played_shuffle_indices: HashSet::new(),
+            shuffle_history: Vec::new(),
         }
     }
 }
@@ -167,6 +169,7 @@ impl PlaylistState {
     pub fn set_shuffle(&mut self, enabled: bool) {
         self.shuffle = enabled;
         self.played_shuffle_indices.clear();
+        self.shuffle_history.clear();
         if enabled && self.current_index >= 0 && (self.current_index as usize) < self.items.len() {
             self.played_shuffle_indices
                 .insert(self.current_index as usize);
@@ -188,14 +191,14 @@ impl PlaylistState {
     }
 
     pub fn filtered_indices(&self) -> Vec<usize> {
-        let q = self.search_query.trim().to_ascii_lowercase();
+        let q = self.search_query.trim().to_lowercase();
         if q.is_empty() {
             return (0..self.items.len()).collect();
         }
         self.items
             .iter()
             .enumerate()
-            .filter(|(_, item)| item.title.to_ascii_lowercase().contains(&q))
+            .filter(|(_, item)| item.title.to_lowercase().contains(&q))
             .map(|(idx, _)| idx)
             .collect()
     }
@@ -216,9 +219,10 @@ impl PlaylistState {
 
         let next_idx;
         if self.shuffle {
-            if self.current_index >= 0 && (self.current_index as usize) < len {
-                self.played_shuffle_indices
-                    .insert(self.current_index as usize);
+            let prev_idx = (self.current_index >= 0 && (self.current_index as usize) < len)
+                .then_some(self.current_index as usize);
+            if let Some(cur) = prev_idx {
+                self.played_shuffle_indices.insert(cur);
             }
             if self.played_shuffle_indices.len() >= len {
                 if self.repeat == RepeatMode::All {
@@ -232,18 +236,31 @@ impl PlaylistState {
                 next_idx = 0;
             } else {
                 let unplayed: Vec<usize> = (0..len)
-                    .filter(|idx| !self.played_shuffle_indices.contains(idx))
+                    .filter(|idx| {
+                        !self.played_shuffle_indices.contains(idx) && Some(*idx) != prev_idx
+                    })
                     .collect();
                 if unplayed.is_empty() {
                     if self.repeat == RepeatMode::All {
                         self.played_shuffle_indices.clear();
-                        next_idx = rand::rng().random_range(0..len);
+                        let candidates: Vec<usize> =
+                            (0..len).filter(|idx| Some(*idx) != prev_idx).collect();
+                        let pick = rand::rng().random_range(0..candidates.len());
+                        next_idx = candidates[pick];
                     } else {
                         return NavigationAction::None;
                     }
                 } else {
                     let pick = rand::rng().random_range(0..unplayed.len());
                     next_idx = unplayed[pick];
+                }
+            }
+            if let Some(cur) = prev_idx {
+                if cur != next_idx {
+                    self.shuffle_history.push(cur);
+                    if self.shuffle_history.len() > 256 {
+                        self.shuffle_history.remove(0);
+                    }
                 }
             }
             self.current_index = next_idx as isize;
@@ -278,6 +295,16 @@ impl PlaylistState {
             return NavigationAction::RestartCurrent;
         }
 
+        if self.shuffle {
+            while let Some(prev) = self.shuffle_history.pop() {
+                if prev < len && prev as isize != self.current_index {
+                    self.current_index = prev as isize;
+                    self.played_shuffle_indices.insert(prev);
+                    return NavigationAction::PlayIndex(prev);
+                }
+            }
+        }
+
         let prev = if self.current_index <= 0 {
             if self.repeat == RepeatMode::All {
                 len - 1
@@ -296,7 +323,32 @@ impl PlaylistState {
             return None;
         }
         let removed = self.items.remove(index);
-        self.played_shuffle_indices.clear();
+        self.played_shuffle_indices = self
+            .played_shuffle_indices
+            .iter()
+            .filter_map(|&idx| {
+                if idx == index {
+                    None
+                } else if idx > index {
+                    Some(idx - 1)
+                } else {
+                    Some(idx)
+                }
+            })
+            .collect();
+        self.shuffle_history = self
+            .shuffle_history
+            .iter()
+            .filter_map(|&idx| {
+                if idx == index {
+                    None
+                } else if idx > index {
+                    Some(idx - 1)
+                } else {
+                    Some(idx)
+                }
+            })
+            .collect();
         if self.items.is_empty() {
             self.current_index = -1;
         } else if (index as isize) < self.current_index {
@@ -305,6 +357,13 @@ impl PlaylistState {
             && (self.current_index as usize) >= self.items.len()
         {
             self.current_index = (self.items.len() as isize) - 1;
+        }
+        if self.shuffle
+            && self.current_index >= 0
+            && (self.current_index as usize) < self.items.len()
+        {
+            self.played_shuffle_indices
+                .insert(self.current_index as usize);
         }
         Some(removed)
     }
@@ -332,7 +391,9 @@ impl PlaylistState {
         }
 
         self.played_shuffle_indices.clear();
-        if self.shuffle && self.current_index >= 0 && (self.current_index as usize) < self.items.len()
+        if self.shuffle
+            && self.current_index >= 0
+            && (self.current_index as usize) < self.items.len()
         {
             self.played_shuffle_indices
                 .insert(self.current_index as usize);

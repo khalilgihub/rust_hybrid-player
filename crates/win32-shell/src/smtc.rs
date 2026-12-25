@@ -234,6 +234,10 @@ impl SmtcController {
                 message: e.message(),
             })?;
 
+        // Clear previous metadata & thumbnail first so tracks with `thumbnail_path: None`
+        // never retain stale artwork from the prior media item.
+        let _ = updater.ClearAll();
+
         if meta.is_audio_only {
             let _ = updater.SetType(MediaPlaybackType::Music);
             if let Ok(music) = updater.MusicProperties() {

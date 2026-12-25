@@ -21,12 +21,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP,
     HTTOPLEFT, HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, MINMAXINFO, NCCALCSIZE_PARAMS,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_MAXIMIZE, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOWMAXIMIZED, WINDOWPLACEMENT, WM_ACTIVATE, WM_CAPTURECHANGED, WM_DPICHANGED,
-    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_LBUTTONUP,
-    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
-    WM_NCLBUTTONUP, WM_NCMOUSEMOVE, WM_NCPAINT, WM_PAINT, WM_SIZE, WM_SIZING, WS_THICKFRAME,
-    WVR_REDRAW,
+    SWP_SHOWWINDOW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWMAXIMIZED, WINDOWPLACEMENT,
+    WM_ACTIVATE, WM_CAPTURECHANGED, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
+    WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_LBUTTONUP, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY,
+    WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSEMOVE, WM_NCPAINT,
+    WM_PAINT, WM_SIZE, WM_SIZING, WS_THICKFRAME, WVR_REDRAW,
 };
 
 use crate::dwm::{
@@ -377,6 +376,15 @@ pub fn compute_nccalcsize_client_rect(
     is_fullscreen: bool,
 ) -> RECT {
     if is_fullscreen {
+        // Preserve the intentional -1px height optimization used to keep DXGI on
+        // DWM Composed:Flip so WM_NCCALCSIZE never reports a client rect taller than the window.
+        if proposed.left == monitor_full.left
+            && proposed.top == monitor_full.top
+            && proposed.right == monitor_full.right
+            && proposed.bottom == monitor_full.bottom.saturating_sub(1)
+        {
+            return proposed;
+        }
         return monitor_full;
     }
     if is_maximized {
@@ -905,7 +913,9 @@ impl WindowSubclass {
                     .and_then(|g| *g)
                     .or_else(|| get_normal_window_bounds(self.hwnd));
 
-                self.state.updating_fullscreen.store(true, Ordering::Release);
+                self.state
+                    .updating_fullscreen
+                    .store(true, Ordering::Release);
                 self.state.is_fullscreen.store(false, Ordering::Release);
                 self.state
                     .schedule_guard
@@ -1763,6 +1773,20 @@ unsafe extern "system" fn subclass_proc(
     uidsubclass: usize,
     dwrefdata: usize,
 ) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        subclass_proc_inner(hwnd, umsg, wparam, lparam, uidsubclass, dwrefdata)
+    }))
+    .unwrap_or_else(|_| DefSubclassProc(hwnd, umsg, wparam, lparam))
+}
+
+unsafe fn subclass_proc_inner(
+    hwnd: HWND,
+    umsg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uidsubclass: usize,
+    dwrefdata: usize,
+) -> LRESULT {
     if dwrefdata == 0 {
         return DefSubclassProc(hwnd, umsg, wparam, lparam);
     }
@@ -2098,6 +2122,7 @@ unsafe extern "system" fn subclass_proc(
                         ht.is_minimized = false;
                     }
                     let theme = state.theme.lock().map(|g| *g).unwrap_or_default();
+                    mark_taskbar_fullscreen(hwnd, false);
                     let _ = apply_native_dwm_window_styles(hwnd, theme, false, false);
                     schedule_native_dwm_window_styles(
                         hwnd,

@@ -99,6 +99,59 @@ pub struct ParticlesEffect {
     rot_z: f32,
 }
 
+/// Maximum particle count permitted so malformed DB config cannot OOM or panic GPU buffers.
+pub const MAX_PARTICLE_COUNT: u32 = 10_000;
+
+fn sanitize_particles_config(mut cfg: ParticlesConfig) -> ParticlesConfig {
+    cfg.particle_count = cfg.particle_count.min(MAX_PARTICLE_COUNT);
+    cfg.particle_spread = if cfg.particle_spread.is_finite() {
+        cfg.particle_spread.clamp(0.5, 100.0)
+    } else {
+        10.0
+    };
+    cfg.speed = if cfg.speed.is_finite() {
+        cfg.speed.clamp(0.0, 20.0)
+    } else {
+        0.1
+    };
+    cfg.particle_base_size = if cfg.particle_base_size.is_finite() {
+        cfg.particle_base_size.clamp(1.0, 1000.0)
+    } else {
+        100.0
+    };
+    cfg.size_randomness = if cfg.size_randomness.is_finite() {
+        cfg.size_randomness.clamp(0.0, 10.0)
+    } else {
+        1.0
+    };
+    cfg.camera_distance = if cfg.camera_distance.is_finite() {
+        cfg.camera_distance.clamp(1.0, 200.0)
+    } else {
+        20.0
+    };
+    cfg.fov_deg = if cfg.fov_deg.is_finite() {
+        cfg.fov_deg.clamp(10.0, 150.0)
+    } else {
+        15.0
+    };
+    cfg.particle_hover_factor = if cfg.particle_hover_factor.is_finite() {
+        cfg.particle_hover_factor.clamp(0.0, 20.0)
+    } else {
+        1.0
+    };
+    cfg.particle_colors.truncate(64);
+    for c in &mut cfg.particle_colors {
+        for ch in c.iter_mut() {
+            *ch = if ch.is_finite() {
+                ch.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+        }
+    }
+    cfg
+}
+
 impl ParticlesEffect {
     /// Creates the `particles` billboard pipelines and initial instance buffer.
     pub fn new(
@@ -107,6 +160,7 @@ impl ParticlesEffect {
         config: ParticlesConfig,
         instance: EffectInstanceConfig,
     ) -> Self {
+        let config = sanitize_particles_config(config);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("particles-wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/particles.wgsl").into()),
@@ -313,7 +367,7 @@ impl ParticlesEffect {
     }
 
     fn build_instances(config: &ParticlesConfig) -> Vec<ParticleInstanceGpu> {
-        let count = config.particle_count as usize;
+        let count = config.particle_count.min(MAX_PARTICLE_COUNT) as usize;
         let palette: &[[f32; 3]] = if config.particle_colors.is_empty() {
             &[[1.0, 1.0, 1.0]]
         } else {
@@ -375,6 +429,7 @@ impl ParticlesEffect {
 
     /// Updates particle configuration and rebuilds the GPU instance buffer only if count, palette, or seed changed.
     pub fn apply_config(&mut self, device: &wgpu::Device, next: ParticlesConfig) {
+        let next = sanitize_particles_config(next);
         let needs_rebuild = self.config.particle_count != next.particle_count
             || self.config.particle_colors != next.particle_colors
             || self.config.seed != next.seed;

@@ -173,7 +173,10 @@ pub fn timeline_sample(us: u64) {
     if n.is_multiple_of(1000) {
         log(
             "smtc.timeline.summary",
-            &format!("calls={n} max_us={}", TIMELINE_MAX_US.load(Ordering::Relaxed)),
+            &format!(
+                "calls={n} max_us={}",
+                TIMELINE_MAX_US.load(Ordering::Relaxed)
+            ),
         );
     }
 }
@@ -198,7 +201,14 @@ pub fn save_db_sample(us: u64) {
     }
 }
 
-pub fn poll_sample(total_us: u64, mpv_us: u64, async_us: u64, deadline_us: u64, n_mpv: usize, n_async: usize) {
+pub fn poll_sample(
+    total_us: u64,
+    mpv_us: u64,
+    async_us: u64,
+    deadline_us: u64,
+    n_mpv: usize,
+    n_async: usize,
+) {
     if !enabled() {
         return;
     }

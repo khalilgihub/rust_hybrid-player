@@ -449,14 +449,12 @@ pub fn sanitize_windows_name(input: &str) -> String {
     if input.is_empty() {
         return String::new();
     }
-    static RE_SEP: LazyRegex = LazyRegex::new(r"[:|\\/]+");
     static RE_ILLEGAL: LazyRegex = LazyRegex::new(r#"[<>?"*]"#);
     static RE_WS: LazyRegex = LazyRegex::new(r"\s+");
     static RE_DUP_DASH: LazyRegex = LazyRegex::new(r" - (?:[- ]+)+");
 
     let mut clean = input.replace([':', '|'], " - ");
     clean = clean.replace(['\\', '/'], " - ");
-    let _ = &RE_SEP;
     clean = RE_ILLEGAL.get().replace_all(&clean, "").into_owned();
     clean = RE_WS.get().replace_all(&clean, " ").into_owned();
     while RE_DUP_DASH.get().is_match(&clean) {
@@ -628,7 +626,7 @@ fn split_path_components_cross_platform(path_str: &str) -> (String, String) {
 }
 
 pub fn resolve_screenshot_subfolder(file_path: &str, media_title: &str) -> PathBuf {
-    static RE_URL: LazyRegex = LazyRegex::new(r"(?i)^(?:https?|rtmp|ytdl):");
+    static RE_URL: LazyRegex = LazyRegex::new(r"(?i)^(?:https?|rtmps?|rtsp|srt|ytdl):");
     static RE_STREAM_SUFFIX: LazyRegex =
         LazyRegex::new(r"(?i)\s*[-|]\s*(?:YouTube|Crunchyroll|Netflix|Funimation)\s*$");
     static RE_STREAM_SERIES: LazyRegex = LazyRegex::new(

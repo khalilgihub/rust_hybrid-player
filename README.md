@@ -132,6 +132,12 @@ cargo test -p hybrid-app --test live_hardware_resilience_tests
 
 ---
 
+## Language & Localization Scope
+
+Hybrid Player v12.6.0 targets **English (LTR)** UI copy only. Unicode text input (including IME composition for CJK/dead-key input) and Unicode playlist/media filenames are supported, while full multi-language UI translation catalogs and RTL layout mirroring are intentionally out of scope for v12.6.0 and deferred to a future release.
+
+---
+
 ## License
 
 MIT

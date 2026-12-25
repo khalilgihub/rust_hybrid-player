@@ -6,6 +6,7 @@
 //! Cancel / Finish & Import buttons using `resvg` (`usvg` + `tiny_skia`) +
 //! Win32 GDI double-buffered DIB + `DrawTextW` — zero WebView, HTML, or JS.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -24,23 +25,25 @@ use windows::Win32::Graphics::Gdi::{
     DrawTextW, EndPaint, InvalidateRect, MonitorFromPoint, SelectObject, SetBkMode, SetTextColor,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
     DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
-    DT_VCENTER, DT_WORDBREAK, FF_SWISS, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    SRCCOPY, TRANSPARENT,
+    DT_VCENTER, DT_WORDBREAK, FF_SWISS, HBITMAP, HFONT, MONITOR_DEFAULTTONEAREST,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForSystem, GetDpiForWindow, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_RETURN,
+    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_RETURN, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
     GetMessageW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SetCursor, SetTimer, ShowWindow, TranslateMessage, CW_USEDEFAULT, IDC_ARROW, IDC_HAND, MSG,
-    SW_SHOWNOACTIVATE, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR,
-    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    SetCursor, SetTimer, ShowWindow, SystemParametersInfoW, TranslateMessage, CW_USEDEFAULT,
+    IDC_ARROW, IDC_HAND, MSG, SPI_GETCLIENTAREAANIMATION, SW_SHOWNOACTIVATE,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_EX_APPWINDOW, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU,
 };
 
 use crate::dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE_ID, DWMWA_USE_IMMERSIVE_DARK_MODE_LEGACY_ID};
@@ -55,8 +58,21 @@ pub const COMPANION_WIDTH_DIP: i32 = 500;
 pub const COMPANION_HEIGHT_DIP: i32 = 405;
 
 const TIMER_ANIM_ID: usize = 1;
-const TIMER_INTERVAL_MS: u32 = 16;
+const TIMER_INTERVAL_MS: u32 = 33;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+
+fn system_prefers_reduced_motion() -> bool {
+    let mut anim_enabled: i32 = 1;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&mut anim_enabled as *mut i32).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    ok.is_ok() && anim_enabled == 0
+}
 const WM_APP_UPDATE_STATE: u32 = WM_APP + 0x41;
 const WM_APP_CLOSE_WINDOW: u32 = WM_APP + 0x42;
 
@@ -113,6 +129,10 @@ pub struct CompanionAuthState {
     pub hover_finish: bool,
     pub pressed_cancel: bool,
     pub pressed_finish: bool,
+    /// Keyboard focus target: `0` = none, `1` = Cancel, `2` = Finish & Import.
+    pub focused_button: u8,
+    /// True when OS animations are disabled (reduced-motion mode).
+    pub reduced_motion: bool,
     /// Animation elapsed seconds (drives 2.0s pulse ring & 0.7s spinner).
     pub elapsed_secs: f32,
 }
@@ -128,6 +148,8 @@ impl CompanionAuthState {
             hover_finish: false,
             pressed_cancel: false,
             pressed_finish: false,
+            focused_button: 0,
+            reduced_motion: system_prefers_reduced_motion(),
             elapsed_secs: 0.0,
         }
     }
@@ -503,21 +525,23 @@ pub fn render_companion_vector_layer(
 
     let pulse_cx = (sb.x as f32 + 17.0) * s;
     let pulse_cy = (sb.y as f32 + sb.height as f32 * 0.5) * s;
-    let phase = (state.elapsed_secs / 2.0).fract();
-    let eased = pulse_ease_out(phase);
-    let ring_scale = 0.6 + 1.0 * eased;
-    let ring_alpha = ((0.9 * (1.0 - eased)) * 153.0).round().clamp(0.0, 255.0) as u8;
-    let ring_radius = 6.0 * ring_scale * s;
+    if !state.reduced_motion {
+        let phase = (state.elapsed_secs / 2.0).fract();
+        let eased = pulse_ease_out(phase);
+        let ring_scale = 0.6 + 1.0 * eased;
+        let ring_alpha = ((0.9 * (1.0 - eased)) * 153.0).round().clamp(0.0, 255.0) as u8;
+        let ring_radius = 6.0 * ring_scale * s;
 
-    if let Some(ring_path) = PathBuilder::from_circle(pulse_cx, pulse_cy, ring_radius) {
-        let mut rpaint = Paint::default();
-        rpaint.set_color(Color::from_rgba8(34, 197, 94, ring_alpha));
-        rpaint.anti_alias = true;
-        let rstroke = Stroke {
-            width: 1.5 * s,
-            ..Default::default()
-        };
-        pixmap.stroke_path(&ring_path, &rpaint, &rstroke, Transform::identity(), None);
+        if let Some(ring_path) = PathBuilder::from_circle(pulse_cx, pulse_cy, ring_radius) {
+            let mut rpaint = Paint::default();
+            rpaint.set_color(Color::from_rgba8(34, 197, 94, ring_alpha));
+            rpaint.anti_alias = true;
+            let rstroke = Stroke {
+                width: 1.5 * s,
+                ..Default::default()
+            };
+            pixmap.stroke_path(&ring_path, &rpaint, &rstroke, Transform::identity(), None);
+        }
     }
 
     // Pulse glow + inner 6px dot (`#22c55e`)
@@ -552,6 +576,11 @@ pub fn render_companion_vector_layer(
         (
             Color::from_rgba8(255, 255, 255, 16),
             Color::from_rgba8(255, 255, 255, 36),
+        )
+    } else if state.focused_button == 1 {
+        (
+            Color::from_rgba8(255, 255, 255, 22),
+            Color::from_rgba8(147, 197, 253, 220),
         )
     } else if state.hover_cancel {
         (
@@ -796,12 +825,113 @@ impl Drop for CompanionAuthHandle {
     }
 }
 
+#[derive(Default)]
+struct CompanionGdiCache {
+    fonts: HashMap<(u32, i32, i32), isize>,
+    dib_w: u32,
+    dib_h: u32,
+    dib_bmp: isize,
+    dib_bits: usize,
+}
+
+impl CompanionGdiCache {
+    fn get_or_create_font(&mut self, dpi: u32, height_dip: i32, weight: i32) -> HFONT {
+        let key = (dpi, height_dip, weight);
+        if let Some(&raw) = self.fonts.get(&key) {
+            return HFONT(raw as *mut c_void);
+        }
+        let font_name = to_wide_null("Segoe UI");
+        let font = unsafe {
+            CreateFontW(
+                -dip_to_physical(height_dip, dpi),
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+                PCWSTR(font_name.as_ptr()),
+            )
+        };
+        if !font.is_invalid() {
+            self.fonts.insert(key, font.0 as isize);
+        }
+        font
+    }
+
+    unsafe fn ensure_dib(
+        &mut self,
+        mem_dc: windows::Win32::Graphics::Gdi::HDC,
+        w_px: u32,
+        h_px: u32,
+    ) -> Option<(HBITMAP, *mut c_void)> {
+        if self.dib_bmp != 0 && self.dib_w == w_px && self.dib_h == h_px {
+            return Some((
+                HBITMAP(self.dib_bmp as *mut c_void),
+                self.dib_bits as *mut c_void,
+            ));
+        }
+        if self.dib_bmp != 0 {
+            let _ = DeleteObject(HBITMAP(self.dib_bmp as *mut c_void).into());
+            self.dib_bmp = 0;
+            self.dib_bits = 0;
+            self.dib_w = 0;
+            self.dib_h = 0;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w_px as i32,
+                biHeight: -(h_px as i32), // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let hbmp = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        if bits.is_null() {
+            let _ = DeleteObject(hbmp.into());
+            return None;
+        }
+        self.dib_w = w_px;
+        self.dib_h = h_px;
+        self.dib_bmp = hbmp.0 as isize;
+        self.dib_bits = bits as usize;
+        Some((hbmp, bits))
+    }
+}
+
+impl Drop for CompanionGdiCache {
+    fn drop(&mut self) {
+        unsafe {
+            if self.dib_bmp != 0 {
+                let _ = DeleteObject(HBITMAP(self.dib_bmp as *mut c_void).into());
+            }
+            for raw in self.fonts.values() {
+                if *raw != 0 {
+                    let _ = DeleteObject(HFONT(*raw as *mut c_void).into());
+                }
+            }
+        }
+    }
+}
+
 struct CompanionWindowData {
     shared: Arc<Mutex<CompanionAuthState>>,
     closed: Arc<AtomicBool>,
     attached: Arc<AtomicBool>,
     assets: Arc<CompanionSvgAssets>,
     on_action: Mutex<Box<dyn FnMut(CompanionAuthAction) + Send>>,
+    gdi_cache: Mutex<CompanionGdiCache>,
     started_at: Instant,
     tracking_mouse_leave: AtomicBool,
 }
@@ -891,6 +1021,7 @@ fn run_companion_window_loop(
         attached: Arc::clone(&attached),
         assets,
         on_action: Mutex::new(on_action),
+        gdi_cache: Mutex::new(CompanionGdiCache::default()),
         started_at: Instant::now(),
         tracking_mouse_leave: AtomicBool::new(false),
     });
@@ -968,6 +1099,7 @@ fn rgb_colorref(r: u8, g: u8, b: u8) -> COLORREF {
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_gdi_text(
     hdc: windows::Win32::Graphics::Gdi::HDC,
+    cache: &mut CompanionGdiCache,
     text: &str,
     rect_dip: DipRect,
     dpi: u32,
@@ -976,23 +1108,7 @@ unsafe fn draw_gdi_text(
     color: COLORREF,
     flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
 ) {
-    let font_name = to_wide_null("Segoe UI");
-    let font = CreateFontW(
-        -dip_to_physical(height_dip, dpi),
-        0,
-        0,
-        0,
-        weight,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS,
-        CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY,
-        (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
-        PCWSTR(font_name.as_ptr()),
-    );
+    let font = cache.get_or_create_font(dpi, height_dip, weight);
     let old_font = if !font.is_invalid() {
         Some(SelectObject(hdc, font.into()))
     } else {
@@ -1012,7 +1128,6 @@ unsafe fn draw_gdi_text(
     }
     if let Some(prev) = old_font {
         SelectObject(hdc, prev);
-        let _ = DeleteObject(font.into());
     }
 }
 
@@ -1033,40 +1148,28 @@ unsafe fn paint_companion_window(hwnd: HWND, data: &CompanionWindowData) {
 
     let state = {
         let mut guard = data.shared.lock().unwrap_or_else(|e| e.into_inner());
-        guard.elapsed_secs = data.started_at.elapsed().as_secs_f32();
+        guard.elapsed_secs = if guard.reduced_motion {
+            0.0
+        } else {
+            data.started_at.elapsed().as_secs_f32()
+        };
         guard.clone()
     };
 
     if let Some(pixmap) = render_companion_vector_layer(&state, &data.assets, w_px, h_px, dpi_scale)
     {
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w_px as i32,
-                biHeight: -(h_px as i32), // top-down DIB
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let mut bits: *mut c_void = std::ptr::null_mut();
         let mem_dc = CreateCompatibleDC(Some(hdc));
         if !mem_dc.is_invalid() {
-            let dib = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
-            if let Ok(hbmp) = dib {
-                if !bits.is_null() {
-                    let src = pixmap.data();
-                    let dst = std::slice::from_raw_parts_mut(bits as *mut u8, src.len());
-                    // Convert RGBA -> BGRA for GDI 32bpp DIB
-                    for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-                        d[0] = s[2];
-                        d[1] = s[1];
-                        d[2] = s[0];
-                        d[3] = s[3];
-                    }
+            let mut gdi_cache = data.gdi_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((hbmp, bits)) = gdi_cache.ensure_dib(mem_dc, w_px, h_px) {
+                let src = pixmap.data();
+                let dst = std::slice::from_raw_parts_mut(bits as *mut u8, src.len());
+                // Convert RGBA -> BGRA for GDI 32bpp DIB
+                for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = s[3];
                 }
 
                 let old_bmp = SelectObject(mem_dc, hbmp.into());
@@ -1076,6 +1179,7 @@ unsafe fn paint_companion_window(hwnd: HWND, data: &CompanionWindowData) {
                 // Header text
                 draw_gdi_text(
                     mem_dc,
+                    &mut gdi_cache,
                     "Sign in to YouTube",
                     DipRect::new(70, 21, 280, 20),
                     dpi,
@@ -1086,6 +1190,7 @@ unsafe fn paint_companion_window(hwnd: HWND, data: &CompanionWindowData) {
                 );
                 draw_gdi_text(
                     mem_dc,
+                    &mut gdi_cache,
                     "Secure authentication via genuine browser",
                     DipRect::new(70, 41, 290, 16),
                     dpi,
@@ -1096,6 +1201,7 @@ unsafe fn paint_companion_window(hwnd: HWND, data: &CompanionWindowData) {
                 );
                 draw_gdi_text(
                     mem_dc,
+                    &mut gdi_cache,
                     "Verified",
                     DipRect::new(layout.verified_pill.x + 22, layout.verified_pill.y, 46, 22),
                     dpi,
@@ -1108,6 +1214,7 @@ unsafe fn paint_companion_window(hwnd: HWND, data: &CompanionWindowData) {
                 // Step 1
                 draw_gdi_text(
                     mem_dc,
+                    &mut gdi_cache,
                     "Browser Launched",
                     DipRect::new(69, 86, 360, 18),
                     dpi,
@@ -1118,6 +1225,7 @@ unsafe fn paint_companion_window(hwnd: HWND, data: &CompanionWindowData) {
                 );
                 draw_gdi_text(
                     mem_dc,
+                    &mut gdi_cache,
                     &format!(
                         "A clean, genuine {} window has been opened.",
                         state.browser_display_name
@@ -1133,6 +1241,7 @@ unsafe fn paint_companion_window(hwnd: HWND, data: &CompanionWindowData) {
                 // Step 2
                 draw_gdi_text(
                     mem_dc,
+                    &mut gdi_cache,
                     "2",
                     DipRect::new(37, 150, 20, 20),
                     dpi,
@@ -1143,6 +1252,7 @@ unsafe fn paint_companion_window(hwnd: HWND, data: &CompanionWindowData) {
                 );
                 draw_gdi_text(
                     mem_dc,
+                    &mut gdi_cache,
                     "Account Sign-In",
                     DipRect::new(69, 150, 360, 18),
                     dpi,
@@ -1158,6 +1268,7 @@ unsafe fn paint_companion_window(hwnd: HWND, data: &CompanionWindowData) {
                 };
                 draw_gdi_text(
                     mem_dc,
+                    &mut gdi_cache,
                     step2_desc,
                     DipRect::new(69, 169, 385, 34),
                     dpi,
@@ -1170,6 +1281,7 @@ unsafe fn paint_companion_window(hwnd: HWND, data: &CompanionWindowData) {
                 // Step 3
                 draw_gdi_text(
                     mem_dc,
+                    &mut gdi_cache,
                     "3",
                     DipRect::new(37, 214, 20, 20),
                     dpi,
@@ -1180,6 +1292,7 @@ unsafe fn paint_companion_window(hwnd: HWND, data: &CompanionWindowData) {
                 );
                 draw_gdi_text(
                     mem_dc,
+                    &mut gdi_cache,
                     "Automatic Sync",
                     DipRect::new(69, 214, 360, 18),
                     dpi,
@@ -1190,6 +1303,7 @@ unsafe fn paint_companion_window(hwnd: HWND, data: &CompanionWindowData) {
                 );
                 draw_gdi_text(
                     mem_dc,
+                    &mut gdi_cache,
                     &format!(
                         "When finished, close the {} window (or click Finish below).",
                         state.browser_display_name
@@ -1205,6 +1319,7 @@ unsafe fn paint_companion_window(hwnd: HWND, data: &CompanionWindowData) {
                 // Status bar text
                 draw_gdi_text(
                     mem_dc,
+                    &mut gdi_cache,
                     &state.status_text,
                     DipRect::new(
                         layout.status_box.x + 32,
@@ -1222,12 +1337,13 @@ unsafe fn paint_companion_window(hwnd: HWND, data: &CompanionWindowData) {
                 // Buttons
                 draw_gdi_text(
                     mem_dc,
+                    &mut gdi_cache,
                     "Cancel",
                     layout.cancel_btn,
                     dpi,
                     12,
                     500,
-                    if state.hover_cancel {
+                    if state.hover_cancel || state.focused_button == 1 {
                         rgb_colorref(255, 255, 255)
                     } else {
                         rgb_colorref(195, 200, 212)
@@ -1252,6 +1368,7 @@ unsafe fn paint_companion_window(hwnd: HWND, data: &CompanionWindowData) {
                 };
                 draw_gdi_text(
                     mem_dc,
+                    &mut gdi_cache,
                     finish_label,
                     finish_text_rect,
                     dpi,
@@ -1273,7 +1390,6 @@ unsafe fn paint_companion_window(hwnd: HWND, data: &CompanionWindowData) {
                     SRCCOPY,
                 );
                 SelectObject(mem_dc, old_bmp);
-                let _ = DeleteObject(hbmp.into());
             }
             let _ = DeleteDC(mem_dc);
         }
@@ -1288,12 +1404,28 @@ unsafe extern "system" fn companion_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        companion_wnd_proc_inner(hwnd, umsg, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, umsg, wparam, lparam))
+}
+
+unsafe fn companion_wnd_proc_inner(
+    hwnd: HWND,
+    umsg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     if umsg == WM_CREATE {
+        let mut reduced_motion = system_prefers_reduced_motion();
         if lparam.0 != 0 {
             let cs = &*(lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW);
             let raw_ptr = cs.lpCreateParams as *const CompanionWindowData;
             if !raw_ptr.is_null() {
                 (*raw_ptr).attached.store(true, Ordering::Release);
+                if let Ok(s) = (*raw_ptr).shared.lock() {
+                    reduced_motion = s.reduced_motion;
+                }
                 windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
                     hwnd,
                     windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
@@ -1301,7 +1433,9 @@ unsafe extern "system" fn companion_wnd_proc(
                 );
             }
         }
-        SetTimer(Some(hwnd), TIMER_ANIM_ID, TIMER_INTERVAL_MS, None);
+        if !reduced_motion {
+            SetTimer(Some(hwnd), TIMER_ANIM_ID, TIMER_INTERVAL_MS, None);
+        }
         return LRESULT(0);
     }
 
@@ -1453,18 +1587,28 @@ unsafe extern "system" fn companion_wnd_proc(
             let vk = wparam.0 as u16;
             if vk == VK_ESCAPE.0 {
                 data.emit_action(CompanionAuthAction::Cancel);
-            } else if vk == VK_RETURN.0 {
-                let mut should_fire = false;
+            } else if vk == VK_TAB.0 {
                 if let Ok(mut s) = data.shared.lock() {
-                    if !s.finishing {
+                    s.focused_button = match s.focused_button {
+                        1 if !s.finishing => 2,
+                        _ => 1,
+                    };
+                }
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
+                let mut action = None;
+                if let Ok(mut s) = data.shared.lock() {
+                    if s.focused_button == 1 {
+                        action = Some(CompanionAuthAction::Cancel);
+                    } else if !s.finishing && (vk == VK_RETURN.0 || s.focused_button == 2) {
                         s.finishing = true;
                         s.status_text = "Finishing and importing cookies...".to_string();
-                        should_fire = true;
+                        action = Some(CompanionAuthAction::FinishAndImport);
                     }
                 }
-                if should_fire {
+                if let Some(act) = action {
                     let _ = InvalidateRect(Some(hwnd), None, false);
-                    data.emit_action(CompanionAuthAction::FinishAndImport);
+                    data.emit_action(act);
                 }
             }
             LRESULT(0)

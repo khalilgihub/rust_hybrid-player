@@ -11,7 +11,10 @@ use hybrid_shaders::{
 };
 use image::{ImageFormat, Rgba, RgbaImage};
 
+static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+    let _gpu_guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

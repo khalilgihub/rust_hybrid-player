@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -418,6 +419,30 @@ pub async fn download_ytdlp_update(
     download_ytdlp_update_inner(user_data_bin_dir, target_tag, download_base_override).await
 }
 
+pub fn is_valid_release_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 64
+        && !tag.contains("..")
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+fn is_directory_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".hybrid-write-probe-{}", std::process::id()));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 async fn download_ytdlp_update_inner(
     user_data_bin_dir: &Path,
     target_tag: Option<&str>,
@@ -429,6 +454,11 @@ async fn download_ytdlp_update_inner(
             .await
             .ok_or(UpdaterError::TagResolutionFailed)?,
     };
+    if download_base_override.is_none() && !is_valid_release_tag(&tag) {
+        return Err(UpdaterError::Http(format!(
+            "Invalid yt-dlp release tag: {tag}"
+        )));
+    }
 
     let binary_filename = if cfg!(windows) {
         "yt-dlp.exe"
@@ -492,32 +522,51 @@ async fn download_ytdlp_update_inner(
         }
     }
 
-    let mut bytes: Vec<u8> = Vec::new();
-    while let Some(chunk) = bin_res
-        .chunk()
-        .await
-        .map_err(|e| UpdaterError::Http(e.to_string()))?
-    {
-        if bytes.len().saturating_add(chunk.len()) > YTDLP_MAX_DOWNLOAD_BYTES {
-            return Err(UpdaterError::Http(format!(
-                "yt-dlp binary exceeds maximum download size ({YTDLP_MAX_DOWNLOAD_BYTES} bytes)"
-            )));
+    let mut temp_file =
+        fs::File::create(&temp_path).map_err(|e| UpdaterError::InstallFailed(e.to_string()))?;
+    let mut hasher = Sha256::new();
+    let mut total_bytes: usize = 0;
+
+    let stream_res: Result<(), UpdaterError> = async {
+        while let Some(chunk) = bin_res
+            .chunk()
+            .await
+            .map_err(|e| UpdaterError::Http(e.to_string()))?
+        {
+            total_bytes = total_bytes.saturating_add(chunk.len());
+            if total_bytes > YTDLP_MAX_DOWNLOAD_BYTES {
+                return Err(UpdaterError::Http(format!(
+                    "yt-dlp binary exceeds maximum download size ({YTDLP_MAX_DOWNLOAD_BYTES} bytes)"
+                )));
+            }
+            hasher.update(&chunk);
+            temp_file
+                .write_all(&chunk)
+                .map_err(|e| UpdaterError::InstallFailed(e.to_string()))?;
         }
-        bytes.extend_from_slice(&chunk);
+        temp_file
+            .sync_all()
+            .map_err(|e| UpdaterError::InstallFailed(e.to_string()))?;
+        Ok(())
+    }
+    .await;
+    drop(temp_file);
+
+    if let Err(err) = stream_res {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err);
     }
 
-    if bytes.len() <= 1024 {
+    if total_bytes <= 1024 {
+        let _ = fs::remove_file(&temp_path);
         return Err(UpdaterError::BinaryTooSmall);
     }
 
-    let actual = compute_sha256_hex(&bytes);
+    let digest = hasher.finalize();
+    let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     if actual != expected {
-        return Err(UpdaterError::ChecksumMismatch { expected, actual });
-    }
-
-    if let Err(err) = fs::write(&temp_path, &bytes) {
         let _ = fs::remove_file(&temp_path);
-        return Err(UpdaterError::InstallFailed(err.to_string()));
+        return Err(UpdaterError::ChecksumMismatch { expected, actual });
     }
 
     #[cfg(unix)]
@@ -573,7 +622,9 @@ pub async fn run_ytdlp_self_update(
             }
         }
         Err(download_err) => {
+            let parent_writable = current_binary.parent().is_some_and(is_directory_writable);
             if !has_current
+                || !parent_writable
                 || matches!(
                     download_err,
                     UpdaterError::ChecksumMismatch { .. } | UpdaterError::ChecksumUnavailable(_)

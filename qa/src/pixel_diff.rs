@@ -295,7 +295,8 @@ pub fn compare_rgba(
                     diff_bytes[idx + 3] = 255;
                 } else {
                     // Dimmed grayscale expected context so layout remains visible in diff output.
-                    let luma = ((e[0] as u16 * 77 + e[1] as u16 * 150 + e[2] as u16 * 29) >> 8) as u8;
+                    let luma =
+                        ((e[0] as u16 * 77 + e[1] as u16 * 150 + e[2] as u16 * 29) >> 8) as u8;
                     let dim = luma / 3;
                     diff_bytes[idx] = dim;
                     diff_bytes[idx + 1] = dim;

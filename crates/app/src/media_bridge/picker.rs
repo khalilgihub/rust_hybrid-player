@@ -7,6 +7,7 @@
 //! and hit-tested here.
 
 use super::{build_file_dialog_filters, FileDialogKind};
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -467,6 +468,8 @@ struct PickerState {
     brushes: Brushes,
     mouse_tracked: bool,
     suppress_search: bool,
+    close_requested: bool,
+    done: bool,
 }
 
 impl Drop for PickerState {
@@ -547,6 +550,8 @@ impl PickerState {
             },
             mouse_tracked: false,
             suppress_search: false,
+            close_requested: false,
+            done: false,
         })
     }
 
@@ -714,6 +719,9 @@ impl PickerState {
         } else {
             self.current_dir.join(path)
         };
+        if hybrid_core::media_scanner::is_unc_or_network_path(&full.to_string_lossy()) {
+            return;
+        }
         if full.is_dir() {
             self.navigate_to(&full, true);
         } else if full.is_file() && !self.folder_mode {
@@ -722,13 +730,45 @@ impl PickerState {
     }
 
     unsafe fn load_dir(&mut self) {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
         self.entries.clear();
+        // Guard against UNC/SMB paths blocking the UI thread indefinitely.
+        if hybrid_core::media_scanner::is_unc_or_network_path(&self.current_dir.to_string_lossy()) {
+            self.recompute_visible();
+            return;
+        }
+        const MAX_PICKER_ENTRIES: usize = 10_000;
         let exts = self.filter_exts.get(self.filter_idx).cloned().flatten();
         if let Ok(read_dir) = std::fs::read_dir(&self.current_dir) {
-            for item in read_dir.flatten() {
+            for item in read_dir.flatten().take(MAX_PICKER_ENTRIES) {
                 let path = item.path();
                 let name = item.file_name().to_string_lossy().into_owned();
-                let is_dir = item.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                // Prefer WIN32_FIND_DATAW attributes (zero extra syscalls); only follow
+                // `fs::metadata` for reparse points/symlinks so NTFS junctions appear as folders.
+                let entry_meta = item.metadata().ok();
+                let attrs = entry_meta
+                    .as_ref()
+                    .map(|m| m.file_attributes())
+                    .unwrap_or(0);
+                let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                    || item.file_type().map(|t| t.is_symlink()).unwrap_or(false);
+                let (is_dir, file_size) = if is_reparse {
+                    if let Ok(target_meta) = std::fs::metadata(&path) {
+                        (target_meta.is_dir(), target_meta.len())
+                    } else {
+                        ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0, 0)
+                    }
+                } else if let Some(ref m) = entry_meta {
+                    (
+                        m.is_dir() || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0,
+                        m.len(),
+                    )
+                } else {
+                    (item.file_type().map(|t| t.is_dir()).unwrap_or(false), 0)
+                };
                 if !is_dir {
                     if self.folder_mode {
                         continue;
@@ -747,8 +787,7 @@ impl PickerState {
                     (G_FOLDER, C_FOLDER, "Folder".to_string())
                 } else {
                     let (glyph, color) = file_glyph(&name);
-                    let size = item.metadata().map(|m| m.len()).unwrap_or(0);
-                    (glyph, color, format_size(size))
+                    (glyph, color, format_size(file_size))
                 };
                 let search_key = name.to_lowercase();
                 self.entries.push(Entry {
@@ -854,7 +893,7 @@ impl PickerState {
 
     unsafe fn finish(&mut self, paths: Vec<PathBuf>) {
         self.result = paths;
-        let _ = DestroyWindow(self.hwnd);
+        self.close_requested = true;
     }
 
     unsafe fn do_open(&mut self) {
@@ -878,6 +917,9 @@ impl PickerState {
                 } else {
                     self.current_dir.join(raw)
                 };
+                if hybrid_core::media_scanner::is_unc_or_network_path(&full.to_string_lossy()) {
+                    continue;
+                }
                 if self.folder_mode {
                     if full.is_dir() {
                         results.push(full);
@@ -1411,7 +1453,7 @@ impl PickerState {
             }
             Hover::Cancel => {
                 self.set_focus_kind(Focus::Cancel);
-                let _ = DestroyWindow(self.hwnd);
+                self.close_requested = true;
             }
             _ => {
                 if pt_in(&self.grid_rect(), x, y) && !double {
@@ -1506,7 +1548,7 @@ impl PickerState {
                 }
             }
             Focus::Cancel if vk == VK_RETURN.0 => {
-                let _ = DestroyWindow(self.hwnd);
+                self.close_requested = true;
                 return true;
             }
             _ => {}
@@ -2232,140 +2274,224 @@ unsafe extern "system" fn picker_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        picker_wnd_proc_inner(hwnd, msg, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, msg, wparam, lparam))
+}
+
+unsafe fn picker_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_CREATE {
         let create = &*(lparam.0 as *const CREATESTRUCTW);
-        let state_ptr = create.lpCreateParams as *mut PickerState;
-        if state_ptr.is_null() {
+        let cell_ptr = create.lpCreateParams as *const RefCell<PickerState>;
+        if cell_ptr.is_null() {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
-        let state = &mut *state_ptr;
-        state.hwnd = hwnd;
-        let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
-        state.ensure_resources();
-        if !state.create_controls() {
-            return LRESULT(-1);
+        let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, cell_ptr as isize);
+        let cell = &*cell_ptr;
+        let ok = {
+            let mut state = cell.borrow_mut();
+            state.hwnd = hwnd;
+            state.ensure_resources();
+            if !state.create_controls() {
+                false
+            } else {
+                let mut client = RECT::default();
+                let _ = GetClientRect(hwnd, &mut client);
+                state.layout(client.right, client.bottom);
+                let start = state.current_dir.clone();
+                state.show_dir(&start);
+                true
+            }
+        };
+        return if ok { LRESULT(0) } else { LRESULT(-1) };
+    }
+
+    let cell_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<PickerState>;
+    if cell_ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let cell = &*cell_ptr;
+
+    if msg == WM_NCDESTROY {
+        let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        if let Ok(mut state) = cell.try_borrow_mut() {
+            state.done = true;
+            state.hwnd = HWND::default();
         }
-        let mut client = RECT::default();
-        let _ = GetClientRect(hwnd, &mut client);
-        state.layout(client.right, client.bottom);
-        let start = state.current_dir.clone();
-        state.show_dir(&start);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    if msg == WM_CLOSE {
+        let _ = DestroyWindow(hwnd);
+        return LRESULT(0);
+    }
+    if msg == WM_DESTROY {
+        if let Ok(mut state) = cell.try_borrow_mut() {
+            state.done = true;
+        }
+        // Never call PostQuitMessage(0) here: if WM_CREATE fails or the user closes the
+        // picker, posting WM_QUIT would terminate winit's outer event loop.
         return LRESULT(0);
     }
 
-    let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PickerState;
-    if state_ptr.is_null() {
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-    let state = &mut *state_ptr;
-    match msg {
-        WM_SIZE => {
-            let width = (lparam.0 & 0xFFFF) as u16 as i32;
-            let height = ((lparam.0 >> 16) & 0xFFFF) as u16 as i32;
-            state.layout(width, height);
-            state.invalidate();
-            LRESULT(0)
+    if msg == WM_DPICHANGED {
+        let new_dpi = (wparam.0 & 0xFFFF) as u32;
+        if new_dpi > 0 {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                state.scale = new_dpi as f32 / 96.0;
+                state.fonts.destroy();
+                state.ensure_resources();
+                let font_wparam = WPARAM(state.fonts.ui.0 as usize);
+                let edits = [state.path_edit, state.search_edit, state.name_edit];
+                drop(state);
+                for edit in edits {
+                    if !edit.0.is_null() {
+                        SendMessageW(edit, WM_SETFONT, Some(font_wparam), Some(LPARAM(1)));
+                    }
+                }
+            }
         }
-        WM_GETMINMAXINFO => {
-            let info = &mut *(lparam.0 as *mut MINMAXINFO);
-            info.ptMinTrackSize.x = state.mul(780);
-            info.ptMinTrackSize.y = state.mul(520);
-            LRESULT(0)
+        // Call SetWindowPos strictly outside RefMut so synchronous WM_GETMINMAXINFO / WM_SIZE
+        // messages are processed by picker_wnd_proc_inner instead of being dropped.
+        if lparam.0 != 0 {
+            let suggested = &*(lparam.0 as *const RECT);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                suggested.left,
+                suggested.top,
+                suggested.right - suggested.left,
+                suggested.bottom - suggested.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
         }
-        WM_PAINT => {
-            state.paint();
-            LRESULT(0)
-        }
-        WM_ERASEBKGND => {
-            let hdc = HDC(wparam.0 as *mut c_void);
+        if let Ok(mut state) = cell.try_borrow_mut() {
             let mut client = RECT::default();
             let _ = GetClientRect(hwnd, &mut client);
-            fill_rect(hdc, &client, C_BG);
-            LRESULT(1)
+            state.layout(client.right, client.bottom);
+            state.invalidate();
         }
-        WM_KILLFOCUS => {
-            if state.filter_open {
-                state.filter_open = false;
-                state.invalidate();
-            }
-            LRESULT(0)
-        }
-        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
-            let hdc = HDC(wparam.0 as *mut c_void);
-            SetTextColor(hdc, cr(C_TEXT));
-            SetBkColor(hdc, cr(C_INPUT));
-            LRESULT(state.brushes.input.0 as isize)
-        }
-        WM_COMMAND => {
-            let id = wparam.0 & 0xFFFF;
-            let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
-            match id {
-                PICKER_PATH_EDIT if code == EN_SETFOCUS => {
-                    state.focus = Focus::Path;
-                    state.invalidate();
-                }
-                PICKER_SEARCH_EDIT if code == EN_SETFOCUS => {
-                    state.focus = Focus::Search;
-                    state.invalidate();
-                }
-                PICKER_NAME_EDIT if code == EN_SETFOCUS => {
-                    state.focus = Focus::Name;
-                    state.invalidate();
-                }
-                PICKER_SEARCH_EDIT if code == EN_CHANGE && !state.suppress_search => {
-                    state.search = picker_get_text(state.search_edit);
-                    state.recompute_visible();
-                    picker_set_text(state.name_edit, "");
-                    state.invalidate();
-                }
-                _ => {}
-            }
-            LRESULT(0)
-        }
-        WM_MOUSEMOVE => {
-            let (x, y) = lp_xy(lparam);
-            state.on_mouse_move(x, y);
-            LRESULT(0)
-        }
-        WM_MOUSELEAVE => {
-            state.on_mouse_leave();
-            LRESULT(0)
-        }
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-            let (x, y) = lp_xy(lparam);
-            state.on_click(x, y, msg == WM_LBUTTONDBLCLK);
-            LRESULT(0)
-        }
-        WM_LBUTTONUP => {
-            if state.scroll_drag.is_some() {
-                state.scroll_drag = None;
-                let _ = ReleaseCapture();
-                state.invalidate();
-            }
-            LRESULT(0)
-        }
-        WM_MOUSEWHEEL => {
-            let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
-            state.on_wheel(delta);
-            LRESULT(0)
-        }
-        WM_KEYDOWN => {
-            if state.on_key(wparam.0 as u16) {
-                LRESULT(0)
-            } else {
-                DefWindowProcW(hwnd, msg, wparam, lparam)
-            }
-        }
-        WM_CLOSE => {
-            let _ = DestroyWindow(hwnd);
-            LRESULT(0)
-        }
-        WM_DESTROY => {
-            PostQuitMessage(0);
-            LRESULT(0)
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        return LRESULT(0);
     }
+
+    let (res, should_close) = {
+        let Ok(mut state) = cell.try_borrow_mut() else {
+            // Re-entrant synchronous Win32 message (e.g. EN_CHANGE from SetWindowTextW);
+            // skip safely instead of creating aliasing `&mut PickerState` UB.
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
+        let res = match msg {
+            WM_SIZE => {
+                let width = (lparam.0 & 0xFFFF) as u16 as i32;
+                let height = ((lparam.0 >> 16) & 0xFFFF) as u16 as i32;
+                state.layout(width, height);
+                state.invalidate();
+                LRESULT(0)
+            }
+            WM_GETMINMAXINFO => {
+                let info = &mut *(lparam.0 as *mut MINMAXINFO);
+                info.ptMinTrackSize.x = state.mul(780);
+                info.ptMinTrackSize.y = state.mul(520);
+                LRESULT(0)
+            }
+            WM_PAINT => {
+                state.paint();
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => {
+                let hdc = HDC(wparam.0 as *mut c_void);
+                let mut client = RECT::default();
+                let _ = GetClientRect(hwnd, &mut client);
+                fill_rect(hdc, &client, C_BG);
+                LRESULT(1)
+            }
+            WM_KILLFOCUS => {
+                if state.filter_open {
+                    state.filter_open = false;
+                    state.invalidate();
+                }
+                LRESULT(0)
+            }
+            WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
+                let hdc = HDC(wparam.0 as *mut c_void);
+                SetTextColor(hdc, cr(C_TEXT));
+                SetBkColor(hdc, cr(C_INPUT));
+                LRESULT(state.brushes.input.0 as isize)
+            }
+            WM_COMMAND => {
+                let id = wparam.0 & 0xFFFF;
+                let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+                match id {
+                    PICKER_PATH_EDIT if code == EN_SETFOCUS => {
+                        state.focus = Focus::Path;
+                        state.invalidate();
+                    }
+                    PICKER_SEARCH_EDIT if code == EN_SETFOCUS => {
+                        state.focus = Focus::Search;
+                        state.invalidate();
+                    }
+                    PICKER_NAME_EDIT if code == EN_SETFOCUS => {
+                        state.focus = Focus::Name;
+                        state.invalidate();
+                    }
+                    PICKER_SEARCH_EDIT if code == EN_CHANGE && !state.suppress_search => {
+                        state.search = picker_get_text(state.search_edit);
+                        state.recompute_visible();
+                        picker_set_text(state.name_edit, "");
+                        state.invalidate();
+                    }
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let (x, y) = lp_xy(lparam);
+                state.on_mouse_move(x, y);
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                state.on_mouse_leave();
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                let (x, y) = lp_xy(lparam);
+                state.on_click(x, y, msg == WM_LBUTTONDBLCLK);
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                if state.scroll_drag.is_some() {
+                    state.scroll_drag = None;
+                    let _ = ReleaseCapture();
+                    state.invalidate();
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                state.on_wheel(delta);
+                LRESULT(0)
+            }
+            WM_KEYDOWN => {
+                if state.on_key(wparam.0 as u16) {
+                    LRESULT(0)
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        };
+        let close = state.close_requested;
+        state.close_requested = false;
+        (res, close)
+    };
+
+    // DestroyWindow runs strictly AFTER releasing `RefMut<PickerState>` so WM_DESTROY /
+    // WM_NCDESTROY never re-enter while a mutable borrow is live.
+    if should_close && IsWindow(Some(hwnd)).as_bool() {
+        let _ = DestroyWindow(hwnd);
+    }
+    res
 }
 
 fn class_name() -> &'static [u16] {
@@ -2444,8 +2570,8 @@ unsafe fn run_picker(kind: FileDialogKind, owner_hwnd: Option<isize>) -> Option<
     let m = |v: i32| (v as f32 * scale).round() as i32;
 
     let start = picker_initial_dir();
-    let mut state = PickerState::new(kind, scale, start);
-    let state_ptr = &mut *state as *mut PickerState;
+    let state_cell = Box::new(RefCell::new(*PickerState::new(kind, scale, start)));
+    let cell_ptr: *const RefCell<PickerState> = &*state_cell;
 
     let mut work = RECT {
         left: 0,
@@ -2518,7 +2644,7 @@ unsafe fn run_picker(kind: FileDialogKind, owner_hwnd: Option<isize>) -> Option<
                 .map(|h| HINSTANCE(h.0))
                 .unwrap_or_default(),
         ),
-        Some(state_ptr as *const c_void),
+        Some(cell_ptr as *const c_void),
     );
     let picker = match created {
         Ok(hwnd) => hwnd,
@@ -2529,63 +2655,95 @@ unsafe fn run_picker(kind: FileDialogKind, owner_hwnd: Option<isize>) -> Option<
             return None;
         }
     };
-    (*state_ptr).hwnd = picker;
+    let name_edit_hwnd = {
+        let mut st = state_cell.borrow_mut();
+        st.hwnd = picker;
+        st.focus = Focus::Name;
+        st.name_edit
+    };
+    // Release RefMut before ShowWindow/SetForegroundWindow/SetFocus so synchronous
+    // WM_ERASEBKGND, WM_CTLCOLOREDIT, WM_SIZE, and EN_SETFOCUS callbacks are never dropped.
     apply_dark_frame(picker);
     let _ = ShowWindow(picker, SW_SHOW);
     let _ = SetForegroundWindow(picker);
-    (*state_ptr).set_focus_kind(Focus::Name);
+    if !name_edit_hwnd.0.is_null() {
+        let _ = SetFocus(Some(name_edit_hwnd));
+    }
 
     let mut msg = MSG::default();
-    loop {
+    let mut external_quit: Option<i32> = None;
+    while !state_cell.borrow().done {
         let ret = GetMessageW(&mut msg, None, 0, 0);
-        if ret.0 <= 0 {
+        if ret.0 == 0 {
+            // Preserve external WM_QUIT for winit's outer event loop instead of swallowing it.
+            external_quit = Some(msg.wParam.0 as i32);
+            if IsWindow(Some(picker)).as_bool() {
+                let _ = DestroyWindow(picker);
+            }
             break;
         }
-        let st = &mut *state_ptr;
+        if ret.0 < 0 {
+            break;
+        }
+        let mut handled = false;
+        let mut should_destroy = false;
         if msg.message == WM_KEYDOWN {
             let vk = msg.wParam.0 as u16;
             if vk == VK_ESCAPE.0 {
+                let mut st = state_cell.borrow_mut();
                 if st.filter_open {
                     st.filter_open = false;
                     st.invalidate();
                 } else {
-                    let _ = DestroyWindow(st.hwnd);
+                    should_destroy = true;
                 }
-                continue;
-            }
-            if vk == VK_TAB.0 {
+                handled = true;
+            } else if vk == VK_TAB.0 {
                 let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                st.cycle_focus(shift);
-                continue;
-            }
-            if vk == VK_RETURN.0 {
+                state_cell.borrow_mut().cycle_focus(shift);
+                handled = true;
+            } else if vk == VK_RETURN.0 {
+                let mut st = state_cell.borrow_mut();
                 if msg.hwnd == st.path_edit {
                     st.submit_path();
-                    continue;
-                }
-                if msg.hwnd == st.search_edit {
+                    should_destroy = st.close_requested;
+                    st.close_requested = false;
+                    handled = true;
+                } else if msg.hwnd == st.search_edit {
                     st.set_focus_kind(Focus::Grid);
-                    continue;
-                }
-                if msg.hwnd == st.name_edit {
+                    handled = true;
+                } else if msg.hwnd == st.name_edit {
                     st.do_open();
-                    continue;
+                    should_destroy = st.close_requested;
+                    st.close_requested = false;
+                    handled = true;
                 }
             }
-        }
-        if msg.message == WM_MOUSEWHEEL {
+        } else if msg.message == WM_MOUSEWHEEL {
             let mut pt = POINT::default();
             if GetCursorPos(&mut pt).is_ok() {
                 let _ = ScreenToClient(picker, &mut pt);
+                let mut st = state_cell.borrow_mut();
                 if pt_in(&st.grid_rect(), pt.x, pt.y) {
                     let delta = ((msg.wParam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
                     st.on_wheel(delta);
-                    continue;
+                    handled = true;
                 }
             }
         }
+        if should_destroy && IsWindow(Some(picker)).as_bool() {
+            let _ = DestroyWindow(picker);
+            continue;
+        }
+        if handled {
+            continue;
+        }
         let _ = TranslateMessage(&msg);
         DispatchMessageW(&msg);
+    }
+
+    if let Some(code) = external_quit {
+        PostQuitMessage(code);
     }
 
     if let Some(o) = owner {
@@ -2593,6 +2751,7 @@ unsafe fn run_picker(kind: FileDialogKind, owner_hwnd: Option<isize>) -> Option<
         let _ = SetForegroundWindow(o);
     }
 
+    let state = state_cell.into_inner();
     let result = state.result.clone();
     remember_selection(&result, state.folder_mode);
     Some(result)

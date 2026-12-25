@@ -43,12 +43,6 @@
       "minBytes": 1025
     },
     {
-      "source": "hybrid-player/mpv/updater.bat",
-      "dest": "resources/mpv/updater.bat",
-      "required": false,
-      "minBytes": 1
-    },
-    {
       "source": "hybrid-player/node_modules/ffmpeg-static/ffmpeg.exe",
       "dest": "resources/ffmpeg/ffmpeg.exe",
       "required": true,
@@ -79,8 +73,7 @@
     "hybrid-player/assets/icons/icon-linux.png",
     "hybrid-player/assets/icons/icon.ico",
     "hybrid-player/assets/icons/icon.png",
-    "hybrid-player/assets/icons/icon.svg",
-    "hybrid-player/assets/icons/video.ico"
+    "hybrid-player/assets/icons/icon.svg"
   ],
   "fileAssociations": [
     { "ext": "mp4", "name": "MP4 Video", "mimeType": "video/mp4", "role": "Viewer", "progId": "HybridPlayer.mp4" },

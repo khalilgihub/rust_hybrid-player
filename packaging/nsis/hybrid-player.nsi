@@ -56,20 +56,38 @@ VIAddVersionKey "LegalCopyright" "MIT"
 !insertmacro MULTIUSER_PAGE_INSTALLMODE
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_FINISHPAGE_RUN "$INSTDIR\${HYBRID_PRODUCT_NAME}.exe"
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_FUNCTION "LaunchAppAsUser"
 !insertmacro MUI_PAGE_FINISH
 
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
+!macro HYBRID_CHECK_NOT_RUNNING ACTION_WORD
+  System::Call 'kernel32::OpenMutexW(i 0x00100000, i 0, w "Local\${HYBRID_APP_ID}.single-instance") p .r0'
+  ${If} $0 != 0
+    System::Call 'kernel32::CloseHandle(p r0)'
+    MessageBox MB_OK|MB_ICONEXCLAMATION "${HYBRID_PRODUCT_NAME} is currently running. Please close it before ${ACTION_WORD}." /SD IDOK
+    Abort
+  ${EndIf}
+!macroend
+
+Function LaunchAppAsUser
+  ; De-elevate launch via Explorer so standard-integrity drag-and-drop (UIPI) and
+  ; the single-instance named pipe work immediately after an elevated install.
+  Exec '"$WINDIR\explorer.exe" "$INSTDIR\${HYBRID_PRODUCT_NAME}.exe"'
+FunctionEnd
+
 Function .onInit
   SetRegView 64
+  !insertmacro HYBRID_CHECK_NOT_RUNNING "installing"
   !insertmacro MULTIUSER_INIT
 FunctionEnd
 
 Function un.onInit
   SetRegView 64
+  !insertmacro HYBRID_CHECK_NOT_RUNNING "uninstalling"
   !insertmacro MULTIUSER_UNINIT
 FunctionEnd
 

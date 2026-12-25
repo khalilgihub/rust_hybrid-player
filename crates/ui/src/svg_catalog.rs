@@ -161,9 +161,9 @@ pub enum SvgId {
 }
 
 impl SvgId {
-    pub const MAIN_UI_COUNT: usize = 64;
+    pub const MAIN_UI_COUNT: usize = 75;
     pub const COMPANION_AUTH_COUNT: usize = 3;
-    pub const ALL: [SvgId; 67] = [
+    pub const ALL: [SvgId; 78] = [
         Self::BrandMarkTitlebar,
         Self::TitlebarMinimize,
         Self::TitlebarMaximize,
@@ -194,6 +194,11 @@ impl SvgId {
         Self::CtrlSettings,
         Self::CtrlFullscreenEnter,
         Self::CtrlFullscreenExit,
+        Self::CtrlMiniPlayerEnter,
+        Self::CtrlMiniPlayerExit,
+        Self::MiniPlayerRewind10,
+        Self::MiniPlayerForward10,
+        Self::MiniPlayerScreenshot,
         Self::PlaylistClose,
         Self::PlaylistAddFiles,
         Self::PlaylistShuffle,
@@ -231,6 +236,12 @@ impl SvgId {
         Self::AuthYoutubeLogo,
         Self::AuthSecurityShield,
         Self::AuthStepDoneCheck,
+        Self::ToastSpeedClock,
+        Self::ToastErrorAlert,
+        Self::ToastWarningAlert,
+        Self::ToastSpinnerArc,
+        Self::NoticeUndo,
+        Self::NoticeCameraOff,
     ];
 
     pub const fn is_companion_auth(self) -> bool {

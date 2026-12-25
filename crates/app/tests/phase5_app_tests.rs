@@ -2228,7 +2228,6 @@ fn forensic_audit_media_bridge_resilience_and_parity_regressions() {
 fn audit_app_regressions_c04_c05_c06_a08_a10_a11_e01() {
     use accesskit::{Action, ActionData, ActionRequest, NodeId};
     use hybrid_app::renderer::dispatch_accesskit_request;
-    use hybrid_shaders::QualityTier;
     use hybrid_ui::primitives::HitTarget;
     use hybrid_ui::HybridUi;
 
@@ -2276,10 +2275,6 @@ fn audit_app_regressions_c04_c05_c06_a08_a10_a11_e01() {
     assert!(bridge.eq_debounce_deadline.is_none());
     assert!(bridge.gridmotion_zoom_save_deadline.is_none());
     assert!(bridge.quit_requested);
-
-    // A-11: BgQualityRadio(3) maps to QualityTier::Custom
-    bridge.handle_hit_target(&HitTarget::BgQualityRadio(3));
-    assert_eq!(bridge.ui.welcome_quality, QualityTier::Custom);
 
     // A-08: compact modal vertical scroll clamps cleanly
     bridge.ui.viewport_w = 640.0;
@@ -2962,6 +2957,134 @@ fn mini_player_accesskit_dpr_scaling_and_dispatch_across_viewports_themes_and_dp
                 );
             }
         }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_app_batch7_regression_suite() {
+    use hybrid_app::cli::{decode_file_url_to_path, AppCliArgs};
+    use hybrid_ui::primitives::HitTarget;
+    use std::time::{Duration, Instant};
+
+    let rt = Arc::new(tokio::runtime::Runtime::new().unwrap());
+    let dir = temp_test_dir("audit-batch7");
+    let mut bridge = MediaBridge::new(dir.clone(), rt);
+
+    // F-05: Typing into PlaylistSearch must update MediaBridge::playlist.search_query
+    // and survive sync_playlist_to_ui().
+    bridge.ui.playlist.open = true;
+    bridge.ui.playlist.scroll_top_px = 140.0;
+    bridge.handle_hit_target(&HitTarget::PlaylistSearch);
+    bridge.append_text_to_focused_input("alpha");
+    assert_eq!(bridge.playlist.search_query, "alpha");
+    assert_eq!(bridge.ui.playlist.search_query, "alpha");
+    assert_eq!(bridge.ui.playlist.scroll_top_px, 0.0);
+    bridge.sync_playlist_to_ui();
+    assert_eq!(bridge.ui.playlist.search_query, "alpha");
+    bridge.backspace_focused_input();
+    assert_eq!(bridge.playlist.search_query, "alph");
+
+    // F-25: StatsOverlay fields must be cleared across media switches.
+    bridge.ui.stats_overlay.codec = "hevc".into();
+    bridge.ui.stats_overlay.resolution = "3840x2160".into();
+    bridge.ui.stats_overlay.fps = "60.0".into();
+    bridge.ui.stats_overlay.bitrate = "12000 kbps".into();
+    bridge.ui.stats_overlay.hwdec = "nvdec".into();
+    bridge.ui.stats_overlay.dropped_frames = 12;
+    bridge.ui.stats_overlay.cache_secs = 14.2;
+    let fake_media = dir.join("clip.mp4");
+    fs::write(&fake_media, b"fake").unwrap();
+    bridge.open_url_or_path(&fake_media.to_string_lossy());
+    assert!(bridge.ui.stats_overlay.codec.is_empty());
+    assert!(bridge.ui.stats_overlay.resolution.is_empty());
+    assert!(bridge.ui.stats_overlay.fps.is_empty());
+    assert!(bridge.ui.stats_overlay.bitrate.is_empty());
+    assert!(bridge.ui.stats_overlay.hwdec.is_empty());
+    assert_eq!(bridge.ui.stats_overlay.dropped_frames, 0);
+    assert_eq!(bridge.ui.stats_overlay.cache_secs, 0.0);
+
+    // F-29: file:// URL decoding.
+    let decoded = decode_file_url_to_path("file:///C:/Videos/My%20Clip.mp4")
+        .expect("file:/// drive URL should decode");
+    assert_eq!(decoded, PathBuf::from("C:/Videos/My Clip.mp4"));
+    assert!(
+        decode_file_url_to_path("file://server/share/video.mp4").is_none(),
+        "UNC file:// host must be rejected"
+    );
+
+    // F-30: next_deadline must cover loading_complete_at & youtube_quality_switch_deadline.
+    let future_loading = Instant::now() + Duration::from_secs(5);
+    bridge.loading_complete_at = Some(future_loading);
+    assert!(
+        bridge.next_deadline().is_some_and(|d| d <= future_loading),
+        "next_deadline must include loading_complete_at"
+    );
+    bridge.loading_complete_at = None;
+    let future_q = Instant::now() + Duration::from_secs(4);
+    bridge.youtube_quality_switch_deadline = Some(future_q);
+    assert!(
+        bridge.next_deadline().is_some_and(|d| d <= future_q),
+        "next_deadline must include youtube_quality_switch_deadline"
+    );
+    bridge.youtube_quality_switch_deadline = None;
+
+    // F-47 & F-57: CLI validation rejects UNC paths and zero/NaN snapshot args.
+    assert!(
+        AppCliArgs::parse_from_iter([r"\\server\share\video.mp4"]).is_err(),
+        "positional UNC path must be rejected"
+    );
+    assert!(
+        AppCliArgs::parse_from_iter(["--file", r"\\server\share\video.mp4"]).is_err(),
+        "--file UNC path must be rejected"
+    );
+    assert!(
+        AppCliArgs::parse_from_iter(["--headless-snapshot", "out.png", "--width", "0"]).is_err(),
+        "--width 0 must be rejected"
+    );
+    assert!(
+        AppCliArgs::parse_from_iter(["--headless-snapshot", "out.png", "--dpr", "NaN"]).is_err(),
+        "--dpr NaN must be rejected"
+    );
+
+    // F-51: Subtitle font size supports up to 96px (including AccessKit SetValue) and ignores NaN opacity.
+    bridge.set_subtitle_font_size(96);
+    assert_eq!(bridge.ui.subtitle_font_size, 96);
+    let prev_opacity = bridge.ui.subtitle_bg_opacity_pct;
+    bridge.set_subtitle_bg_opacity(f64::NAN);
+    assert_eq!(bridge.ui.subtitle_bg_opacity_pct, prev_opacity);
+
+    {
+        use accesskit::{Action, ActionData, ActionRequest};
+        use hybrid_app::renderer::dispatch_accesskit_request;
+        use hybrid_ui::state::ModalId;
+        use hybrid_ui::HybridUi;
+
+        bridge.ui.open_modal(ModalId::Subtitles);
+        let ui = HybridUi::new();
+        let frame = ui.build_frame(&bridge.ui);
+        let (fs_node_id, fs_node) = frame
+            .a11y_tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Subtitle Font Size"))
+            .expect("Subtitle Font Size slider node must exist");
+        assert_eq!(fs_node.max_numeric_value(), Some(96.0));
+        let mut input = InputController::new(BTreeMap::new(), 3);
+        let handled = dispatch_accesskit_request(
+            &mut bridge,
+            &mut input,
+            &frame,
+            &ActionRequest {
+                action: Action::SetValue,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: *fs_node_id,
+                data: Some(ActionData::NumericValue(72.0)),
+            },
+        );
+        assert!(handled);
+        assert_eq!(bridge.ui.subtitle_font_size, 72);
     }
 
     let _ = fs::remove_dir_all(&dir);

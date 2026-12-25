@@ -65,9 +65,8 @@ use hybrid_ui::motion::MotionProfile;
 use hybrid_ui::primitives::HitTarget;
 use hybrid_ui::state::{
     AbLoopState, BgControlInputType, CarouselMode, ColorPickerTarget, DropdownKind, ModalId,
-    RecordingIndicatorMode, RepeatMode as UiRepeatMode,
-    ToastAction, ToastItem, ToastKind, TrackOption, UiState, WindowMaximizeState,
-    BG_CONTROLS_CATALOG, SPEED_PRESETS,
+    RecordingIndicatorMode, RepeatMode as UiRepeatMode, ToastAction, ToastItem, ToastKind,
+    TrackOption, UiState, WindowMaximizeState, BG_CONTROLS_CATALOG, SPEED_PRESETS,
 };
 use hybrid_win32_shell::{
     trash_file, CompanionAuthAction, CompanionAuthHandle, CompanionAuthOptions, SmtcCommand,
@@ -230,6 +229,10 @@ pub enum BridgeAsyncMsg {
         result: hybrid_mpv_engine::BurstFinalizeResult,
     },
     SmtcCommand(SmtcCommand),
+    NetworkUrlClassified {
+        url: String,
+        classification: hybrid_core::network::NetworkUrlClassification,
+    },
     Toast {
         kind: ToastKind,
         message: String,
@@ -357,6 +360,7 @@ pub struct MediaBridge {
     last_resume_save: Instant,
     db_write_lock: Arc<std::sync::Mutex<()>>,
     db_save_gen: Arc<AtomicU64>,
+    db_async_completed: Arc<AtomicU64>,
     last_smtc_timeline_at: Option<Instant>,
     last_smtc_timeline_pos_ms: i64,
     last_smtc_timeline_dur_ms: i64,
@@ -501,6 +505,7 @@ impl MediaBridge {
             last_resume_save: Instant::now(),
             db_write_lock: Arc::new(std::sync::Mutex::new(())),
             db_save_gen: Arc::new(AtomicU64::new(0)),
+            db_async_completed: Arc::new(AtomicU64::new(0)),
             last_smtc_timeline_at: None,
             last_smtc_timeline_pos_ms: -1,
             last_smtc_timeline_dur_ms: -1,
@@ -753,8 +758,10 @@ impl MediaBridge {
             self.pending_seek.map(|(_, d)| d),
             self.db_save_deadline,
             self.loading_failsafe_at,
+            self.loading_complete_at,
             self.yt_retry_deadline.as_ref().map(|(d, _)| *d),
             self.youtube_probe_deadline.as_ref().map(|(d, _, _, _)| *d),
+            self.youtube_quality_switch_deadline,
             self.pot_wait_deadline,
             self.gridmotion_zoom_save_deadline,
             self.sub_delay_persist.as_ref().map(|(d, _, _)| *d),
@@ -1119,6 +1126,11 @@ impl MediaBridge {
         self.ui.auto_organize_screenshots = prefs.auto_organize_screenshots;
         self.ui.screenshot_mouse_button = prefs.screenshot_mouse_button;
         self.ui.custom_shortcuts = prefs.custom_shortcuts.clone();
+        if let Some(pw) = prefs.playlist_width_px {
+            if pw.is_finite() {
+                self.ui.playlist.width_px = (pw as f32).clamp(200.0, 640.0);
+            }
+        }
 
         self.subtitle_style = SubtitleStyle {
             font_size: prefs.sub_font_size.round().clamp(12.0, 96.0) as u16,
@@ -1166,16 +1178,32 @@ impl MediaBridge {
             return;
         }
 
+        let finite_clamp = |v: f64, lo: f32, hi: f32| -> Option<f32> {
+            v.is_finite().then(|| (v as f32).clamp(lo, hi))
+        };
+
         if let Some(raw) = &self.db.preferences.bg_opts_dither {
             if let Ok(v) = serde_json::from_str::<Value>(raw) {
-                if let Some(s) = v.get("speed").and_then(|x| x.as_f64()) {
-                    self.ui.dither_cfg.wave_speed = s as f32;
+                if let Some(s) = v
+                    .get("speed")
+                    .and_then(|x| x.as_f64())
+                    .and_then(|n| finite_clamp(n, 0.0, 2.0))
+                {
+                    self.ui.dither_cfg.wave_speed = s;
                 }
-                if let Some(s) = v.get("frequency").and_then(|x| x.as_f64()) {
-                    self.ui.dither_cfg.wave_frequency = s as f32;
+                if let Some(s) = v
+                    .get("frequency")
+                    .and_then(|x| x.as_f64())
+                    .and_then(|n| finite_clamp(n, 0.1, 20.0))
+                {
+                    self.ui.dither_cfg.wave_frequency = s;
                 }
-                if let Some(s) = v.get("amplitude").and_then(|x| x.as_f64()) {
-                    self.ui.dither_cfg.wave_amplitude = s as f32;
+                if let Some(s) = v
+                    .get("amplitude")
+                    .and_then(|x| x.as_f64())
+                    .and_then(|n| finite_clamp(n, 0.0, 2.0))
+                {
+                    self.ui.dither_cfg.wave_amplitude = s;
                 }
                 if let Some(rgb) = v
                     .get("color")
@@ -1191,24 +1219,40 @@ impl MediaBridge {
                 {
                     self.ui.dither_cfg.bg_color = rgb;
                 }
-                if let Some(p) = v.get("pixelSize").and_then(|x| x.as_f64()) {
-                    self.ui.dither_cfg.pixel_size = p as f32;
+                if let Some(p) = v
+                    .get("pixelSize")
+                    .and_then(|x| x.as_f64())
+                    .and_then(|n| finite_clamp(n, 1.0, 32.0))
+                {
+                    self.ui.dither_cfg.pixel_size = p;
                 }
-                if let Some(c) = v.get("colorNum").and_then(|x| x.as_f64()) {
-                    self.ui.dither_cfg.color_num = c as f32;
+                if let Some(c) = v
+                    .get("colorNum")
+                    .and_then(|x| x.as_f64())
+                    .and_then(|n| finite_clamp(n, 2.0, 32.0))
+                {
+                    self.ui.dither_cfg.color_num = c;
                 }
             }
         }
         if let Some(raw) = &self.db.preferences.bg_opts_particles {
             if let Ok(v) = serde_json::from_str::<Value>(raw) {
                 if let Some(c) = v.get("count").and_then(|x| x.as_u64()) {
-                    self.ui.particles_cfg.particle_count = c as u32;
+                    self.ui.particles_cfg.particle_count = c.min(10_000) as u32;
                 }
-                if let Some(s) = v.get("speed").and_then(|x| x.as_f64()) {
-                    self.ui.particles_cfg.speed = s as f32;
+                if let Some(s) = v
+                    .get("speed")
+                    .and_then(|x| x.as_f64())
+                    .and_then(|n| finite_clamp(n, 0.0, 20.0))
+                {
+                    self.ui.particles_cfg.speed = s;
                 }
-                if let Some(s) = v.get("spread").and_then(|x| x.as_f64()) {
-                    self.ui.particles_cfg.particle_spread = s as f32;
+                if let Some(s) = v
+                    .get("spread")
+                    .and_then(|x| x.as_f64())
+                    .and_then(|n| finite_clamp(n, 0.5, 100.0))
+                {
+                    self.ui.particles_cfg.particle_spread = s;
                 }
                 if let Some(rgb) = v
                     .get("color")
@@ -1217,8 +1261,12 @@ impl MediaBridge {
                 {
                     self.ui.particles_cfg.particle_colors = vec![rgb];
                 }
-                if let Some(s) = v.get("size").and_then(|x| x.as_f64()) {
-                    self.ui.particles_cfg.particle_base_size = s as f32;
+                if let Some(s) = v
+                    .get("size")
+                    .and_then(|x| x.as_f64())
+                    .and_then(|n| finite_clamp(n, 1.0, 1000.0))
+                {
+                    self.ui.particles_cfg.particle_base_size = s;
                 }
                 if let Some(a) = v.get("alpha").and_then(|x| x.as_bool()) {
                     self.ui.particles_cfg.alpha_particles = a;
@@ -1227,23 +1275,47 @@ impl MediaBridge {
         }
         if let Some(raw) = &self.db.preferences.bg_opts_faulty {
             if let Ok(v) = serde_json::from_str::<Value>(raw) {
-                if let Some(s) = v.get("scale").and_then(|x| x.as_f64()) {
-                    self.ui.faulty_cfg.scale = s as f32;
+                if let Some(s) = v
+                    .get("scale")
+                    .and_then(|x| x.as_f64())
+                    .and_then(|n| finite_clamp(n, 0.1, 10.0))
+                {
+                    self.ui.faulty_cfg.scale = s;
                 }
-                if let Some(g) = v.get("glitch").and_then(|x| x.as_f64()) {
-                    self.ui.faulty_cfg.glitch_amount = g as f32;
+                if let Some(g) = v
+                    .get("glitch")
+                    .and_then(|x| x.as_f64())
+                    .and_then(|n| finite_clamp(n, 0.0, 5.0))
+                {
+                    self.ui.faulty_cfg.glitch_amount = g;
                 }
-                if let Some(s) = v.get("scanlines").and_then(|x| x.as_f64()) {
-                    self.ui.faulty_cfg.scanline_intensity = s as f32;
+                if let Some(s) = v
+                    .get("scanlines")
+                    .and_then(|x| x.as_f64())
+                    .and_then(|n| finite_clamp(n, 0.0, 2.0))
+                {
+                    self.ui.faulty_cfg.scanline_intensity = s;
                 }
-                if let Some(f) = v.get("flicker").and_then(|x| x.as_f64()) {
-                    self.ui.faulty_cfg.flicker_amount = f as f32;
+                if let Some(f) = v
+                    .get("flicker")
+                    .and_then(|x| x.as_f64())
+                    .and_then(|n| finite_clamp(n, 0.0, 2.0))
+                {
+                    self.ui.faulty_cfg.flicker_amount = f;
                 }
-                if let Some(a) = v.get("aberration").and_then(|x| x.as_f64()) {
-                    self.ui.faulty_cfg.chromatic_aberration = a as f32;
+                if let Some(a) = v
+                    .get("aberration")
+                    .and_then(|x| x.as_f64())
+                    .and_then(|n| finite_clamp(n, 0.0, 20.0))
+                {
+                    self.ui.faulty_cfg.chromatic_aberration = a;
                 }
-                if let Some(c) = v.get("curvature").and_then(|x| x.as_f64()) {
-                    self.ui.faulty_cfg.curvature = c as f32;
+                if let Some(c) = v
+                    .get("curvature")
+                    .and_then(|x| x.as_f64())
+                    .and_then(|n| finite_clamp(n, 0.0, 1.0))
+                {
+                    self.ui.faulty_cfg.curvature = c;
                 }
                 if let Some(rgb) = v
                     .get("tint")
@@ -1252,8 +1324,12 @@ impl MediaBridge {
                 {
                     self.ui.faulty_cfg.tint = rgb;
                 }
-                if let Some(b) = v.get("brightness").and_then(|x| x.as_f64()) {
-                    self.ui.faulty_cfg.brightness = b as f32;
+                if let Some(b) = v
+                    .get("brightness")
+                    .and_then(|x| x.as_f64())
+                    .and_then(|n| finite_clamp(n, 0.0, 5.0))
+                {
+                    self.ui.faulty_cfg.brightness = b;
                 }
             }
         }
@@ -1262,17 +1338,29 @@ impl MediaBridge {
                 if let Some(a) = v.get("autoMove").and_then(|x| x.as_bool()) {
                     self.ui.gridmotion_cfg.auto_move = a;
                 }
-                if let Some(s) = v.get("scale").and_then(|x| x.as_f64()) {
-                    self.ui.gridmotion_cfg.scale = s as f32;
+                if let Some(s) = v
+                    .get("scale")
+                    .and_then(|x| x.as_f64())
+                    .and_then(|n| finite_clamp(n, 0.25, 4.0))
+                {
+                    self.ui.gridmotion_cfg.scale = s;
                 }
                 if let Some(ar) = v.get("aspectRatio").and_then(|x| x.as_str()) {
                     self.ui.gridmotion_cfg.aspect_ratio = GridAspectRatio::parse_str(ar);
                 }
-                if let Some(s) = v.get("speed").and_then(|x| x.as_f64()) {
-                    self.ui.gridmotion_cfg.speed = s as f32;
+                if let Some(s) = v
+                    .get("speed")
+                    .and_then(|x| x.as_f64())
+                    .and_then(|n| finite_clamp(n, 0.0, 10.0))
+                {
+                    self.ui.gridmotion_cfg.speed = s;
                 }
-                if let Some(m) = v.get("maxMove").and_then(|x| x.as_f64()) {
-                    self.ui.gridmotion_cfg.max_move = m as f32;
+                if let Some(m) = v
+                    .get("maxMove")
+                    .and_then(|x| x.as_f64())
+                    .and_then(|n| finite_clamp(n, 0.0, 2000.0))
+                {
+                    self.ui.gridmotion_cfg.max_move = m;
                 }
                 if let Some(rgb) = v
                     .get("gradientColor")
@@ -1308,10 +1396,7 @@ impl MediaBridge {
 
     pub fn save_db(&self) {
         let _gen = self.db_save_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        let _guard = self
-            .db_write_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _guard = self.db_write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let started = Instant::now();
         let _ = save_database_atomic(&self.db, &self.db_path);
         perf_probe::save_db_sample(perf_probe::micros_since(started));
@@ -1323,14 +1408,15 @@ impl MediaBridge {
         let db_path = self.db_path.clone();
         let lock = Arc::clone(&self.db_write_lock);
         let gen_ref = Arc::clone(&self.db_save_gen);
+        let completed_ref = Arc::clone(&self.db_async_completed);
         self.rt.spawn_blocking(move || {
             let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if gen_ref.load(Ordering::Acquire) != save_gen {
-                return;
+            if gen_ref.load(Ordering::Acquire) == save_gen {
+                let started = Instant::now();
+                let _ = save_database_atomic(&db, &db_path);
+                perf_probe::save_db_sample(perf_probe::micros_since(started));
             }
-            let started = Instant::now();
-            let _ = save_database_atomic(&db, &db_path);
-            perf_probe::save_db_sample(perf_probe::micros_since(started));
+            completed_ref.fetch_add(1, Ordering::AcqRel);
         });
     }
 
@@ -1341,9 +1427,14 @@ impl MediaBridge {
         self.loading_complete_at = None;
         self.ui.loading_visible = true;
         let is_net = self.current_file.as_ref().is_some_and(|p| {
-            hybrid_core::network::is_private_network_url(p)
-                || p.starts_with("http://")
-                || p.starts_with("https://")
+            let l = p.trim().to_ascii_lowercase();
+            l.starts_with("http://")
+                || l.starts_with("https://")
+                || l.starts_with("rtsp://")
+                || l.starts_with("rtmp://")
+                || l.starts_with("rtmps://")
+                || l.starts_with("srt://")
+                || l.starts_with("ytdl://")
         }) || self.is_youtube;
         self.ui.network_loading_visible = is_net;
         self.ui.video_curtain_visible = true;
@@ -1588,17 +1679,45 @@ impl MediaBridge {
     }
 
     /// Opens a single HTTP/HTTPS/RTSP/RTMP/SRT/YouTube stream URL or media path.
+    /// Avoids blocking DNS on the UI thread by classifying fast lexically and offloading
+    /// hostname resolution to Tokio `spawn_blocking` when needed.
     pub fn open_url_or_path(&mut self, raw: &str) {
+        use hybrid_core::network::{
+            classify_network_url_blocking, classify_network_url_fast, NetworkUrlClassification,
+        };
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return;
         }
-        if hybrid_core::network::is_private_network_url(trimmed)
-            && !self.confirm_private_network_stream()
-        {
-            return;
+        match classify_network_url_fast(trimmed) {
+            NetworkUrlClassification::Private => {
+                if !self.confirm_private_network_stream() {
+                    return;
+                }
+                self.open_url_or_path_confirmed(trimmed);
+            }
+            NetworkUrlClassification::NotNetworkOrPublic => {
+                self.open_url_or_path_confirmed(trimmed);
+            }
+            NetworkUrlClassification::NeedsDnsLookup | NetworkUrlClassification::Unresolved => {
+                // Well-known YouTube URLs are public and open synchronously without DNS blocking.
+                if normalize_youtube_url(trimmed).is_some()
+                    || extract_youtube_playlist_id(trimmed).is_some()
+                {
+                    self.open_url_or_path_confirmed(trimmed);
+                    return;
+                }
+                let url_owned = trimmed.to_string();
+                let tx = self.async_tx.clone();
+                self.rt.spawn_blocking(move || {
+                    let classification = classify_network_url_blocking(&url_owned);
+                    let _ = tx.send(BridgeAsyncMsg::NetworkUrlClassified {
+                        url: url_owned,
+                        classification,
+                    });
+                });
+            }
         }
-        self.open_url_or_path_confirmed(trimmed);
     }
 
     /// Native confirmation matching Electron's `window.confirm(...)`
@@ -1704,7 +1823,13 @@ impl MediaBridge {
                 self.sync_playlist_to_ui();
                 self.play_playlist_index(0);
             }
-        } else if lower.contains("://") && !lower.starts_with("file://") {
+        } else if lower.starts_with("file://") {
+            if let Some(decoded) = crate::cli::decode_file_url_to_path(trimmed) {
+                self.open_files(&[decoded], true, true);
+            } else {
+                self.push_toast(ToastKind::Error, "Unsupported or invalid file:// URL");
+            }
+        } else if lower.contains("://") {
             self.push_toast(
                 ToastKind::Error,
                 "Enter a valid HTTP, RTSP, RTMP, or SRT URL",
@@ -1841,7 +1966,13 @@ impl MediaBridge {
         self.ui.audio_delay_secs = 0.0;
         self.vo_dropped_frames = 0;
         self.decoder_dropped_frames = 0;
+        self.ui.stats_overlay.codec.clear();
+        self.ui.stats_overlay.resolution.clear();
+        self.ui.stats_overlay.fps.clear();
+        self.ui.stats_overlay.bitrate.clear();
+        self.ui.stats_overlay.hwdec.clear();
         self.ui.stats_overlay.dropped_frames = 0;
+        self.ui.stats_overlay.cache_secs = 0.0;
         self.audio_tracks.clear();
         self.subtitle_tracks.clear();
         self.ui.audio_tracks.clear();
@@ -3433,6 +3564,7 @@ impl MediaBridge {
                     return;
                 }
                 self.active_clip_export = None;
+                self.ui.clip_export_in_flight = false;
                 self.clip_start_secs = None;
                 self.clip_started_at = None;
                 let prev_elapsed = self.ui.clip_stop_elapsed_secs;
@@ -3889,6 +4021,26 @@ impl MediaBridge {
                 }
             }
             BridgeAsyncMsg::SmtcCommand(cmd) => self.handle_smtc_command(cmd),
+            BridgeAsyncMsg::NetworkUrlClassified {
+                url,
+                classification,
+            } => match classification {
+                hybrid_core::network::NetworkUrlClassification::Private => {
+                    if self.confirm_private_network_stream() {
+                        self.open_url_or_path_confirmed(&url);
+                    }
+                }
+                hybrid_core::network::NetworkUrlClassification::NotNetworkOrPublic => {
+                    self.open_url_or_path_confirmed(&url);
+                }
+                hybrid_core::network::NetworkUrlClassification::Unresolved
+                | hybrid_core::network::NetworkUrlClassification::NeedsDnsLookup => {
+                    self.push_toast(
+                        ToastKind::Error,
+                        "Could not resolve stream host — check your network connection",
+                    );
+                }
+            },
             BridgeAsyncMsg::Toast { kind, message } => self.push_toast(kind, message),
         }
     }
@@ -4037,11 +4189,7 @@ impl MediaBridge {
                 self.toggle_mute();
                 self.push_toast(
                     ToastKind::Info,
-                    if self.ui.muted {
-                        "Muted"
-                    } else {
-                        "Unmuted"
-                    },
+                    if self.ui.muted { "Muted" } else { "Unmuted" },
                 );
             }
             "speed-up" => {
@@ -4512,15 +4660,6 @@ impl MediaBridge {
             HitTarget::BgAccordionCard(kind) => {
                 self.set_welcome_background(*kind);
             }
-            HitTarget::BgQualityRadio(tier) => {
-                let q = match tier {
-                    0 => QualityTier::Low,
-                    2 => QualityTier::High,
-                    3 => QualityTier::Custom,
-                    _ => QualityTier::Medium,
-                };
-                self.set_welcome_quality(q);
-            }
             HitTarget::BgControlInput(ctrl_id) => {
                 if ctrl_id == "bgGridmotionAspectRatio" {
                     self.toggle_dropdown(DropdownKind::BgGridmotionAspectRatio);
@@ -4765,7 +4904,7 @@ impl MediaBridge {
     }
 
     pub fn set_subtitle_font_size(&mut self, px: u32) {
-        let px = px.clamp(12, 64);
+        let px = px.clamp(12, 96);
         self.ui.subtitle_font_size = px;
         self.subtitle_style.font_size = px as u16;
         if let Some(mpv) = &self.mpv {
@@ -4776,7 +4915,11 @@ impl MediaBridge {
     }
 
     pub fn set_subtitle_bg_opacity(&mut self, opacity: f64) {
-        let clamped = opacity.clamp(0.0, 1.0);
+        let clamped = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            hybrid_core::tracks::DEFAULT_SUBTITLE_BG_OPACITY
+        };
         let pct = (clamped * 100.0).round() as u32;
         self.ui.subtitle_bg_opacity_pct = pct;
         self.subtitle_style.bg_opacity = (pct as f64) / 100.0;
@@ -5434,11 +5577,25 @@ impl MediaBridge {
         self.ui.text_field_focus(field);
     }
 
+    fn sync_playlist_search_from_ui(&mut self, field: FocusedTextField) {
+        if field == FocusedTextField::PlaylistSearch {
+            self.playlist.search_query = self.ui.playlist.search_query.clone();
+        }
+    }
+
+    pub fn persist_playlist_width(&mut self) {
+        let w = self.ui.playlist.width_px as f64;
+        if w.is_finite() && self.db.preferences.set("playlistWidthPx", &json!(w)) {
+            self.db_save_deadline = Some(Instant::now() + Duration::from_millis(120));
+        }
+    }
+
     pub fn append_text_to_focused_input(&mut self, text: &str) {
         let Some(field) = self.focused_input else {
             return;
         };
         self.ui.text_field_insert(field, text);
+        self.sync_playlist_search_from_ui(field);
     }
 
     pub fn backspace_focused_input(&mut self) {
@@ -5446,6 +5603,7 @@ impl MediaBridge {
             return;
         };
         self.ui.text_field_backspace(field);
+        self.sync_playlist_search_from_ui(field);
     }
 
     pub fn delete_focused_input(&mut self) {
@@ -5453,6 +5611,7 @@ impl MediaBridge {
             return;
         };
         self.ui.text_field_delete(field);
+        self.sync_playlist_search_from_ui(field);
     }
 
     pub fn move_focused_input_left(&mut self, select: bool) {
@@ -5511,6 +5670,7 @@ impl MediaBridge {
         if let Some(sel) = self.ui.text_field_selected_text(field) {
             if hybrid_win32_shell::clipboard::set_clipboard_text(&sel) {
                 self.ui.text_field_backspace(field);
+                self.sync_playlist_search_from_ui(field);
                 return true;
             }
         }
@@ -5524,6 +5684,7 @@ impl MediaBridge {
         if let Some(text) = hybrid_win32_shell::clipboard::get_clipboard_text() {
             let single_line = text.replace(['\r', '\n'], "");
             self.ui.text_field_insert(field, &single_line);
+            self.sync_playlist_search_from_ui(field);
             return true;
         }
         false
@@ -5559,6 +5720,13 @@ impl MediaBridge {
 
     pub fn open_recording_folder(&mut self) {
         let dir = self.effective_screenshot_dir();
+        if hybrid_core::media_scanner::is_unc_or_network_path(&dir.to_string_lossy()) {
+            self.push_toast(
+                ToastKind::Error,
+                "Refusing to open network/UNC screenshot folder",
+            );
+            return;
+        }
         if let Err(err) = std::fs::create_dir_all(&dir) {
             self.push_toast(
                 ToastKind::Error,
@@ -5566,9 +5734,18 @@ impl MediaBridge {
             );
             return;
         }
+        let open_dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+        let dir_str = open_dir.to_string_lossy();
+        let clean_dir = dir_str.strip_prefix(r"\\?\").unwrap_or(&dir_str);
+        if clean_dir.starts_with('/') || clean_dir.starts_with('-') {
+            self.push_toast(ToastKind::Error, "Invalid screenshot folder path");
+            return;
+        }
         #[cfg(windows)]
         {
-            let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(clean_dir)
+                .spawn();
         }
     }
 
@@ -5679,13 +5856,13 @@ impl MediaBridge {
         self.ui.youtube_quality_label = "Auto".to_string();
         self.pending_youtube_quality = None;
         self.ui.carousel_mode = CarouselMode::Hidden;
-        self.ui.stats_overlay.resolution.clear();
-        self.ui.stats_overlay.bitrate.clear();
-        self.ui.stats_overlay.fps.clear();
-        self.ui.stats_overlay.codec.clear();
-        self.ui.stats_overlay.hwdec.clear();
         self.vo_dropped_frames = 0;
         self.decoder_dropped_frames = 0;
+        self.ui.stats_overlay.codec.clear();
+        self.ui.stats_overlay.resolution.clear();
+        self.ui.stats_overlay.fps.clear();
+        self.ui.stats_overlay.bitrate.clear();
+        self.ui.stats_overlay.hwdec.clear();
         self.ui.stats_overlay.dropped_frames = 0;
         self.ui.stats_overlay.cache_secs = 0.0;
         self.current_file = None;
@@ -6880,6 +7057,7 @@ impl MediaBridge {
             let ffmpeg = self.resolve_ffmpeg_bin();
             self.ui
                 .begin_clip_stop_save(((end_secs - start_secs) * 10.0).floor() as u64);
+            self.ui.clip_export_in_flight = true;
             self.ui.recording_indicator = RecordingIndicatorMode::ClipSaving;
             self.push_toast(ToastKind::Info, "Stop Recording");
             let output_dir = Some(self.effective_screenshot_dir());
@@ -7377,7 +7555,10 @@ impl MediaBridge {
         if let Some(existing) = self
             .decoded_screenshots
             .iter()
-            .find(|(k, _)| k.split_once('|').is_some_and(|(_, p)| p == target_str.as_ref()))
+            .find(|(k, _)| {
+                k.split_once('|')
+                    .is_some_and(|(_, p)| p == target_str.as_ref())
+            })
             .map(|(_, v)| v.clone())
         {
             self.cache_decoded_screenshot(cache_key, existing.0, existing.1, existing.2.clone());
@@ -7388,7 +7569,10 @@ impl MediaBridge {
             if let Some(existing) = self
                 .decoded_screenshots
                 .iter()
-                .find(|(k, _)| k.split_once('|').is_some_and(|(_, p)| p == orig_str.as_ref()))
+                .find(|(k, _)| {
+                    k.split_once('|')
+                        .is_some_and(|(_, p)| p == orig_str.as_ref())
+                })
                 .map(|(_, v)| v.clone())
             {
                 self.cache_decoded_screenshot(
@@ -7564,8 +7748,8 @@ fn spawn_picker_dialog_placer(
     use windows::core::PCWSTR;
     use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetWindowThreadProcessId, IsWindow, IsZoomed, SetWindowPos, ShowWindow,
-        SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE,
+        FindWindowW, GetWindowThreadProcessId, IsWindow, IsZoomed, SetWindowPos, ShowWindowAsync,
+        SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE,
     };
 
     let stop = std::sync::Arc::new(AtomicBool::new(false));
@@ -7601,7 +7785,9 @@ fn spawn_picker_dialog_placer(
             };
 
             let apply = || unsafe {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
+                // Use async cross-thread window positioning so the watcher thread can never
+                // deadlock against the UI thread's modal shell dialog loop.
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE);
                 let _ = SetWindowPos(
                     hwnd,
                     None,
@@ -7609,7 +7795,7 @@ fn spawn_picker_dialog_placer(
                     placement.y,
                     placement.width,
                     placement.height,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
+                    SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             };
 
@@ -9580,10 +9766,7 @@ mod tests {
 
     #[test]
     fn save_db_async_skips_stale_snapshot_after_sync_save_db() {
-        let dir = std::env::temp_dir().join(format!(
-            "hybrid-save-db-async-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("hybrid-save-db-async-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -9595,6 +9778,7 @@ mod tests {
             .db_write_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let before_completed = bridge.db_async_completed.load(Ordering::Acquire);
         bridge.db.save_resume_position("C:\\v.mkv", 10.0);
         bridge.save_db_async();
         // Bump generation and write a newer state synchronously once lock is released.
@@ -9603,8 +9787,15 @@ mod tests {
         hybrid_core::db::save_database_atomic(&bridge.db, &bridge.db_path).unwrap();
         drop(guard);
 
-        // Wait for the queued async task to run and observe the newer generation.
-        std::thread::sleep(Duration::from_millis(80));
+        // Wait deterministically for the queued async save task to actually finish running.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while bridge.db_async_completed.load(Ordering::Acquire) <= before_completed {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for queued save_db_async task to run"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let _guard = bridge
             .db_write_lock
             .lock()
@@ -9619,10 +9810,7 @@ mod tests {
 
     #[test]
     fn shutdown_for_exit_cancels_in_flight_clip_export_and_removes_partial_output() {
-        let dir = std::env::temp_dir().join(format!(
-            "hybrid-clip-shutdown-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("hybrid-clip-shutdown-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let out_dir = dir.join("clips");
         std::fs::create_dir_all(&out_dir).unwrap();
@@ -9650,7 +9838,10 @@ mod tests {
         bridge.ui.current_secs = 6.0;
         bridge.toggle_clip_recording();
         assert!(bridge.active_clip_export.is_some());
-        assert_eq!(bridge.ui.recording_indicator, RecordingIndicatorMode::ClipSaving);
+        assert_eq!(
+            bridge.ui.recording_indicator,
+            RecordingIndicatorMode::ClipSaving
+        );
 
         // Give the mock ffmpeg process a moment to spawn and create its temp output file.
         std::thread::sleep(Duration::from_millis(200));
@@ -9678,13 +9869,12 @@ mod tests {
             "shutdown_for_exit should cancel and drain clip export promptly"
         );
         assert!(bridge.active_clip_export.is_none());
-        assert_eq!(bridge.ui.recording_indicator, RecordingIndicatorMode::Hidden);
+        assert_eq!(
+            bridge.ui.recording_indicator,
+            RecordingIndicatorMode::Hidden
+        );
         assert!(
-            !bridge
-                .ui
-                .toasts
-                .iter()
-                .any(|t| t.kind == ToastKind::Error),
+            !bridge.ui.toasts.iter().any(|t| t.kind == ToastKind::Error),
             "cancelling an in-flight clip on exit must not emit an error toast"
         );
         assert_eq!(
@@ -9698,10 +9888,8 @@ mod tests {
 
     #[test]
     fn mpv_exit_fullscreen_message_triggers_exit_in_mini_player() {
-        let dir = std::env::temp_dir().join(format!(
-            "hybrid-mpv-exit-fs-mini-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("hybrid-mpv-exit-fs-mini-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 

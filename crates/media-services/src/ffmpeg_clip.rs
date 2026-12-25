@@ -89,6 +89,15 @@ pub fn resolve_existing_local_file(file_path: &str) -> Option<PathBuf> {
     if !meta.is_file() || !is_media_extension(&resolved) {
         return None;
     }
+    // Reject playlist manifest extensions that are valid for playback but not lossless single-file clip copy.
+    if let Some(ext) = resolved.extension().and_then(|e| e.to_str()) {
+        if matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "m3u" | "m3u8" | "pls" | "mpd" | "xspf"
+        ) {
+            return None;
+        }
+    }
     Some(resolved)
 }
 
@@ -240,6 +249,22 @@ mod win32_job {
                 }
             }
         }
+
+        /// Clears `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so closing this job handle will not
+        /// terminate assigned processes (used when detaching ownership cleanly without leaking handles).
+        pub fn detach_kill_on_close(&self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    let info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
+                    let _ = SetInformationJobObject(
+                        self.handle,
+                        JobObjectExtendedLimitInformation,
+                        &info as *const _ as *const _,
+                        size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    );
+                }
+            }
+        }
     }
 
     impl Drop for ProcessTreeJob {
@@ -270,11 +295,11 @@ pub(crate) async fn run_command_with_job_timeout(
     cmd: &mut Command,
     timeout_dur: Duration,
 ) -> Result<std::io::Result<std::process::Output>, tokio::time::error::Elapsed> {
+    let job = ProcessTreeJob::new();
     let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return Ok(Err(e)),
     };
-    let job = ProcessTreeJob::new();
     #[cfg(windows)]
     if let (Some(ref j), Some(raw)) = (&job, child.raw_handle()) {
         let assigned = unsafe { j.assign_process(raw as windows_sys::Win32::Foundation::HANDLE) };
@@ -398,7 +423,8 @@ async fn clip_media_segment_impl(
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     #[cfg(windows)]
     {
@@ -406,11 +432,12 @@ async fn clip_media_segment_impl(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
+    // Create the Job Object before spawning so assignment happens immediately after spawn.
+    let job = ProcessTreeJob::new();
     let mut child = cmd
         .spawn()
         .map_err(|e| ClipError::SpawnFailed(e.to_string()))?;
 
-    let job = ProcessTreeJob::new();
     #[cfg(windows)]
     if let (Some(ref j), Some(raw)) = (&job, child.raw_handle()) {
         let assigned = unsafe { j.assign_process(raw as windows_sys::Win32::Foundation::HANDLE) };
@@ -447,17 +474,29 @@ async fn clip_media_segment_impl(
         TimedOut,
         Cancelled,
     }
+    let deadline = tokio::time::Instant::now() + timeout_dur;
     let outcome = match cancel {
-        Some(cancel_rx) => {
-            tokio::select! {
-                _ = cancel_rx => WaitOutcome::Cancelled,
-                res = tokio::time::timeout(timeout_dur, child.wait()) => match res {
+        Some(mut cancel_rx) => tokio::select! {
+            res = &mut cancel_rx => {
+                match res {
+                    Ok(()) => WaitOutcome::Cancelled,
+                    Err(_) => {
+                        // Sender dropped without requesting cancellation: continue waiting until finish/timeout.
+                        match tokio::time::timeout_at(deadline, child.wait()).await {
+                            Ok(status) => WaitOutcome::Finished(status),
+                            Err(_) => WaitOutcome::TimedOut,
+                        }
+                    }
+                }
+            }
+            res = tokio::time::timeout_at(deadline, child.wait()) => {
+                match res {
                     Ok(status) => WaitOutcome::Finished(status),
                     Err(_) => WaitOutcome::TimedOut,
                 }
             }
-        }
-        None => match tokio::time::timeout(timeout_dur, child.wait()).await {
+        },
+        None => match tokio::time::timeout_at(deadline, child.wait()).await {
             Ok(status) => WaitOutcome::Finished(status),
             Err(_) => WaitOutcome::TimedOut,
         },

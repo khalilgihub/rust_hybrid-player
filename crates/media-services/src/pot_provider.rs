@@ -57,21 +57,8 @@ pub async fn ping_pot_provider(port: u16) -> Option<PotProviderStatus> {
 }
 
 /// Searches standard locations for the compiled bgutil-pot `main.js` server script.
+/// Precedence favors bundled read-only install directories (`exe_dir`) over user-writable paths.
 pub fn locate_pot_server_script(user_data_dir: &Path) -> Option<PathBuf> {
-    let candidates = [
-        user_data_dir
-            .join("bgutil-pot")
-            .join("server")
-            .join("build")
-            .join("main.js"),
-        user_data_dir.join("server").join("build").join("main.js"),
-    ];
-    for c in &candidates {
-        if c.is_file() {
-            return Some(c.clone());
-        }
-    }
-
     if let Ok(exe_path) = std::env::current_exe() {
         if let Some(exe_dir) = exe_path.parent() {
             for p in [
@@ -91,6 +78,20 @@ pub fn locate_pot_server_script(user_data_dir: &Path) -> Option<PathBuf> {
                     return Some(p);
                 }
             }
+        }
+    }
+
+    let candidates = [
+        user_data_dir
+            .join("bgutil-pot")
+            .join("server")
+            .join("build")
+            .join("main.js"),
+        user_data_dir.join("server").join("build").join("main.js"),
+    ];
+    for c in &candidates {
+        if c.is_file() {
+            return Some(c.clone());
         }
     }
 
@@ -239,9 +240,10 @@ impl PotChildGuard {
     pub fn take_child(&mut self) -> Option<Child> {
         #[cfg(windows)]
         if let Some(job) = self.job.take() {
-            // Leak the handle intentionally if caller takes ownership of Child so closing the job
-            // handle does not terminate the transferred process via KILL_ON_JOB_CLOSE.
-            std::mem::forget(job);
+            // Clear KILL_ON_JOB_CLOSE before dropping the job handle so we do not leak a
+            // kernel handle while transferring Child ownership to the caller.
+            job.detach_kill_on_close();
+            drop(job);
         }
         self.child.take()
     }
@@ -259,6 +261,29 @@ impl Drop for PotChildGuard {
             let _ = child.wait();
         }
     }
+}
+
+/// Builds least-privilege Deno CLI flags for running the bgutil-pot `main.js` server.
+///
+/// Scopes network access to localhost + YouTube/Google BotGuard endpoints and filesystem
+/// read access to the `bgutil-pot/server` tree, while withholding `--allow-write`,
+/// `--allow-run`, `--allow-ffi`, and `--allow-sys`. Unscoped `--allow-env` is required
+/// because Express's `debug` package enumerates `Object.keys(process.env)` on startup.
+pub fn build_deno_pot_args(script_path: &Path, port: u16) -> Vec<String> {
+    let server_root = script_path
+        .parent()
+        .and_then(|p| p.parent())
+        .or_else(|| script_path.parent())
+        .unwrap_or_else(|| Path::new("."));
+    vec![
+        "run".to_string(),
+        "--no-prompt".to_string(),
+        format!(
+            "--allow-net=127.0.0.1:{port},localhost:{port},youtube.com,www.youtube.com,googlevideo.com,jnn-pa.googleapis.com,play.google.com,accounts.google.com,www.google.com,google.com"
+        ),
+        format!("--allow-read={}", server_root.display()),
+        "--allow-env".to_string(),
+    ]
 }
 
 /// Ensures the YouTube PO Token Provider server is active on `http://127.0.0.1:{port}`.
@@ -289,10 +314,10 @@ pub async fn ensure_pot_provider(
         .and_then(|s| s.to_str())
         .is_some_and(|s| s.eq_ignore_ascii_case("deno"));
 
-    // 4. Spawn server process
+    // 4. Spawn server process with least-privilege permissions for Deno
     let mut cmd = Command::new(&runtime_bin);
     if is_deno {
-        cmd.arg("run").arg("-A");
+        cmd.args(build_deno_pot_args(&script_path, port));
     }
     cmd.arg(&script_path)
         .arg("--host")

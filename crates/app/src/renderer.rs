@@ -1055,6 +1055,7 @@ pub fn render_headless_snapshot(opts: &HeadlessSnapshotOptions) -> Result<(), St
     ui_state.network_loading_visible = opts.network_loading;
     if opts.quality_dropdown {
         ui_state.welcome_active = false;
+        ui_state.is_youtube = true;
         ui_state.active_dropdown = Some(DropdownKind::YoutubeQuality);
         ui_state.youtube_quality_options = vec![
             "auto".into(),
@@ -1105,6 +1106,11 @@ pub fn render_headless_snapshot(opts: &HeadlessSnapshotOptions) -> Result<(), St
         ui_state.current_secs = opts.time_secs as f64;
         ui_state.window_title = "test-sample.mp4 — Hybrid Player".to_string();
         ui_state.push_toast(ToastItem::new(1, ToastKind::Info, "Loaded 1 file(s)"));
+        // Snap headless snapshot toasts to fully visible so they are not invisible at enter_t=0.
+        for t in &mut ui_state.toasts {
+            t.enter_t = 1.0;
+        }
+        ui_state.anim.toast_t = 1.0;
     }
 
     let format = wgpu::TextureFormat::Rgba8Unorm;
@@ -1194,14 +1200,25 @@ pub fn render_headless_snapshot(opts: &HeadlessSnapshotOptions) -> Result<(), St
     }
 
     let scene_source = if let Some(ref view) = sample_video_view {
-        SceneSource::Video {
-            texture_view: view,
-            transform: VideoFrameTransform {
-                video_width: sample_video_dims.0,
-                video_height: sample_video_dims.1,
-                fit_mode: VideoFitMode::Contain,
-                opacity: 1.0,
-            },
+        let transform = VideoFrameTransform {
+            video_width: sample_video_dims.0,
+            video_height: sample_video_dims.1,
+            fit_mode: VideoFitMode::Contain,
+            opacity: 1.0,
+        };
+        if ui_state.playlist.open {
+            let pw = ui_state.playlist.effective_width(lw as f32);
+            let main_frac = (((lw as f32) - pw) / (lw as f32).max(1.0)).clamp(0.0, 1.0);
+            SceneSource::VideoViewport {
+                texture_view: view,
+                transform,
+                viewport_norm: [0.0, 0.0, main_frac, 1.0],
+            }
+        } else {
+            SceneSource::Video {
+                texture_view: view,
+                transform,
+            }
         }
     } else if ui_state.welcome_active {
         SceneSource::Welcome(ui_state.welcome_background)
@@ -1499,10 +1516,20 @@ struct DesktopApp {
     last_window_title: String,
     last_gridmotion_gen: u64,
     last_auto_hide: bool,
+    window_focused: bool,
+    last_ime_allowed: bool,
+    fatal_tdr_notified: bool,
     ui_dirty: bool,
 }
 
 impl DesktopApp {
+    fn cancel_active_playlist_drag(&mut self) {
+        self.playlist_resize_drag = None;
+        self.playlist_row_drag = None;
+        self.bridge.ui.playlist.resizing = false;
+        self.bridge.ui.playlist.clear_drag();
+    }
+
     fn begin_playlist_drag_if_hit(&mut self, region: &HitRegion) -> bool {
         if region.target == HitTarget::PlaylistResizeHandle {
             let cur_w = self
@@ -1587,8 +1614,19 @@ impl DesktopApp {
     }
 
     fn finish_playlist_drag(&mut self) -> bool {
+        if !self.bridge.ui.playlist.open {
+            if self.playlist_resize_drag.is_some() || self.playlist_row_drag.is_some() {
+                self.cancel_active_playlist_drag();
+                if let Some(st) = &self.state {
+                    st.window.set_cursor(CursorIcon::Default);
+                }
+                return true;
+            }
+            return false;
+        }
         if self.playlist_resize_drag.take().is_some() {
             self.bridge.ui.playlist.resizing = false;
+            self.bridge.persist_playlist_width();
             self.ui_dirty = true;
             if let Some(st) = &self.state {
                 st.window.set_cursor(CursorIcon::Default);
@@ -1690,6 +1728,7 @@ impl DesktopApp {
         self.last_mini_drag_press = None;
         self.pending_video_click = None;
         if entering {
+            self.cancel_active_playlist_drag();
             if self.bridge.ui.playlist.open {
                 self.bridge.toggle_playlist();
             }
@@ -1811,7 +1850,10 @@ impl DesktopApp {
                     }
                     self.bridge.focused_input = None;
                 }
-                InputAction::TogglePlaylistDrawer => self.bridge.toggle_playlist(),
+                InputAction::TogglePlaylistDrawer => {
+                    self.cancel_active_playlist_drag();
+                    self.bridge.toggle_playlist();
+                }
                 InputAction::ExitMiniPlayer => self.set_mini_player(false),
                 InputAction::ExitFullscreen => {
                     if self.bridge.ui.mini_player {
@@ -1830,6 +1872,15 @@ impl DesktopApp {
                     self.ui_dirty = true;
                 }
                 InputAction::AdjustVolumeDelta(step) => self.bridge.adjust_volume(step),
+            }
+            // Cancel any active playlist drag if an action (e.g. P, L, M, Esc) closed the sidebar.
+            if !self.bridge.ui.playlist.open
+                && (self.playlist_resize_drag.is_some() || self.playlist_row_drag.is_some())
+            {
+                self.cancel_active_playlist_drag();
+                if let Some(st) = &self.state {
+                    st.window.set_cursor(CursorIcon::Default);
+                }
             }
         }
     }
@@ -1888,7 +1939,8 @@ impl DesktopApp {
                 self.ui_dirty = true;
             }
             HitTarget::SubtitlesButton if self.bridge.ui.mini_player => {
-                self.bridge.toggle_dropdown(DropdownKind::MiniPlayerSubtitles);
+                self.bridge
+                    .toggle_dropdown(DropdownKind::MiniPlayerSubtitles);
                 self.ui_dirty = true;
             }
             HitTarget::FullscreenToggle => {
@@ -2507,10 +2559,9 @@ fn dropdown_meta(kind: DropdownKind, ui: &UiState) -> (HitTarget, usize) {
                 .max(2);
             (HitTarget::YoutubeQualityButton, enabled_count)
         }
-        DropdownKind::MiniPlayerSubtitles => (
-            HitTarget::SubtitlesButton,
-            ui.subtitle_tracks.len() + 1,
-        ),
+        DropdownKind::MiniPlayerSubtitles => {
+            (HitTarget::SubtitlesButton, ui.subtitle_tracks.len() + 1)
+        }
         DropdownKind::BgGridmotionAspectRatio => (
             HitTarget::BgControlInput("bgGridmotionAspectRatio".to_string()),
             5,
@@ -2902,11 +2953,37 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
             uploaded_image_sources: HashMap::new(),
         });
 
-        // Render the styled first frame into the swapchain before revealing the window.
-        self.render_frame();
-        window.set_visible(true);
+        // Cloak in DWM before ShowWindow(SW_MAXIMIZE) so the window is never revealed
+        // unpainted while maximizing, resizing the swapchain, and rendering the first frame.
+        let _ = hybrid_win32_shell::set_window_cloaked(hwnd, true);
         if let Some(st) = &self.state {
             st.subclass.maximize();
+            let sz = st.window.inner_size();
+            let dpr = st.window.scale_factor() as f32;
+            let lw = ((sz.width as f32) / dpr).round().max(320.0);
+            let lh = ((sz.height as f32) / dpr).round().max(240.0);
+            self.bridge.ui.viewport_w = lw;
+            self.bridge.ui.viewport_h = lh;
+            self.bridge.ui.dpr = dpr;
+        }
+        if let Some(st) = &mut self.state {
+            let sz = st.window.inner_size();
+            if sz.width > 0
+                && sz.height > 0
+                && (st.surface_config.width != sz.width || st.surface_config.height != sz.height)
+            {
+                st.surface_config.width = sz.width;
+                st.surface_config.height = sz.height;
+                st.surface.configure(&st.device, &st.surface_config);
+                st.gpu_bridge.resize(&st.device, sz.width, sz.height);
+                resize_idle_dx_bridge(st, sz.width, sz.height);
+            }
+        }
+        self.sync_window_maximize_state();
+        self.render_frame();
+        window.set_visible(true);
+        let _ = hybrid_win32_shell::set_window_cloaked(hwnd, false);
+        if let Some(st) = &self.state {
             st.window.request_redraw();
         }
     }
@@ -3423,15 +3500,14 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                             && region.target == HitTarget::TitlebarDrag
                         {
                             let now = Instant::now();
-                            let is_double_click = self
-                                .last_mini_drag_press
-                                .take()
-                                .is_some_and(|(prev_at, (px, py))| {
+                            let is_double_click = self.last_mini_drag_press.take().is_some_and(
+                                |(prev_at, (px, py))| {
                                     now.saturating_duration_since(prev_at)
                                         <= Duration::from_millis(450)
                                         && (self.cursor_dip.0 - px).abs() <= 6.0
                                         && (self.cursor_dip.1 - py).abs() <= 6.0
-                                });
+                                },
+                            );
                             if is_double_click {
                                 self.suppress_next_left_release = true;
                                 self.set_mini_player(false);
@@ -3487,20 +3563,19 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                                 );
                             }
                         }
-                    } else if self.bridge.ui.mini_player
-                        && self.bridge.ui.active_dropdown.is_none()
+                    } else if self.bridge.ui.mini_player && self.bridge.ui.active_dropdown.is_none()
                     {
                         self.pending_video_click = None;
                         let now = Instant::now();
-                        let is_double_click = self
-                            .last_mini_drag_press
-                            .take()
-                            .is_some_and(|(prev_at, (px, py))| {
-                                now.saturating_duration_since(prev_at)
-                                    <= Duration::from_millis(450)
-                                    && (self.cursor_dip.0 - px).abs() <= 6.0
-                                    && (self.cursor_dip.1 - py).abs() <= 6.0
-                            });
+                        let is_double_click =
+                            self.last_mini_drag_press
+                                .take()
+                                .is_some_and(|(prev_at, (px, py))| {
+                                    now.saturating_duration_since(prev_at)
+                                        <= Duration::from_millis(450)
+                                        && (self.cursor_dip.0 - px).abs() <= 6.0
+                                        && (self.cursor_dip.1 - py).abs() <= 6.0
+                                });
                         if is_double_click {
                             self.suppress_next_left_release = true;
                             self.set_mini_player(false);
@@ -3594,19 +3669,17 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                         ) {
                             self.bridge.ui.focused_target = Some(region.target.clone());
                         }
-                        if self.bridge.ui.mini_player
-                            && region.target == HitTarget::TitlebarDrag
-                        {
+                        if self.bridge.ui.mini_player && region.target == HitTarget::TitlebarDrag {
                             let now = Instant::now();
-                            let is_double_click = self
-                                .last_left_release
-                                .take()
-                                .is_some_and(|(prev_at, (px, py))| {
-                                    now.saturating_duration_since(prev_at)
-                                        <= Duration::from_millis(450)
-                                        && (self.cursor_dip.0 - px).abs() <= 6.0
-                                        && (self.cursor_dip.1 - py).abs() <= 6.0
-                                });
+                            let is_double_click =
+                                self.last_left_release
+                                    .take()
+                                    .is_some_and(|(prev_at, (px, py))| {
+                                        now.saturating_duration_since(prev_at)
+                                            <= Duration::from_millis(450)
+                                            && (self.cursor_dip.0 - px).abs() <= 6.0
+                                            && (self.cursor_dip.1 - py).abs() <= 6.0
+                                    });
                             if is_double_click {
                                 self.set_mini_player(false);
                             } else {
@@ -3711,7 +3784,11 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
 
                 if let Some(kind) = self.bridge.ui.active_dropdown {
                     let total = dropdown_total_items(kind, &self.bridge.ui);
-                    let max_scroll = (12.0 + (total as f32) * 30.0 - 240.0).max(0.0);
+                    let full_h = 12.0 + (total as f32) * 30.0;
+                    let menu_h = full_h
+                        .min(240.0)
+                        .min((self.bridge.ui.viewport_h - 48.0).max(96.0));
+                    let max_scroll = (full_h - menu_h).max(0.0);
                     if max_scroll > 0.5
                         && matches!(
                             hovered_target,
@@ -3758,7 +3835,7 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                         .max(0.0)
                 {
                     let total = self.bridge.ui.playlist.filtered_items().len();
-                    let client_h = (self.bridge.ui.viewport_h - 190.0).max(120.0);
+                    let client_h = (self.bridge.ui.viewport_h - 174.0).max(120.0);
                     let max_scroll = ((total as f32) * PLAYLIST_ITEM_HEIGHT - client_h).max(0.0);
                     self.bridge.ui.playlist.scroll_top_px =
                         (self.bridge.ui.playlist.scroll_top_px + scroll_dy).clamp(0.0, max_scroll);
@@ -3954,63 +4031,121 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                         }
                     }
 
-                    // 1.6. Focused slider keyboard adjustment
-                    if let Some(ref target) = self.bridge.ui.focused_target {
-                        if event.state == ElementState::Pressed {
-                            match target {
-                                HitTarget::VolumeSlider => match code {
-                                    KeyCode::ArrowLeft | KeyCode::ArrowDown => {
-                                        self.bridge.adjust_volume(-5);
-                                        self.ui_dirty = true;
-                                        if let Some(st) = &self.state {
-                                            st.window.request_redraw();
+                    // 1.6. Focused slider keyboard adjustment (covers all interactive sliders)
+                    if let Some(target) = self.bridge.ui.focused_target.clone() {
+                        if event.state == ElementState::Pressed
+                            && matches!(
+                                code,
+                                KeyCode::ArrowLeft
+                                    | KeyCode::ArrowRight
+                                    | KeyCode::ArrowUp
+                                    | KeyCode::ArrowDown
+                            )
+                        {
+                            let dir = match code {
+                                KeyCode::ArrowLeft | KeyCode::ArrowDown => -1.0_f64,
+                                _ => 1.0_f64,
+                            };
+                            let handled_slider = match target {
+                                HitTarget::ProgressSeek => {
+                                    self.bridge.seek_relative(
+                                        dir * (self.bridge.ui.seek_step_secs as f64),
+                                    );
+                                    true
+                                }
+                                HitTarget::VolumeSlider => {
+                                    self.bridge.adjust_volume((dir as i32) * 5);
+                                    true
+                                }
+                                HitTarget::EqBandSlider(idx) => {
+                                    let cur = self
+                                        .bridge
+                                        .equalizer
+                                        .bands
+                                        .get(idx)
+                                        .copied()
+                                        .unwrap_or(0.0);
+                                    self.bridge.set_eq_band_debounced(idx, cur + dir * 0.5);
+                                    true
+                                }
+                                HitTarget::SpeedSlider => {
+                                    self.bridge.set_speed(self.bridge.ui.speed + dir * 0.25);
+                                    true
+                                }
+                                HitTarget::SubDelaySlider => {
+                                    self.bridge.adjust_subtitle_delay(dir * 0.1);
+                                    true
+                                }
+                                HitTarget::SubtitleFontSizeSlider => {
+                                    let next = (self.bridge.ui.subtitle_font_size as i32
+                                        + (dir as i32) * 2)
+                                        .clamp(12, 96)
+                                        as u32;
+                                    self.bridge.set_subtitle_font_size(next);
+                                    true
+                                }
+                                HitTarget::SubtitleBgOpacitySlider => {
+                                    let next = ((self.bridge.ui.subtitle_bg_opacity_pct as f64)
+                                        / 100.0
+                                        + dir * 0.05)
+                                        .clamp(0.0, 1.0);
+                                    self.bridge.set_subtitle_bg_opacity(next);
+                                    true
+                                }
+                                HitTarget::BgControlInput(ref id) => {
+                                    if let Some(ctrl) = BG_CONTROLS_CATALOG.iter().find(|c| {
+                                        c.id == id
+                                            && matches!(
+                                                c.input_type,
+                                                BgControlInputType::Range { .. }
+                                            )
+                                    }) {
+                                        if let BgControlInputType::Range { step, .. } =
+                                            ctrl.input_type
+                                        {
+                                            let step_f =
+                                                step.parse::<f32>().unwrap_or(0.1).max(1e-4);
+                                            if let Some(cur) =
+                                                self.bridge.current_bg_control_range_value(id)
+                                            {
+                                                self.bridge.set_bg_control_value(
+                                                    id,
+                                                    cur + (dir as f32) * step_f,
+                                                )
+                                            } else {
+                                                false
+                                            }
+                                        } else {
+                                            false
                                         }
-                                        return;
+                                    } else {
+                                        false
                                     }
-                                    KeyCode::ArrowRight | KeyCode::ArrowUp => {
-                                        self.bridge.adjust_volume(5);
-                                        self.ui_dirty = true;
-                                        if let Some(st) = &self.state {
-                                            st.window.request_redraw();
-                                        }
-                                        return;
+                                }
+                                HitTarget::ColorPickerChannel(ch) => {
+                                    if ch == 0 {
+                                        let next_h = (self.bridge.ui.color_picker_hue
+                                            + (dir as f32) * 5.0)
+                                            .clamp(0.0, 360.0);
+                                        self.bridge.apply_color_picker_channel(0, next_h / 360.0);
+                                    } else {
+                                        let rgb = self.bridge.current_color_picker_rgb();
+                                        let idx = (ch - 1).min(2) as usize;
+                                        let next_c = ((rgb[idx] * 255.0).round()
+                                            + (dir as f32) * 5.0)
+                                            .clamp(0.0, 255.0);
+                                        self.bridge.apply_color_picker_channel(ch, next_c / 255.0);
                                     }
-                                    _ => {}
-                                },
-                                HitTarget::EqBandSlider(idx) => match code {
-                                    KeyCode::ArrowLeft | KeyCode::ArrowDown => {
-                                        let cur = self
-                                            .bridge
-                                            .equalizer
-                                            .bands
-                                            .get(*idx)
-                                            .copied()
-                                            .unwrap_or(0.0);
-                                        self.bridge.set_eq_band_debounced(*idx, cur - 0.5);
-                                        self.ui_dirty = true;
-                                        if let Some(st) = &self.state {
-                                            st.window.request_redraw();
-                                        }
-                                        return;
-                                    }
-                                    KeyCode::ArrowRight | KeyCode::ArrowUp => {
-                                        let cur = self
-                                            .bridge
-                                            .equalizer
-                                            .bands
-                                            .get(*idx)
-                                            .copied()
-                                            .unwrap_or(0.0);
-                                        self.bridge.set_eq_band_debounced(*idx, cur + 0.5);
-                                        self.ui_dirty = true;
-                                        if let Some(st) = &self.state {
-                                            st.window.request_redraw();
-                                        }
-                                        return;
-                                    }
-                                    _ => {}
-                                },
-                                _ => {}
+                                    true
+                                }
+                                _ => false,
+                            };
+                            if handled_slider {
+                                self.ui_dirty = true;
+                                if let Some(st) = &self.state {
+                                    st.window.request_redraw();
+                                }
+                                return;
                             }
                         }
                     }
@@ -4267,7 +4402,9 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                             if let Some(st) = &self.state {
                                 st.window.request_redraw();
                             }
-                        } else if let Some((ref slider_target, rect)) = self.active_slider_drag.clone() {
+                        } else if let Some((ref slider_target, rect)) =
+                            self.active_slider_drag.clone()
+                        {
                             let rx = if rect.width > 0.0 {
                                 ((self.cursor_dip.0 - rect.x) / rect.width).clamp(0.0, 1.0)
                             } else {
@@ -4352,7 +4489,17 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                     st.window.request_redraw();
                 }
             }
+            WindowEvent::Ime(winit::event::Ime::Commit(text)) => {
+                if self.bridge.focused_input.is_some() && !text.is_empty() {
+                    self.bridge.append_text_to_focused_input(&text);
+                    self.ui_dirty = true;
+                    if let Some(st) = &self.state {
+                        st.window.request_redraw();
+                    }
+                }
+            }
             WindowEvent::Focused(true) => {
+                self.window_focused = true;
                 self.bridge
                     .schedule_paused_frame_capture(Duration::from_millis(80));
                 self.ui_dirty = true;
@@ -4361,6 +4508,7 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                 }
             }
             WindowEvent::Focused(false) => {
+                self.window_focused = false;
                 self.mouse_down = false;
                 self.active_slider_drag = None;
                 self.playlist_resize_drag = None;
@@ -4509,7 +4657,55 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
             && self.bridge.current_file.is_some();
         self.sleep_inhibitor.set_inhibited(should_inhibit_sleep);
 
-        let anim_active = has_active_ui_animations(&self.bridge.ui);
+        // Keep OS IME enabled whenever a text input has focus (enables CJK & dead-key composition).
+        let want_ime = self.bridge.focused_input.is_some();
+        if want_ime != self.last_ime_allowed {
+            if let Some(st) = &self.state {
+                st.window.set_ime_allowed(want_ime);
+                self.last_ime_allowed = want_ime;
+            }
+        }
+
+        // Surface fatal D3D11/WGL TDR stoppage as a visible UI notification once.
+        if !self.fatal_tdr_notified
+            && self
+                .state
+                .as_ref()
+                .and_then(|s| s.dx_bridge.as_ref())
+                .is_some_and(|dx| dx.is_fatal_tdr())
+        {
+            self.fatal_tdr_notified = true;
+            self.bridge.push_toast(
+                ToastKind::Error,
+                "GPU video rendering stopped after repeated driver resets. Please reopen the file or restart.",
+            );
+            self.ui_dirty = true;
+        }
+
+        // Keep auto-scrolling playlist when dragging a row and holding cursor in the top/bottom edge zone.
+        let mut drag_edge_scrolling = false;
+        if self.playlist_row_drag.is_some_and(|d| d.active) {
+            let list_y = 138.0;
+            let list_h = (self.bridge.ui.viewport_h - list_y - 36.0).max(40.0);
+            if (self.cursor_dip.1 < list_y + 28.0 || self.cursor_dip.1 > list_y + list_h - 28.0)
+                && self.update_playlist_drag_at_cursor()
+            {
+                drag_edge_scrolling = true;
+                self.ui_dirty = true;
+            }
+        }
+
+        let anim_active = has_active_ui_animations(&self.bridge.ui) || drag_edge_scrolling;
+        let is_minimized = self
+            .state
+            .as_ref()
+            .and_then(|s| s.window.is_minimized())
+            .unwrap_or(false);
+        let welcome_shader_running = self.bridge.ui.welcome_active
+            && self.bridge.ui.welcome_background != WelcomeBackgroundKind::None
+            && self.window_focused
+            && !is_minimized
+            && self.bridge.ui.motion_profile != hybrid_ui::motion::MotionProfile::Reduced;
 
         if let Some(st) = &self.state {
             st.window.set_cursor_visible(!hide_cursor);
@@ -4518,7 +4714,7 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                 || self.ui_dirty
                 || auto_hide_changed
                 || anim_active
-                || self.bridge.ui.welcome_active
+                || welcome_shader_running
                 || (self.bridge.ui.playing && self.bridge.ui.is_audio_only)
                 || self.bridge.clip_started_at.is_some()
             {
@@ -4541,7 +4737,7 @@ impl ApplicationHandler<AppUserEvent> for DesktopApp {
                 None => candidate,
             });
         }
-        if anim_active {
+        if anim_active || welcome_shader_running {
             let anim_deadline = now + Duration::from_millis(16);
             next_wake = Some(match next_wake {
                 Some(d) => d.min(anim_deadline),
@@ -4564,6 +4760,29 @@ fn has_active_ui_animations(ui: &UiState) -> bool {
     } else {
         1.0
     };
+    let unlock_target = if ui.locked
+        && ui.show_unlock_button
+        && (ui.anim.unlock_ttl_secs > 0.0 || ui.unlock_hovered)
+    {
+        1.0
+    } else {
+        0.0
+    };
+    let unlock_ttl_active =
+        ui.locked && ui.show_unlock_button && ui.anim.unlock_ttl_secs > 0.0 && !ui.unlock_hovered;
+    let target_progress = if ui.is_live_stream {
+        1.0
+    } else if ui.duration_secs > 0.0 {
+        (ui.current_secs / ui.duration_secs).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let target_buffer = if ui.duration_secs > 0.0 {
+        (ui.buffered_secs / ui.duration_secs).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let reduced = ui.motion_profile == hybrid_ui::motion::MotionProfile::Reduced;
     ui.volume_spring.overflow.abs() > 0.05
         || ui.volume_spring.velocity.abs() > 0.05
         || ui.anim.modal_t < 1.0
@@ -4576,6 +4795,15 @@ fn has_active_ui_animations(ui: &UiState) -> bool {
         || ui.anim.bg_accordion_closing
         || ui.anim.accordion_card_animating()
         || (ui.anim.controls_t - controls_target).abs() > 0.002
+        || unlock_ttl_active
+        || (ui.anim.unlock_t - unlock_target).abs() > 0.002
+        || ui.anim.recording_pill_t < 1.0
+        || ui.anim.recording_digit_t > 0.0
+        || ui.anim.welcome_t < 1.0
+        || (!ui.welcome_active
+            && !ui.locked
+            && ((ui.anim.progress_fill_ratio - target_progress).abs() > 0.001
+                || (ui.anim.progress_buffer_ratio - target_buffer).abs() > 0.001))
         || ui.anim.hover_thumb_t < 1.0
         || ui.anim.toast_t < 1.0
         || ui
@@ -4596,24 +4824,17 @@ fn has_active_ui_animations(ui: &UiState) -> bool {
         || ui.volume_osd.visible
         || ui.loading_visible
         || ui.network_loading_visible
-        || ui.hover_thumb_loading
-        || ui.recording_shortcut_id.is_some()
-        || ui.youtube_auth_in_flight
-        || ui.youtube_import_in_flight
-        || ui.ytdlp_checking
-        || ui.ytdlp_updating
+        || (ui.hover_thumb_loading && ui.hover_thumb_norm.is_some())
         || matches!(
             ui.recording_indicator,
             RecordingIndicatorMode::BurstActive { .. }
                 | RecordingIndicatorMode::ClipActive { .. }
+                | RecordingIndicatorMode::ClipSaving
                 | RecordingIndicatorMode::Saved { .. }
         )
-        || (ui.playlist.open
-            && ui.playing
-            && ui.playlist.current_index.is_some()
-            && ui.motion_profile != hybrid_ui::motion::MotionProfile::Reduced)
+        || (ui.playlist.open && ui.playing && ui.playlist.current_index.is_some() && !reduced)
         || ui.playlist.has_row_animations()
-        || (ui.ab_loop != hybrid_ui::state::AbLoopState::Off && ui.playing)
+        || (ui.ab_loop != hybrid_ui::state::AbLoopState::Off && !reduced)
         || (ui.hover_tooltip_elapsed_secs < hybrid_ui::state::HOVER_TOOLTIP_DELAY_SECS
             && ui
                 .hovered_target
@@ -4770,7 +4991,7 @@ pub fn dispatch_accesskit_request(
                     true
                 }
                 HitTarget::SubtitleFontSizeSlider => {
-                    bridge.set_subtitle_font_size(v.round().clamp(12.0, 64.0) as u32);
+                    bridge.set_subtitle_font_size(v.round().clamp(12.0, 96.0) as u32);
                     true
                 }
                 HitTarget::SubtitleBgOpacitySlider => {
@@ -4843,7 +5064,7 @@ pub fn dispatch_accesskit_request(
                 }
                 HitTarget::SubtitleFontSizeSlider => {
                     let next =
-                        (bridge.ui.subtitle_font_size as i32 + dir as i32).clamp(12, 64) as u32;
+                        (bridge.ui.subtitle_font_size as i32 + dir as i32).clamp(12, 96) as u32;
                     bridge.set_subtitle_font_size(next);
                     true
                 }
@@ -5150,6 +5371,9 @@ pub fn run_desktop_app_with_runtime(
         last_window_title: initial_title,
         last_gridmotion_gen: 0,
         last_auto_hide: false,
+        window_focused: true,
+        last_ime_allowed: false,
+        fatal_tdr_notified: false,
         ui_dirty: true,
     };
 
@@ -5381,27 +5605,53 @@ mod tests {
         assert!(has_active_ui_animations(&ui));
         ui.network_loading_visible = false;
 
+        // F-14: hover_thumb_loading only animates when hover_thumb_norm is active.
         ui.hover_thumb_loading = true;
+        assert!(!has_active_ui_animations(&ui));
+        ui.hover_thumb_norm = Some(0.4);
         assert!(has_active_ui_animations(&ui));
         ui.hover_thumb_loading = false;
+        ui.hover_thumb_norm = None;
 
-        ui.recording_shortcut_id = Some("toggle-play".into());
+        // F-14: newly covered animations must keep the frame loop awake.
+        ui.recording_indicator = RecordingIndicatorMode::ClipSaving;
         assert!(has_active_ui_animations(&ui));
+        ui.recording_indicator = RecordingIndicatorMode::Hidden;
+
+        ui.anim.recording_pill_t = 0.5;
+        assert!(has_active_ui_animations(&ui));
+        ui.anim.recording_pill_t = 1.0;
+
+        ui.anim.recording_digit_t = 0.1;
+        assert!(has_active_ui_animations(&ui));
+        ui.anim.recording_digit_t = 0.0;
+
+        ui.anim.welcome_t = 0.5;
+        assert!(has_active_ui_animations(&ui));
+        ui.anim.welcome_t = 1.0;
+
+        ui.ab_loop = hybrid_ui::state::AbLoopState::PointASet(2_000);
+        assert!(has_active_ui_animations(&ui));
+        ui.ab_loop = hybrid_ui::state::AbLoopState::Off;
+
+        // F-14: static-label async flags must not spin 60fps when idle.
+        ui.recording_shortcut_id = Some("toggle-play".into());
+        assert!(!has_active_ui_animations(&ui));
         ui.recording_shortcut_id = None;
 
         ui.youtube_auth_in_flight = true;
-        assert!(has_active_ui_animations(&ui));
+        assert!(!has_active_ui_animations(&ui));
         ui.youtube_auth_in_flight = false;
 
         ui.youtube_import_in_flight = true;
-        assert!(has_active_ui_animations(&ui));
+        assert!(!has_active_ui_animations(&ui));
         ui.youtube_import_in_flight = false;
 
         ui.ytdlp_checking = true;
-        assert!(has_active_ui_animations(&ui));
+        assert!(!has_active_ui_animations(&ui));
         ui.ytdlp_checking = false;
 
         ui.ytdlp_updating = true;
-        assert!(has_active_ui_animations(&ui));
+        assert!(!has_active_ui_animations(&ui));
     }
 }

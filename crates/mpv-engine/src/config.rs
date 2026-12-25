@@ -7,6 +7,22 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36";
 
+/// Returns the configured perf-probe log path when `HYBRID_PERF_PROBE` is set to a
+/// non-empty, non-false value. Shared across `mpv-engine` and `app` so all crates agree.
+pub fn perf_probe_path() -> Option<PathBuf> {
+    let raw = std::env::var_os("HYBRID_PERF_PROBE")?;
+    let trimmed = raw.to_string_lossy().trim().to_string();
+    if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+        return None;
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+/// Returns `true` when `HYBRID_PERF_PROBE` is actively enabled.
+pub fn is_perf_probe_enabled() -> bool {
+    perf_probe_path().is_some()
+}
+
 /// All 28 properties observed on startup (core mpv state + track/cache/stats properties
 /// handled in `media_bridge::handle_mpv_property`).
 pub const OBSERVED_PROPERTIES: [&str; 28] = [
@@ -157,14 +173,10 @@ impl MpvStartupConfig {
         push(&mut opts, "idle", "yes");
         push(&mut opts, "keep-open", "yes");
         push(&mut opts, "msg-level", "all=warn");
-        if std::env::var_os("HYBRID_PERF_PROBE").is_some() {
+        if is_perf_probe_enabled() {
             let mpv_log = std::env::temp_dir().join("hybrid-mpv-perf.log");
             push(&mut opts, "log-file", &mpv_log.to_string_lossy());
-            push(
-                &mut opts,
-                "msg-level",
-                "all=info,vo=v,cplayer=v",
-            );
+            push(&mut opts, "msg-level", "all=info,vo=v,cplayer=v");
             push(&mut opts, "mute", "yes");
         }
         push(&mut opts, "ytdl", "yes");
@@ -296,6 +308,7 @@ impl MpvStartupConfig {
             "--osd-level=0".to_owned(),
             format!("--input-ipc-server={pipe_name}"),
             format!("--hwdec={subprocess_hwdec}"),
+            format!("--hwdec-codecs={}", self.hwdec_codecs),
             if wid_hwnd.is_some() {
                 "--vo=gpu".to_owned()
             } else {
@@ -324,6 +337,13 @@ impl MpvStartupConfig {
             "--no-config".to_owned(),
             "--input-default-bindings=no".to_owned(),
         ];
+        if self.hdr_output {
+            args.push("--target-prim=bt.2020".to_owned());
+            args.push("--target-trc=pq".to_owned());
+            if let Some(peak) = self.hdr_peak_nits.filter(|n| n.is_finite() && *n >= 100.0) {
+                args.push(format!("--target-peak={}", peak.round() as u32));
+            }
+        }
         if let Some(path) = input_conf_path {
             args.push(format!("--input-conf={}", path.to_string_lossy()));
         }
@@ -425,20 +445,24 @@ pub fn resolve_libmpv_path(explicit: Option<&Path>) -> Option<PathBuf> {
                 candidates.push(dir.join("resources").join("mpv").join(name));
                 candidates.push(dir.join("mpv").join(name));
             }
-            // Walk up ancestors (covers `target/{debug,release}/build/<crate>/<hash>/out` in cargo test)
-            let mut cur = dir;
-            for _ in 0..8 {
-                if let Some(parent) = cur.parent() {
-                    for name in names {
-                        candidates.push(parent.join("mpv").join(name));
-                        candidates.push(parent.join("hybrid-player").join("mpv").join(name));
+            // Walk up ancestors only in dev/debug builds (covers `target/debug/build/<crate>/<hash>/out`).
+            #[cfg(debug_assertions)]
+            {
+                let mut cur = dir;
+                for _ in 0..8 {
+                    if let Some(parent) = cur.parent() {
+                        for name in names {
+                            candidates.push(parent.join("mpv").join(name));
+                            candidates.push(parent.join("hybrid-player").join("mpv").join(name));
+                        }
+                        cur = parent;
                     }
-                    cur = parent;
                 }
             }
         }
     }
 
+    #[cfg(debug_assertions)]
     if let Ok(cwd) = std::env::current_dir() {
         for dir in cwd.ancestors().take(4) {
             for name in names {
@@ -467,6 +491,9 @@ pub fn resolve_libmpv_path(explicit: Option<&Path>) -> Option<PathBuf> {
         }
     }
 
+    let disabled_env = std::env::var("HYBRID_DISABLE_PATH_LOOKUP")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let is_packaged_layout = std::env::current_exe()
         .ok()
         .and_then(|p| {
@@ -477,10 +504,10 @@ pub fn resolve_libmpv_path(explicit: Option<&Path>) -> Option<PathBuf> {
         })
         .unwrap_or(false)
         || !cfg!(debug_assertions);
-    let allow_path_lookup = !is_packaged_layout
-        || std::env::var("HYBRID_ALLOW_PATH_LOOKUP")
-            .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let allow_env = std::env::var("HYBRID_ALLOW_PATH_LOOKUP")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let allow_path_lookup = !disabled_env && (allow_env || !is_packaged_layout);
 
     if allow_path_lookup {
         if let Some(path_var) = std::env::var_os("PATH") {

@@ -165,22 +165,24 @@ impl SeekThumbnailer {
         (cache_key, hex)
     }
 
-    /// Local-files-only guard (`mpv-ipc-bridge.js:351-355,1342`).
+    /// Local-files-only guard (`mpv-ipc-bridge.js:351-355,1342`), explicitly blocking UNC/SMB paths.
     pub fn is_valid_local_media(media_path: &str) -> bool {
         if media_path.is_empty() || media_path.contains('\0') {
             return false;
         }
+        if hybrid_core::media_scanner::is_unc_or_network_path(media_path) {
+            return false;
+        }
         let p = Path::new(media_path);
-        let is_drive_or_unc = {
+        let is_drive_or_abs = {
             let bytes = media_path.as_bytes();
             (bytes.len() >= 3
                 && bytes[0].is_ascii_alphabetic()
                 && bytes[1] == b':'
                 && (bytes[2] == b'\\' || bytes[2] == b'/'))
-                || media_path.starts_with("\\\\")
                 || p.is_absolute()
         };
-        is_drive_or_unc && p.is_file()
+        is_drive_or_abs && p.is_file()
     }
 
     /// Clears the loaded media on the preview instance (called on main `stop` / `end-file`).
@@ -341,10 +343,13 @@ impl SeekThumbnailer {
             if client.load_file(media_path).await.is_err() {
                 return None;
             }
-            let _ = wait_for_event(&mut rx, Duration::from_millis(6000), |ev| {
+            let loaded = wait_for_event(&mut rx, Duration::from_millis(6000), |ev| {
                 matches!(ev, MpvEvent::FileLoaded)
             })
             .await;
+            if !loaded {
+                return None;
+            }
             let pause_client = client.clone();
             let _ = tokio::task::spawn_blocking(move || pause_client.pause()).await;
             *inner.loaded_path.lock().await = Some(media_path.to_owned());

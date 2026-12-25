@@ -95,7 +95,7 @@ Using `windows::Win32::UI::Accessibility::IUIAutomation` (`qa/src/uia_runner.rs`
    - `Hybrid Player.exe` (with embedded `assets/icons/icon.ico` and version info), `resources\mpv\libmpv-2.dll`, `d3dcompiler_43.dll`, `yt-dlp.exe`, `resources\ffmpeg\ffmpeg.exe`, `resources\assets\fonts\*`, `resources\assets\icons\*`.
    - Desktop & Start Menu `.lnk` shortcuts and HKCU `Software\Classes\AppUserModelId\com.hybridplayer.app`.
    - File associations for all 10 extensions (`mp4, mkv, webm, avi, mov, mp3, flac, wav, ogg, m4a`).
-3. Launch installed `Hybrid Player.exe`, verify Welcome + DX12 + `libmpv` startup, close cleanly, run `uninstall.exe /S`, and confirm cleanup.
+3. Launch installed `Hybrid Player.exe`, verify Welcome + DX12 + `libmpv` startup, close cleanly, run `"Uninstall Hybrid Player.exe" /S`, and confirm cleanup.
 
 ---
 

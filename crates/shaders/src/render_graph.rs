@@ -104,6 +104,12 @@ impl RenderGraph {
         time_secs: f32,
     ) {
         let (w, h) = self.scene.dimensions();
+        if !matches!(
+            source,
+            SceneSource::Video { .. } | SceneSource::VideoViewport { .. }
+        ) {
+            self.scene.clear_video_cache();
+        }
 
         // Pass 0: When no glass/blur passes consume SceneTex, render directly to target_view
         // (eliminating the extra SceneTex -> fs_copy_present full-screen pass).

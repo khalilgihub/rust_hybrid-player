@@ -362,10 +362,7 @@ unsafe fn load_sym<T: Copy>(lib: &Library, name: &'static str, bytes: &[u8]) -> 
 /// If a caller set `MPV_HRT` only via Win32 `SetEnvironmentVariableW` (e.g. `std::env::set_var`),
 /// UCRT `getenv()` cannot see it; return that value so it gets mirrored into UCRT.
 #[cfg(any(windows, test))]
-fn mpv_hrt_target_value(
-    ucrt_value: Option<&str>,
-    win32_value: Option<&str>,
-) -> Option<CString> {
+fn mpv_hrt_target_value(ucrt_value: Option<&str>, win32_value: Option<&str>) -> Option<CString> {
     if ucrt_value.is_some_and(|v| !v.trim().is_empty()) {
         return None;
     }
@@ -707,13 +704,19 @@ mod tests {
 
         ensure_mpv_hrt_default();
         let ucrt_ptr = unsafe { getenv(c"MPV_HRT".as_ptr()) };
-        assert!(!ucrt_ptr.is_null(), "MPV_HRT must be visible to UCRT getenv");
+        assert!(
+            !ucrt_ptr.is_null(),
+            "MPV_HRT must be visible to UCRT getenv"
+        );
         let ucrt_val = unsafe { CStr::from_ptr(ucrt_ptr) }
             .to_str()
             .expect("MPV_HRT should be valid UTF-8");
         assert!(!ucrt_val.trim().is_empty(), "MPV_HRT must be non-blank");
         if before_ucrt_blank && before_win32_blank {
-            assert_eq!(ucrt_val, "never", "unset/blank MPV_HRT must default to never");
+            assert_eq!(
+                ucrt_val, "never",
+                "unset/blank MPV_HRT must default to never"
+            );
         } else if !before_ucrt_blank {
             assert_eq!(
                 Some(ucrt_val),

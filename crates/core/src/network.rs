@@ -82,35 +82,102 @@ fn is_private_host(host: &str, resolve: &dyn Fn(&str) -> Option<Vec<IpAddr>>) ->
     }
 }
 
-/// Returns whether a supported stream URL points at a local or private address.
-///
-/// Invalid URLs, unsupported schemes, and URLs without a host are not considered private.
-pub fn is_private_network_url(value: &str) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkUrlClassification {
+    NotNetworkOrPublic,
+    Private,
+    Unresolved,
+    NeedsDnsLookup,
+}
+
+fn extract_supported_network_host(value: &str) -> Option<String> {
     let value = value.trim();
     if value.is_empty() || value.encode_utf16().count() > MAX_NETWORK_URL_LENGTH {
-        return false;
+        return None;
     }
 
-    let Ok(parsed) = Url::parse(value) else {
-        return false;
-    };
+    let parsed = Url::parse(value).ok()?;
     if !matches!(
         parsed.scheme(),
         "http" | "https" | "rtsp" | "rtmp" | "rtmps" | "srt"
     ) {
-        return false;
+        return None;
     }
 
-    let Some(host) = parsed.host_str() else {
+    let host = parsed.host_str()?;
+    Some(
+        host.strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host)
+            .trim_end_matches('.')
+            .to_ascii_lowercase(),
+    )
+}
+
+/// Pure lexical classification without performing any blocking DNS lookup.
+pub fn classify_network_url_fast(value: &str) -> NetworkUrlClassification {
+    let Some(host) = extract_supported_network_host(value) else {
+        return NetworkUrlClassification::NotNetworkOrPublic;
+    };
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
+        return NetworkUrlClassification::Private;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return if is_private_ip(ip) {
+            NetworkUrlClassification::Private
+        } else {
+            NetworkUrlClassification::NotNetworkOrPublic
+        };
+    }
+    NetworkUrlClassification::NeedsDnsLookup
+}
+
+/// Classifies a stream URL including blocking DNS resolution (call off the UI thread).
+/// Distinguishes private/local targets from unresolved hosts (e.g. offline DNS failure).
+pub fn classify_network_url_blocking(value: &str) -> NetworkUrlClassification {
+    let fast = classify_network_url_fast(value);
+    if fast != NetworkUrlClassification::NeedsDnsLookup {
+        return fast;
+    }
+    let Some(host) = extract_supported_network_host(value) else {
+        return NetworkUrlClassification::NotNetworkOrPublic;
+    };
+    classify_host_with_resolver(&host, &resolve_host_addresses)
+}
+
+fn classify_host_with_resolver(
+    host: &str,
+    resolve: &dyn Fn(&str) -> Option<Vec<IpAddr>>,
+) -> NetworkUrlClassification {
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
+        return NetworkUrlClassification::Private;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return if is_private_ip(ip) {
+            NetworkUrlClassification::Private
+        } else {
+            NetworkUrlClassification::NotNetworkOrPublic
+        };
+    }
+    match resolve(host) {
+        Some(addresses) if !addresses.is_empty() => {
+            if addresses.iter().any(|ip| is_private_ip(*ip)) {
+                NetworkUrlClassification::Private
+            } else {
+                NetworkUrlClassification::NotNetworkOrPublic
+            }
+        }
+        _ => NetworkUrlClassification::Unresolved,
+    }
+}
+
+/// Returns whether a supported stream URL points at a local or private address.
+///
+/// Invalid URLs, unsupported schemes, and URLs without a host are not considered private.
+pub fn is_private_network_url(value: &str) -> bool {
+    let Some(host) = extract_supported_network_host(value) else {
         return false;
     };
-    let host = host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(host)
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-
     is_private_host(&host, &resolve_host_addresses)
 }
 

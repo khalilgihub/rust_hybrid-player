@@ -1562,3 +1562,126 @@ fn playlist_items_range_handles_usize_max_without_overflow() {
     assert!(start >= 1);
     assert!(end >= start);
 }
+
+#[test]
+fn audit_media_services_fixes_regression_suite() {
+    // F-17: build_netscape_cookie_file strips CR/LF/TAB injection & drops injected domain/name
+    let netscape = build_netscape_cookie_file(&[
+        NetscapeCookie {
+            name: "BAD\nNAME".into(),
+            value: "v".into(),
+            domain: ".youtube.com".into(),
+            host_only: false,
+            path: "/".into(),
+            secure: true,
+            session: true,
+            expiration_date: None,
+        },
+        NetscapeCookie {
+            name: "GOOD".into(),
+            value: "abc\r\n.evil.com\tTRUE\t/\tTRUE\t0\tX\tY".into(),
+            domain: ".youtube.com".into(),
+            host_only: false,
+            path: "/\tbad".into(),
+            secure: true,
+            session: true,
+            expiration_date: None,
+        },
+    ]);
+    assert!(!netscape.contains("BAD"));
+    assert!(!netscape.contains(".evil.com\tTRUE"));
+    let data_lines: Vec<&str> = netscape
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    assert_eq!(data_lines.len(), 1);
+    assert_eq!(data_lines[0].split('\t').count(), 7);
+
+    // F-17: sign_out_youtube_in_dir also removes Cookies-wal and Cookies-shm
+    let user_data = TempDirGuard::new("hybrid-signout-wal");
+    let net_dir = get_youtube_dedicated_profile_dir(user_data.path())
+        .join("Default")
+        .join("Network");
+    fs::create_dir_all(&net_dir).unwrap();
+    let wal = net_dir.join("Cookies-wal");
+    let shm = net_dir.join("Cookies-shm");
+    fs::write(&wal, b"wal").unwrap();
+    fs::write(&shm, b"shm").unwrap();
+    let _ = sign_out_youtube_in_dir(user_data.path()).unwrap();
+    assert!(!wal.exists());
+    assert!(!shm.exists());
+
+    // F-22: release tag validation rejects path traversal and query injection
+    assert!(hybrid_media_services::ytdlp_updater::is_valid_release_tag(
+        "2026.03.17"
+    ));
+    assert!(!hybrid_media_services::ytdlp_updater::is_valid_release_tag(
+        "../evil"
+    ));
+    assert!(!hybrid_media_services::ytdlp_updater::is_valid_release_tag(
+        "2026.01.01?foo=bar"
+    ));
+    assert!(!hybrid_media_services::ytdlp_updater::is_valid_release_tag(
+        ""
+    ));
+
+    // F-42: playlist manifest extensions rejected by resolve_existing_local_file
+    let clip_dir = TempDirGuard::new("hybrid-clip-manifest");
+    for ext in ["m3u", "m3u8", "pls", "mpd"] {
+        let p = clip_dir.path().join(format!("list.{ext}"));
+        fs::write(&p, b"#EXTM3U\n").unwrap();
+        assert!(
+            resolve_existing_local_file(&p.to_string_lossy()).is_none(),
+            "playlist manifest .{ext} must be rejected for clip export"
+        );
+    }
+
+    // F-42: YoutubeInfoCache enforces bounded capacity
+    let cache = YoutubeInfoCache::default();
+    let now = Instant::now();
+    for i in 0..300 {
+        cache.insert_at(
+            format!("vid{i:04}"),
+            hybrid_media_services::ytdlp::YoutubeVideoInfo {
+                video_id: Some(format!("vid{i:04}")),
+                heights: vec![720],
+                title: None,
+                uploader: None,
+                duration: None,
+                is_live: false,
+                live_status: None,
+                thumbnail: None,
+                webpage_url: String::new(),
+                error: None,
+                code: None,
+            },
+            now + Duration::from_millis(i as u64),
+        );
+    }
+    assert!(cache
+        .get_at("vid0000", now + Duration::from_millis(300))
+        .is_none());
+    assert!(cache
+        .get_at("vid0299", now + Duration::from_millis(300))
+        .is_some());
+
+    // F-02: build_deno_pot_args scopes net/read, allows env enumeration for express/debug,
+    // includes BotGuard google.com hosts, and never uses -A/--allow-all/--allow-write/--allow-run.
+    let pot_script =
+        Path::new(r"C:\Program Files\Hybrid Player\resources\bgutil-pot\server\build\main.js");
+    let deno_args = hybrid_media_services::pot_provider::build_deno_pot_args(pot_script, 4416);
+    assert!(deno_args.iter().any(|a| a == "--no-prompt"));
+    assert!(deno_args.iter().any(|a| a == "--allow-env"));
+    assert!(deno_args.iter().any(|a| a.starts_with("--allow-net=")
+        && a.contains("127.0.0.1:4416")
+        && a.contains("www.google.com")
+        && a.contains("jnn-pa.googleapis.com")));
+    assert!(deno_args
+        .iter()
+        .any(|a| a == r"--allow-read=C:\Program Files\Hybrid Player\resources\bgutil-pot\server"));
+    assert!(!deno_args.iter().any(|a| a == "-A"
+        || a == "--allow-all"
+        || a.starts_with("--allow-write")
+        || a.starts_with("--allow-run")
+        || a.starts_with("--allow-ffi")));
+}

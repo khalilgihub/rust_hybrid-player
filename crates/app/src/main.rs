@@ -65,11 +65,13 @@ fn main() {
     lifecycle("[start] hybrid-app launched");
     // Capture panics + full stack backtrace to a bounded, timestamped file as well as stderr.
     std::panic::set_hook(Box::new(|info| {
+        attach_parent_console_for_cli();
         let bt = std::backtrace::Backtrace::force_capture();
         let msg = format!("[hybrid-app panic] {info}\n{bt}");
         let path = std::env::temp_dir().join("hybrid-app-panic.log");
         append_bounded_log(&path, &msg);
         eprintln!("{}", msg.trim_end());
+        let _ = std::io::stderr().flush();
     }));
 
     let args = match AppCliArgs::parse_env() {
@@ -142,8 +144,10 @@ fn main() {
             return;
         }
         Err(err) => {
+            attach_parent_console_for_cli();
             lifecycle(&format!("[exit] single-instance error: {err}"));
             eprintln!("single-instance error: {err}");
+            let _ = std::io::stderr().flush();
             std::process::exit(1);
         }
     };
@@ -152,8 +156,10 @@ fn main() {
     if let Err(err) =
         run_desktop_app_with_runtime(args, single, user_data_dir, Arc::clone(&tokio_rt))
     {
+        attach_parent_console_for_cli();
         lifecycle(&format!("[exit] runtime error: {err}"));
         eprintln!("hybrid-app runtime error: {err}");
+        let _ = std::io::stderr().flush();
         shutdown_temp_cleanup();
         std::process::exit(1);
     }

@@ -408,7 +408,11 @@ fn tracks_sync_clamping_style_and_subs_dubs() {
     assert!((normalize_subtitle_sync_sec(250.0, true) - 0.25).abs() < 1e-6);
     assert!((normalize_subtitle_sync_sec(900.0, false) - 600.0).abs() < 1e-6);
 
-    assert_eq!(color_with_alpha("#000000", 0.6), "#00000099");
+    assert_eq!(color_with_alpha("#000000", 0.6), "#99000000");
+    assert_eq!(color_with_alpha("#112233", 0.5), "#80112233");
+    assert_eq!(color_with_alpha("#ffffff", 0.0), "#00ffffff");
+    assert_eq!(color_with_alpha("#abcdef", 1.0), "#ffabcdef");
+    assert_eq!(color_with_alpha("#000000", f64::NAN), "#99000000");
     let mut style = SubtitleStyle::default();
     assert!(!style.has_custom_style());
     style.font_size = 40;
@@ -1171,4 +1175,112 @@ fn playlist_filter_title_only_and_shuffle_repeat_edges() {
         one.play_next(false),
         NavigationAction::PlayIndex(_)
     ));
+}
+
+#[test]
+fn audit_core_fixes_regression_suite() {
+    // F-32: bare modifier names must be rejected by normalize_combo
+    for bad in [
+        "Ctrl",
+        "Shift",
+        "Alt",
+        "Meta",
+        "Control",
+        "Ctrl+Shift",
+        "Alt+Meta",
+    ] {
+        assert_eq!(
+            normalize_combo(bad),
+            "",
+            "bare modifier should be rejected: {bad}"
+        );
+    }
+    assert_eq!(normalize_combo("Ctrl+KeyK"), "Ctrl+KeyK");
+
+    // F-51: js_string_to_number via sanitize_preference rejects "+inf" / "-inf" / "+NaN"
+    let mut prefs = hybrid_core::db::Preferences::default();
+    assert!(prefs.set("subFontSize", &serde_json::json!("+inf")));
+    assert_eq!(prefs.sub_font_size, 28.0);
+    assert!(prefs.set("subFontSize", &serde_json::json!("-inf")));
+    assert_eq!(prefs.sub_font_size, 28.0);
+    assert!(prefs.set("subFontSize", &serde_json::json!("+NaN")));
+    assert_eq!(prefs.sub_font_size, 28.0);
+
+    // F-13: playlistWidthPx preference persists and clamps
+    assert!(prefs.set("playlistWidthPx", &serde_json::json!(420.0)));
+    assert_eq!(prefs.playlist_width_px, Some(420.0));
+    assert!(prefs.set("playlistWidthPx", &serde_json::json!(9999.0)));
+    assert_eq!(prefs.playlist_width_px, Some(640.0));
+    assert!(!prefs.set("playlistWidthPx", &serde_json::json!("not-a-number")));
+
+    // F-28: Unicode search, shuffle RepeatAll never immediately repeats current, shuffle play_previous uses history, remove preserves current in played_shuffle_indices
+    let mut pl = PlaylistState::new();
+    pl.add_paths([
+        ("C:/vids/Café.mp4".to_string(), false),
+        ("C:/vids/Über.mp4".to_string(), false),
+        ("C:/vids/Alpha.mp4".to_string(), false),
+    ]);
+    pl.search_query = "über".to_string();
+    assert_eq!(pl.filtered_indices(), vec![1]);
+    pl.search_query.clear();
+
+    pl.set_current_index(0);
+    pl.set_shuffle(true);
+    pl.repeat = RepeatMode::All;
+    let mut prev = 0usize;
+    for _ in 0..20 {
+        let NavigationAction::PlayIndex(next) = pl.play_next(false) else {
+            panic!("expected PlayIndex in RepeatAll shuffle");
+        };
+        assert_ne!(
+            next, prev,
+            "RepeatAll shuffle should not immediately repeat current_index"
+        );
+        prev = next;
+    }
+    let before_prev = pl.current_index as usize;
+    let NavigationAction::PlayIndex(went_back) = pl.play_previous(0.5) else {
+        panic!("expected PlayIndex from shuffle history");
+    };
+    assert_ne!(went_back, before_prev);
+
+    // remove keeps current_index marked as played in shuffle mode
+    let mut pl2 = PlaylistState::new();
+    pl2.add_paths([
+        ("C:/vids/0.mp4".to_string(), false),
+        ("C:/vids/1.mp4".to_string(), false),
+        ("C:/vids/2.mp4".to_string(), false),
+    ]);
+    pl2.set_current_index(1);
+    pl2.set_shuffle(true);
+    pl2.remove(0); // current_index shifts from 1 -> 0
+    assert_eq!(pl2.current_index, 0);
+    assert_eq!(pl2.play_next(false), NavigationAction::PlayIndex(1));
+
+    // F-50: rtmps:// and srt:// treated as stream URLs in resolve_screenshot_subfolder
+    let rtmps_sub = hybrid_core::media_scanner::resolve_screenshot_subfolder(
+        "rtmps://live.example.com/app/key",
+        "My Stream",
+    );
+    assert_eq!(rtmps_sub, PathBuf::from("YouTube").join("My Stream"));
+    let srt_sub = hybrid_core::media_scanner::resolve_screenshot_subfolder(
+        "srt://ingest.example.com:9000",
+        "",
+    );
+    assert_eq!(srt_sub, PathBuf::from("Streams"));
+
+    // F-15: fast classification avoids DNS for hostnames and flags literal private IPs
+    use hybrid_core::network::{classify_network_url_fast, NetworkUrlClassification};
+    assert_eq!(
+        classify_network_url_fast("http://127.0.0.1/test"),
+        NetworkUrlClassification::Private
+    );
+    assert_eq!(
+        classify_network_url_fast("https://8.8.8.8/test"),
+        NetworkUrlClassification::NotNetworkOrPublic
+    );
+    assert_eq!(
+        classify_network_url_fast("https://www.youtube.com/watch?v=abc"),
+        NetworkUrlClassification::NeedsDnsLookup
+    );
 }

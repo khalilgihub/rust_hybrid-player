@@ -132,9 +132,9 @@ fn ui_linear_to_pq_ch(l_in: f32) -> f32 {
     return pow((c1 + c2 * lp) / (1.0 + c3 * lp), m2);
 }
 
-fn ui_encode_output(srgb: vec3<f32>, mode: f32, sdr_white_nits: f32) -> vec3<f32> {
+fn ui_encode_output(srgb: vec3<f32>, alpha: f32, mode: f32, sdr_white_nits: f32) -> vec4<f32> {
     if (mode < 0.5) {
-        return srgb;
+        return vec4<f32>(srgb, alpha);
     }
     let lin709 = vec3<f32>(
         ui_srgb_to_linear_ch(max(srgb.r, 0.0)),
@@ -143,17 +143,29 @@ fn ui_encode_output(srgb: vec3<f32>, mode: f32, sdr_white_nits: f32) -> vec3<f32
     );
     if (mode < 1.5) {
         let scale = max(sdr_white_nits, 80.0) / 80.0;
-        return lin709 * scale;
+        return vec4<f32>(lin709 * scale, alpha);
     }
     let r2020 = 0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b;
     let g2020 = 0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b;
     let b2020 = 0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b;
     let scale = max(sdr_white_nits, 80.0) / 10000.0;
-    return vec3<f32>(
+    let pq_rgb = vec3<f32>(
         ui_linear_to_pq_ch(r2020 * scale),
         ui_linear_to_pq_ch(g2020 * scale),
         ui_linear_to_pq_ch(b2020 * scale)
     );
+    // Compensate PQ non-linearity for translucent hardware alpha blending so light text/icons
+    // over dark backgrounds and dark scrims over bright HDR/SDR content stay perceptually linear.
+    let a = clamp(alpha, 0.0, 1.0);
+    var out_a = a;
+    if (a > 0.001 && a < 0.999) {
+        let pq_white = max(ui_linear_to_pq_ch(scale), 0.0001);
+        let alpha_light = ui_linear_to_pq_ch(a * scale) / pq_white;
+        let alpha_dark = 1.0 - ui_linear_to_pq_ch((1.0 - a) * scale) / pq_white;
+        let luma = clamp(dot(lin709, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+        out_a = clamp(mix(alpha_dark, alpha_light, luma), 0.0, 1.0);
+    }
+    return vec4<f32>(pq_rgb, out_a);
 }
 
 @fragment
@@ -239,8 +251,5 @@ fn fs_ui_quad(in: UiQuadVertexOut) -> @location(0) vec4<f32> {
     if (out_col.a <= 0.001) {
         discard;
     }
-    return vec4<f32>(
-        ui_encode_output(out_col.rgb, u_ui.viewport.z, u_ui.viewport.w),
-        out_col.a
-    );
+    return ui_encode_output(out_col.rgb, out_col.a, u_ui.viewport.z, u_ui.viewport.w);
 }

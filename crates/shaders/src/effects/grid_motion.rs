@@ -1,24 +1,23 @@
+use std::io::Cursor;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
 use cosmic_text::{
     Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent, Weight, Wrap,
 };
 use image::imageops::FilterType;
-use image::RgbaImage;
-use tokio::sync::mpsc;
+use image::{ImageReader, Limits, RgbaImage};
+use tokio::io::AsyncReadExt;
+use tokio::sync::{mpsc, Semaphore};
 use wgpu::util::DeviceExt;
 
 use crate::error::ShaderError;
 use crate::types::{parse_hex_rgb, EffectInstanceConfig, EffectLifecycle, GridMotionConfig};
 
-pub const SORA_REGULAR_TTF: &[u8] =
-    include_bytes!("../../../../assets/fonts/Sora-Regular.ttf");
-pub const SORA_SEMIBOLD_TTF: &[u8] =
-    include_bytes!("../../../../assets/fonts/Sora-SemiBold.ttf");
-pub const SORA_BOLD_TTF: &[u8] =
-    include_bytes!("../../../../assets/fonts/Sora-Bold.ttf");
+pub const SORA_REGULAR_TTF: &[u8] = include_bytes!("../../../../assets/fonts/Sora-Regular.ttf");
+pub const SORA_SEMIBOLD_TTF: &[u8] = include_bytes!("../../../../assets/fonts/Sora-SemiBold.ttf");
+pub const SORA_BOLD_TTF: &[u8] = include_bytes!("../../../../assets/fonts/Sora-Bold.ttf");
 pub const IBM_PLEX_SANS_REGULAR_TTF: &[u8] =
     include_bytes!("../../../../assets/fonts/IBMPlexSans-Regular.ttf");
 pub const IBM_PLEX_SANS_MEDIUM_TTF: &[u8] =
@@ -28,6 +27,14 @@ pub const IBM_PLEX_SANS_SEMIBOLD_TTF: &[u8] =
 
 /// Maximum longest edge when decoding custom GridMotion images (`settings.js:90`).
 pub const MAX_IMAGE_DIM: u32 = 1440;
+/// Maximum raw compressed file size permitted for a single GridMotion image (32 MiB).
+pub const MAX_IMAGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum source pixel dimension permitted before resizing (blocks decompression bombs).
+pub const MAX_SOURCE_IMAGE_DIM: u32 = 8192;
+/// Maximum decoded pixel allocation permitted per image (128 MiB).
+pub const MAX_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum concurrent image decode tasks to bound transient memory spikes.
+const MAX_CONCURRENT_IMAGE_DECODES: usize = 4;
 
 /// All 28 card labels from `gridMotion.js:61-66`.
 pub const CARD_TEXTS: [&str; 28] = [
@@ -106,10 +113,27 @@ pub fn default_gradients_rgb() -> Vec<([f32; 3], [f32; 3])> {
         .collect()
 }
 
-/// Decodes raw image bytes and downscales so `max(width, height) <= max_dim` (`1440px`).
+/// Decodes raw image bytes with strict size/dimension limits and downscales so
+/// `max(width, height) <= max_dim` (`1440px`).
 pub fn decode_and_resize_image(bytes: &[u8], max_dim: u32) -> Result<RgbaImage, ShaderError> {
-    let img =
-        image::load_from_memory(bytes).map_err(|e| ShaderError::ImageDecode(e.to_string()))?;
+    if bytes.len() as u64 > MAX_IMAGE_FILE_BYTES {
+        return Err(ShaderError::ImageDecode(format!(
+            "image exceeds maximum byte limit ({} > {} bytes)",
+            bytes.len(),
+            MAX_IMAGE_FILE_BYTES
+        )));
+    }
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| ShaderError::ImageDecode(e.to_string()))?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_SOURCE_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_SOURCE_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    reader.limits(limits);
+    let img = reader
+        .decode()
+        .map_err(|e| ShaderError::ImageDecode(e.to_string()))?;
     let w = img.width();
     let h = img.height();
     let cap = max_dim.max(1);
@@ -121,14 +145,37 @@ pub fn decode_and_resize_image(bytes: &[u8], max_dim: u32) -> Result<RgbaImage, 
     Ok(resized.to_rgba8())
 }
 
-/// Decodes and resizes an image file on a blocking Tokio worker thread.
+/// Decodes and resizes an image file on a blocking Tokio worker thread with bounded byte reads.
 pub async fn decode_image_file_async(
     path: PathBuf,
     max_dim: u32,
 ) -> Result<RgbaImage, ShaderError> {
-    let bytes = tokio::fs::read(&path)
+    if let Ok(meta) = tokio::fs::metadata(&path).await {
+        if meta.len() > MAX_IMAGE_FILE_BYTES {
+            return Err(ShaderError::ImageDecode(format!(
+                "{}: file size {} exceeds {} byte limit",
+                path.display(),
+                meta.len(),
+                MAX_IMAGE_FILE_BYTES
+            )));
+        }
+    }
+    let file = tokio::fs::File::open(&path)
         .await
         .map_err(|e| ShaderError::ImageDecode(format!("{}: {e}", path.display())))?;
+    let mut bytes = Vec::new();
+    let mut limited = file.take(MAX_IMAGE_FILE_BYTES + 1);
+    limited
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|e| ShaderError::ImageDecode(format!("{}: {e}", path.display())))?;
+    if bytes.len() as u64 > MAX_IMAGE_FILE_BYTES {
+        return Err(ShaderError::ImageDecode(format!(
+            "{}: exceeds {} byte limit",
+            path.display(),
+            MAX_IMAGE_FILE_BYTES
+        )));
+    }
     tokio::task::spawn_blocking(move || decode_and_resize_image(&bytes, max_dim))
         .await
         .map_err(|e| ShaderError::ImageDecode(e.to_string()))?
@@ -629,7 +676,7 @@ impl GridMotionEffect {
         self.photo_aspects.clear();
     }
 
-    /// Spawns async Tokio tasks to decode & resize up to 16 image files (`max_dim = 1440px`) into the atlas.
+    /// Spawns async Tokio tasks (bounded concurrency) to decode & resize up to 16 image files (`max_dim = 1440px`) into the atlas.
     pub fn load_images_async(&mut self, paths: Vec<PathBuf>) {
         self.load_generation = self.load_generation.wrapping_add(1);
         let gen = self.load_generation;
@@ -638,18 +685,31 @@ impl GridMotionEffect {
         let count = paths.len().min(MAX_CUSTOM_PICTURES);
         self.photo_uvs.resize(count, None);
         self.photo_aspects.resize(count, None);
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_IMAGE_DECODES));
 
         for (slot_index, path) in paths.into_iter().take(MAX_CUSTOM_PICTURES).enumerate() {
             let tx = self.upload_tx.clone();
+            let sem = Arc::clone(&sem);
             let fut = async move {
-                if let Ok(image) = decode_image_file_async(path, MAX_IMAGE_DIM).await {
-                    let aspect = (image.width().max(1) as f32) / (image.height().max(1) as f32);
-                    let _ = tx.send(DecodedAtlasImage {
-                        slot_index,
-                        aspect,
-                        image,
-                        load_generation: gen,
-                    });
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return;
+                };
+                match decode_image_file_async(path.clone(), MAX_IMAGE_DIM).await {
+                    Ok(image) => {
+                        let aspect = (image.width().max(1) as f32) / (image.height().max(1) as f32);
+                        let _ = tx.send(DecodedAtlasImage {
+                            slot_index,
+                            aspect,
+                            image,
+                            load_generation: gen,
+                        });
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[grid-motion] failed to decode image {}: {err}",
+                            path.display()
+                        );
+                    }
                 }
             };
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -667,7 +727,7 @@ impl GridMotionEffect {
         }
     }
 
-    /// Spawns async Tokio tasks to decode & resize up to 16 image sources (file paths or `data:image/...;base64,...` URLs).
+    /// Spawns async Tokio tasks (bounded concurrency) to decode & resize up to 16 image sources (file paths or `data:image/...;base64,...` URLs).
     pub fn load_image_sources_async(&mut self, sources: Vec<String>) {
         self.load_generation = self.load_generation.wrapping_add(1);
         let gen = self.load_generation;
@@ -676,25 +736,50 @@ impl GridMotionEffect {
         let count = sources.len().min(MAX_CUSTOM_PICTURES);
         self.photo_uvs.resize(count, None);
         self.photo_aspects.resize(count, None);
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_IMAGE_DECODES));
 
         for (slot_index, src) in sources.into_iter().take(MAX_CUSTOM_PICTURES).enumerate() {
             let tx = self.upload_tx.clone();
+            let sem = Arc::clone(&sem);
             let fut = async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return;
+                };
                 let decoded = if src.starts_with("data:") {
                     if let Some(bytes) = decode_data_url_bytes(&src) {
-                        tokio::task::spawn_blocking(move || {
+                        match tokio::task::spawn_blocking(move || {
                             decode_and_resize_image(&bytes, MAX_IMAGE_DIM)
                         })
                         .await
-                        .ok()
-                        .and_then(Result::ok)
+                        {
+                            Ok(Ok(img)) => Some(img),
+                            Ok(Err(err)) => {
+                                eprintln!(
+                                    "[grid-motion] failed to decode data-url image slot {slot_index}: {err}"
+                                );
+                                None
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "[grid-motion] data-url decode task failed for slot {slot_index}: {err}"
+                                );
+                                None
+                            }
+                        }
                     } else {
+                        eprintln!(
+                            "[grid-motion] invalid data-url image payload for slot {slot_index}"
+                        );
                         None
                     }
                 } else {
-                    decode_image_file_async(PathBuf::from(src), MAX_IMAGE_DIM)
-                        .await
-                        .ok()
+                    match decode_image_file_async(PathBuf::from(&src), MAX_IMAGE_DIM).await {
+                        Ok(img) => Some(img),
+                        Err(err) => {
+                            eprintln!("[grid-motion] failed to decode image {src}: {err}");
+                            None
+                        }
+                    }
                 };
                 if let Some(image) = decoded {
                     let aspect = (image.width().max(1) as f32) / (image.height().max(1) as f32);

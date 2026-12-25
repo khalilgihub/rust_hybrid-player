@@ -7,16 +7,16 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::core::BOOL;
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, ReleaseDC, SRCCOPY, SelectObject,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
 };
-use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PW_CLIENTONLY, PrintWindow};
+use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS, PW_CLIENTONLY};
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
@@ -24,18 +24,18 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-    MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
     MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
-    MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT,
+    MOUSEEVENTF_XUP, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClientRect, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, GWL_EXSTYLE, GWL_STYLE, IsWindow, IsWindowVisible,
-    PW_RENDERFULLCONTENT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SetForegroundWindow, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, SetForegroundWindow, GWL_EXSTYLE,
+    GWL_STYLE, PW_RENDERFULLCONTENT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
 };
 
 use crate::pixel_diff::RgbaImageBuffer;
@@ -123,9 +123,12 @@ impl LaunchedApp {
         }
         cmd.env("NODE_ENV", "test");
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| QaError::Process(format!("failed to spawn {}: {e}", cfg.binary_path.display())))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            QaError::Process(format!(
+                "failed to spawn {}: {e}",
+                cfg.binary_path.display()
+            ))
+        })?;
         let pid = child.id();
 
         let deadline = Instant::now() + cfg.window_wait_timeout;
@@ -322,9 +325,7 @@ pub fn run_headless_snapshot_cli(
     if let Some(h) = stdout_drain {
         let _ = h.join();
     }
-    let stderr_text = stderr_drain
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let stderr_text = stderr_drain.and_then(|h| h.join().ok()).unwrap_or_default();
 
     res.map_err(|e| {
         let trimmed = stderr_text.trim();
@@ -396,7 +397,9 @@ impl WindowInspection {
 
 pub fn inspect_window_state(hwnd: HWND) -> Result<WindowInspection> {
     if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
-        return Err(QaError::Win32("invalid HWND passed to inspect_window_state".to_owned()));
+        return Err(QaError::Win32(
+            "invalid HWND passed to inspect_window_state".to_owned(),
+        ));
     }
 
     let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
@@ -424,7 +427,11 @@ pub fn inspect_window_state(hwnd: HWND) -> Result<WindowInspection> {
                 std::mem::size_of::<i32>() as u32,
             )
         };
-        if hr.is_ok() { Some(val) } else { None }
+        if hr.is_ok() {
+            Some(val)
+        } else {
+            None
+        }
     };
     let get_dwm_u32 = |attr: u32| -> Option<u32> {
         let mut val = 0u32;
@@ -436,7 +443,11 @@ pub fn inspect_window_state(hwnd: HWND) -> Result<WindowInspection> {
                 std::mem::size_of::<u32>() as u32,
             )
         };
-        if hr.is_ok() { Some(val) } else { None }
+        if hr.is_ok() {
+            Some(val)
+        } else {
+            None
+        }
     };
 
     Ok(WindowInspection {
@@ -459,7 +470,9 @@ pub fn inspect_window_state(hwnd: HWND) -> Result<WindowInspection> {
 /// with a `BitBlt` fallback and returns an RGBA `RgbaImageBuffer`.
 pub fn capture_window_rgba(hwnd: HWND) -> Result<RgbaImageBuffer> {
     if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
-        return Err(QaError::Win32("invalid HWND passed to capture_window_rgba".to_owned()));
+        return Err(QaError::Win32(
+            "invalid HWND passed to capture_window_rgba".to_owned(),
+        ));
     }
     let mut client = RECT::default();
     unsafe {
@@ -499,7 +512,14 @@ pub fn capture_window_rgba(hwnd: HWND) -> Result<RgbaImageBuffer> {
         };
 
         let mut bits_ptr: *mut c_void = std::ptr::null_mut();
-        let hbm = match CreateDIBSection(Some(screen_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) {
+        let hbm = match CreateDIBSection(
+            Some(screen_dc),
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits_ptr,
+            None,
+            0,
+        ) {
             Ok(b) => b,
             Err(e) => {
                 let _ = DeleteDC(mem_dc);
@@ -515,7 +535,10 @@ pub fn capture_window_rgba(hwnd: HWND) -> Result<RgbaImageBuffer> {
         let mut ok = PrintWindow(hwnd, mem_dc, flags).as_bool();
         if ok && !bits_ptr.is_null() {
             let bgra = std::slice::from_raw_parts(bits_ptr as *const u8, byte_len);
-            if !bgra.chunks_exact(4).any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0) {
+            if !bgra
+                .chunks_exact(4)
+                .any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
+            {
                 ok = PrintWindow(hwnd, mem_dc, PW_CLIENTONLY).as_bool();
             }
         }
@@ -664,7 +687,13 @@ impl UiaSession {
                 .ControlViewWalker()
                 .map_err(|e| QaError::Win32(format!("ControlViewWalker failed: {e}")))?
         };
-        Ok(Self::search_id_recursive(&walker, root, automation_id, 0, max_depth))
+        Ok(Self::search_id_recursive(
+            &walker,
+            root,
+            automation_id,
+            0,
+            max_depth,
+        ))
     }
 
     fn search_id_recursive(

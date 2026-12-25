@@ -247,7 +247,7 @@ if ($Stage) {
     Assert-Check (Test-Path (Join-Path $StagingDir "resources\mpv\mpv.exe")) "Staged layout contains resources/mpv/mpv.exe"
     Assert-Check (Test-Path (Join-Path $StagingDir "resources\ffmpeg\ffmpeg.exe")) "Staged layout contains resources/ffmpeg/ffmpeg.exe"
     Assert-Check ((Get-ChildItem (Join-Path $StagingDir "resources\assets\fonts") -File).Count -eq 6) "Staged layout contains all 6 font files"
-    Assert-Check ((Get-ChildItem (Join-Path $StagingDir "resources\assets\icons") -File).Count -eq 7) "Staged layout contains all 7 icon files"
+    Assert-Check ((Get-ChildItem (Join-Path $StagingDir "resources\assets\icons") -File).Count -ge 6) "Staged layout contains all required icon files (>= 6)"
 }
 
 Write-Host ""

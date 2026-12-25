@@ -538,12 +538,34 @@ impl YoutubeInfoCache {
         self.insert_at(video_id, info, Instant::now());
     }
 
+    const MAX_ENTRIES: usize = 256;
+
     pub fn insert_at(&self, video_id: impl Into<String>, info: YoutubeVideoInfo, now: Instant) {
         let key = video_id.into();
         if key.is_empty() {
             return;
         }
         if let Ok(mut guard) = self.entries.lock() {
+            // Prune expired entries first, then enforce bounded capacity by evicting oldest.
+            guard.retain(|_, entry| {
+                let ttl = if entry.info.error.is_some() {
+                    self.error_ttl
+                } else {
+                    self.ttl
+                };
+                now.duration_since(entry.fetched_at) <= ttl
+            });
+            while guard.len() >= Self::MAX_ENTRIES && !guard.contains_key(&key) {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.fetched_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                } else {
+                    break;
+                }
+            }
             guard.insert(
                 key,
                 CachedInfoEntry {
@@ -776,12 +798,16 @@ pub async fn run_ytdlp_json(
             }
             let _ = child.kill().await;
             let _ = child.wait().await;
+            stdout_task.abort();
+            stderr_task.abort();
             Err(YtDlpError::Timeout(timeout_ms))
         }
         Ok(Err(e)) => {
             if let Some(ref j) = job {
                 j.terminate_tree();
             }
+            stdout_task.abort();
+            stderr_task.abort();
             Err(YtDlpError::CommandFailed(e.to_string()))
         }
         Ok(Ok(status)) => {

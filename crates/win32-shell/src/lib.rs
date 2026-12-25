@@ -19,7 +19,7 @@ pub use companion_auth::{
 pub use dwm::{
     apply_dwm_attributes, apply_native_dwm_window_styles, apply_null_brush,
     extract_hwnd_from_winit, hwnd_from_raw, hwnd_to_raw, schedule_native_dwm_window_styles,
-    style_child_surfaces, DwmScheduleGuard, ThemeMode, CHILD_WINDOW_STYLE_MASK,
+    set_window_cloaked, style_child_surfaces, DwmScheduleGuard, ThemeMode, CHILD_WINDOW_STYLE_MASK,
     DWMNCRP_ENABLED_VAL, DWMSBT_NONE_VAL, DWMWA_BORDER_COLOR_ID, DWMWA_CAPTION_COLOR_ID,
     DWMWA_COLOR_NONE_VAL, DWMWA_NCRENDERING_POLICY_ID, DWMWA_SYSTEMBACKDROP_TYPE_ID,
     DWMWA_TEXT_COLOR_ID, DWMWA_TRANSITIONS_ENABLED_VAL, DWMWA_TRANSITIONS_FORCEDISABLED_ID,

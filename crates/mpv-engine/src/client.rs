@@ -678,9 +678,9 @@ impl MpvClient {
             for prop in OBSERVED_PROPERTIES {
                 client.observe_property(prop)?;
             }
-            // Extra telemetry properties for Stats for Nerds (`player.js:2092`).
+            // Extra telemetry property for Stats for Nerds (`player.js:2092`).
+            // (`hwdec-current` is already in `OBSERVED_PROPERTIES`.)
             client.observe_property("video-codec")?;
-            client.observe_property("hwdec-current")?;
         }
 
         // Trigger initial drain in case startup queued events before callback registration.
@@ -828,7 +828,6 @@ impl MpvClient {
             let _ = client.observe_property(prop);
         }
         let _ = client.observe_property("video-codec");
-        let _ = client.observe_property("hwdec-current");
 
         Ok(client)
     }
@@ -839,6 +838,7 @@ impl MpvClient {
         let raw_handle = HANDLE(reader.as_raw_handle() as *mut c_void);
         let mut sent_shutdown = false;
 
+        let mut idle_sleep_ms = 2u64;
         while !inner.stopping.load(Ordering::Acquire) {
             let mut avail = 0u32;
             let peek_ok =
@@ -847,9 +847,11 @@ impl MpvClient {
                 break;
             }
             if avail == 0 {
-                thread::sleep(Duration::from_millis(4));
+                thread::sleep(Duration::from_millis(idle_sleep_ms));
+                idle_sleep_ms = (idle_sleep_ms * 2).min(20);
                 continue;
             }
+            idle_sleep_ms = 2;
             let to_read = (avail as usize).min(chunk.len());
             match reader.read(&mut chunk[..to_read]) {
                 Ok(0) => break,
@@ -1214,6 +1216,15 @@ impl MpvClient {
                 }
             }
             MPV_EVENT_SHUTDOWN => {
+                // Fail all pending async reply waiters immediately instead of letting them hang until timeout.
+                let mut pending = lock_unpoisoned(&inner.pending_replies);
+                for (_, tx) in pending.drain() {
+                    let _ = tx.send(Err(MpvError::Api {
+                        code: -1,
+                        message: "mpv shut down before command reply".to_owned(),
+                    }));
+                }
+                drop(pending);
                 let _ = inner.events_tx.send(MpvEvent::Shutdown);
             }
             _ => {}
@@ -1554,13 +1565,18 @@ impl MpvClient {
     }
 
     pub fn load_file_sync_at(&self, file_path: &str, start_secs: Option<f64>) -> Result<()> {
-        // Serialize with the async load path through the same mutex. Spinning on
-        // `try_lock` avoids `blocking_lock` panicking if called from a runtime thread.
-        let _load_guard = loop {
-            match self.load_mutex.try_lock() {
-                Ok(guard) => break guard,
-                Err(_) => thread::sleep(Duration::from_millis(1)),
+        // Serialize with the async load path through the same mutex without a fixed 1ms busy-loop.
+        let _load_guard = match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| self.load_mutex.blocking_lock())
             }
+            Ok(_) => loop {
+                if let Ok(guard) = self.load_mutex.try_lock() {
+                    break guard;
+                }
+                thread::yield_now();
+            },
+            Err(_) => self.load_mutex.blocking_lock(),
         };
         let start_val = match start_secs {
             Some(s) if s.is_finite() && s > 0.0 => format!("{s:.3}"),

@@ -405,7 +405,6 @@ pub enum HitTarget {
     AudioDelayStep(i32),
     BgEffectPickerToggle,
     BgAccordionCard(WelcomeBackgroundKind),
-    BgQualityRadio(u8),
     BgControlInput(String),
     BgGridmotionAddImages,
     BgGridmotionClearImages,

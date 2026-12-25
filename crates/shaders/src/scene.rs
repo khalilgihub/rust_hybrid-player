@@ -54,10 +54,10 @@ pub struct ScenePass {
     copy_uniform_buf: wgpu::Buffer,
     _fallback_tex: wgpu::Texture,
     fallback_view: wgpu::TextureView,
-    blit_bind_group: wgpu::BindGroup,
-    horiz_bind_group: wgpu::BindGroup,
     copy_bind_group: wgpu::BindGroup,
-    inter_target: Option<(u32, u32, wgpu::Texture, wgpu::TextureView)>,
+    /// Small cache of `(video_view, is_exact_1to1, bind_group)` so 3-slot ring buffers avoid per-frame allocations.
+    video_bg_cache: Vec<(wgpu::TextureView, bool, wgpu::BindGroup)>,
+    inter_target: Option<(u32, u32, wgpu::Texture, wgpu::TextureView, wgpu::BindGroup)>,
 }
 
 impl ScenePass {
@@ -260,20 +260,6 @@ impl ScenePass {
 
         let (texture, view) = Self::create_scene_target(device, scene_format, width, height);
 
-        let blit_bind_group = Self::make_bind_group(
-            device,
-            &bind_group_layout,
-            &uniform_buf,
-            &fallback_view,
-            &sampler,
-        );
-        let horiz_bind_group = Self::make_bind_group(
-            device,
-            &bind_group_layout,
-            &horiz_uniform_buf,
-            &fallback_view,
-            &sampler,
-        );
         let copy_bind_group = Self::make_bind_group(
             device,
             &bind_group_layout,
@@ -306,9 +292,8 @@ impl ScenePass {
             copy_uniform_buf,
             _fallback_tex: fallback_tex,
             fallback_view,
-            blit_bind_group,
-            horiz_bind_group,
             copy_bind_group,
+            video_bg_cache: Vec::with_capacity(4),
             inter_target: None,
         })
     }
@@ -384,6 +369,7 @@ impl ScenePass {
         self.view = view;
         self.width = width;
         self.height = height;
+        self.video_bg_cache.clear();
         self.copy_bind_group = Self::make_bind_group(
             device,
             &self.bind_group_layout,
@@ -392,6 +378,12 @@ impl ScenePass {
             &self.copy_sampler,
         );
         Ok(true)
+    }
+
+    /// Drops cached video `TextureView`/`BindGroup` references so old shared D3D11/DX12
+    /// video textures are never pinned in VRAM after playback stops or resizes.
+    pub fn clear_video_cache(&mut self) {
+        self.video_bg_cache.clear();
     }
 
     /// Clears `SceneTex` to `#0c0d12` or `#000000` depending on `ClearContext`.
@@ -527,13 +519,26 @@ impl ScenePass {
                 params: [transform.opacity.clamp(0.0, 1.0), 1.0, fitted_w, fitted_h],
             };
             queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniform));
-            self.blit_bind_group = Self::make_bind_group(
-                device,
-                &self.bind_group_layout,
-                &self.uniform_buf,
-                video_view,
-                &self.copy_sampler,
-            );
+            let bg_idx = if let Some(pos) = self
+                .video_bg_cache
+                .iter()
+                .position(|(v, exact, _)| *exact && v == video_view)
+            {
+                pos
+            } else {
+                let bg = Self::make_bind_group(
+                    device,
+                    &self.bind_group_layout,
+                    &self.uniform_buf,
+                    video_view,
+                    &self.copy_sampler,
+                );
+                if self.video_bg_cache.len() >= 4 {
+                    self.video_bg_cache.remove(0);
+                }
+                self.video_bg_cache.push((video_view.clone(), true, bg));
+                self.video_bg_cache.len() - 1
+            };
 
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene-video-pass"),
@@ -554,7 +559,7 @@ impl ScenePass {
             if sw > 0 && sh > 0 {
                 pass.set_scissor_rect(sx, sy, sw, sh);
                 pass.set_pipeline(active_blit_pipeline);
-                pass.set_bind_group(0, &self.blit_bind_group, &[]);
+                pass.set_bind_group(0, &self.video_bg_cache[bg_idx].2, &[]);
                 pass.draw(0..3, 0..1);
             }
             return;
@@ -569,7 +574,7 @@ impl ScenePass {
         let needs_inter = self
             .inter_target
             .as_ref()
-            .is_none_or(|(w, h, _, _)| *w != inter_w || *h != inter_h);
+            .is_none_or(|(w, h, _, _, _)| *w != inter_w || *h != inter_h);
         if needs_inter {
             let tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("SceneMitchellInter"),
@@ -587,13 +592,15 @@ impl ScenePass {
                 view_formats: &[],
             });
             let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-            self.inter_target = Some((inter_w, inter_h, tex, view));
+            let vert_bg = Self::make_bind_group(
+                device,
+                &self.bind_group_layout,
+                &self.uniform_buf,
+                &view,
+                &self.sampler,
+            );
+            self.inter_target = Some((inter_w, inter_h, tex, view, vert_bg));
         }
-        let inter_view = &self
-            .inter_target
-            .as_ref()
-            .expect("inter_target initialized")
-            .3;
         let transfer_mode = self.color_transfer.mode_f32();
 
         let horiz_uniform = SceneBlitUniforms {
@@ -605,13 +612,26 @@ impl ScenePass {
             0,
             bytemuck::bytes_of(&horiz_uniform),
         );
-        self.horiz_bind_group = Self::make_bind_group(
-            device,
-            &self.bind_group_layout,
-            &self.horiz_uniform_buf,
-            video_view,
-            &self.sampler,
-        );
+        let horiz_idx = if let Some(pos) = self
+            .video_bg_cache
+            .iter()
+            .position(|(v, exact, _)| !*exact && v == video_view)
+        {
+            pos
+        } else {
+            let bg = Self::make_bind_group(
+                device,
+                &self.bind_group_layout,
+                &self.horiz_uniform_buf,
+                video_view,
+                &self.sampler,
+            );
+            if self.video_bg_cache.len() >= 4 {
+                self.video_bg_cache.remove(0);
+            }
+            self.video_bg_cache.push((video_view.clone(), false, bg));
+            self.video_bg_cache.len() - 1
+        };
 
         let vert_uniform = SceneBlitUniforms {
             uv_rect,
@@ -623,13 +643,11 @@ impl ScenePass {
             ],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&vert_uniform));
-        self.blit_bind_group = Self::make_bind_group(
-            device,
-            &self.bind_group_layout,
-            &self.uniform_buf,
-            inter_view,
-            &self.sampler,
-        );
+
+        let (_, _, _, inter_view, inter_vert_bg) = self
+            .inter_target
+            .as_ref()
+            .expect("inter_target initialized");
 
         {
             let mut h_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -649,7 +667,7 @@ impl ScenePass {
                 multiview_mask: None,
             });
             h_pass.set_pipeline(&self.mitchell_h_pipeline);
-            h_pass.set_bind_group(0, &self.horiz_bind_group, &[]);
+            h_pass.set_bind_group(0, &self.video_bg_cache[horiz_idx].2, &[]);
             h_pass.draw(0..3, 0..1);
         }
 
@@ -672,7 +690,7 @@ impl ScenePass {
         if sw > 0 && sh > 0 {
             v_pass.set_scissor_rect(sx, sy, sw, sh);
             v_pass.set_pipeline(active_mitchell_v_pipeline);
-            v_pass.set_bind_group(0, &self.blit_bind_group, &[]);
+            v_pass.set_bind_group(0, inter_vert_bg, &[]);
             v_pass.draw(0..3, 0..1);
         }
     }

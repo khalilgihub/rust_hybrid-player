@@ -415,6 +415,20 @@ const MODIFIER_CODES: &[&str] = &[
 
 pub fn is_modifier_code(code: &str) -> bool {
     MODIFIER_CODES.contains(&code)
+        || matches!(
+            code.trim().to_ascii_lowercase().as_str(),
+            "ctrl"
+                | "control"
+                | "cmd"
+                | "meta"
+                | "command"
+                | "alt"
+                | "option"
+                | "shift"
+                | "super"
+                | "win"
+                | "os"
+        )
 }
 
 pub fn normalize_key_token(raw_token: &str) -> String {

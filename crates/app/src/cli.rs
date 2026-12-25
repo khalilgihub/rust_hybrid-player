@@ -173,6 +173,9 @@ impl AppCliArgs {
                     let width: u32 = v
                         .parse()
                         .map_err(|_| format!("invalid --width value: {v}"))?;
+                    if width == 0 {
+                        return Err("--width must be greater than 0".to_string());
+                    }
                     let mut opts = snapshot.take().unwrap_or_default();
                     opts.width = width.clamp(320, 7680);
                     snapshot = Some(opts);
@@ -185,6 +188,9 @@ impl AppCliArgs {
                     let height: u32 = v
                         .parse()
                         .map_err(|_| format!("invalid --height value: {v}"))?;
+                    if height == 0 {
+                        return Err("--height must be greater than 0".to_string());
+                    }
                     let mut opts = snapshot.take().unwrap_or_default();
                     opts.height = height.clamp(240, 4320);
                     snapshot = Some(opts);
@@ -195,12 +201,11 @@ impl AppCliArgs {
                         .get(i)
                         .ok_or_else(|| "--dpr requires a float scale factor".to_string())?;
                     let dpr: f32 = v.parse().map_err(|_| format!("invalid --dpr value: {v}"))?;
+                    if !dpr.is_finite() || dpr <= 0.0 {
+                        return Err(format!("--dpr must be a positive finite number: {v}"));
+                    }
                     let mut opts = snapshot.take().unwrap_or_default();
-                    opts.dpr = if dpr.is_finite() {
-                        dpr.clamp(0.5, 4.0)
-                    } else {
-                        1.0
-                    };
+                    opts.dpr = dpr.clamp(0.5, 4.0);
                     snapshot = Some(opts);
                 }
                 "--theme" => {
@@ -391,7 +396,9 @@ impl AppCliArgs {
                         if is_supported_cli_input(positional) {
                             parsed.media_inputs.push(normalize_cli_input(positional));
                         } else {
-                            return Err(format!("unsupported or missing media input: '{positional}'"));
+                            return Err(format!(
+                                "unsupported or missing media input: '{positional}'"
+                            ));
                         }
                     }
                     break;
@@ -405,9 +412,7 @@ impl AppCliArgs {
                     parsed.media_inputs.push(normalize_cli_input(other));
                 }
                 other => {
-                    return Err(format!(
-                        "unsupported or missing media input: '{other}'"
-                    ));
+                    return Err(format!("unsupported or missing media input: '{other}'"));
                 }
             }
             i += 1;
@@ -494,7 +499,21 @@ pub fn parse_overlay_arg(raw: &str) -> Result<SnapshotOverlayKind, String> {
     }
 }
 
-/// Validates a positional CLI input (HTTP/HTTPS/RTSP/RTMP/RTMPS/SRT URL, existing path, or media extension).
+/// Decodes a `file://` URL into a local `PathBuf` (rejecting non-local/UNC hosts).
+pub fn decode_file_url_to_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if !trimmed.to_ascii_lowercase().starts_with("file://") {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    let path = parsed.to_file_path().ok()?;
+    if hybrid_core::media_scanner::is_unc_or_network_path(&path.to_string_lossy()) {
+        return None;
+    }
+    Some(path)
+}
+
+/// Validates a positional CLI input (HTTP/HTTPS/RTSP/RTMP/RTMPS/SRT URL, `file://`, existing local path, or media extension).
 pub fn is_supported_cli_input(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -510,6 +529,13 @@ pub fn is_supported_cli_input(raw: &str) -> bool {
     {
         return true;
     }
+    if lower.starts_with("file://") {
+        return decode_file_url_to_path(trimmed)
+            .is_some_and(|p| p.exists() || is_media_extension(&p));
+    }
+    if hybrid_core::media_scanner::is_unc_or_network_path(trimmed) {
+        return false;
+    }
     let p = Path::new(trimmed);
     p.exists() || is_media_extension(p)
 }
@@ -524,6 +550,15 @@ fn normalize_cli_input(raw: &str) -> String {
         || lower.starts_with("rtmps://")
         || lower.starts_with("srt://")
     {
+        return trimmed.to_string();
+    }
+    if let Some(decoded) = decode_file_url_to_path(trimmed) {
+        if let Ok(abs) = std::fs::canonicalize(&decoded) {
+            return abs.to_string_lossy().into_owned();
+        }
+        return decoded.to_string_lossy().into_owned();
+    }
+    if hybrid_core::media_scanner::is_unc_or_network_path(trimmed) {
         return trimmed.to_string();
     }
     let p = Path::new(trimmed);
@@ -560,8 +595,7 @@ pub enum SingleInstanceBootstrap {
 
 /// Returns `true` when `HYBRID_PERF_PROBE` is set to a non-empty log path.
 pub fn perf_probe_isolation_enabled() -> bool {
-    std::env::var_os("HYBRID_PERF_PROBE")
-        .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+    hybrid_mpv_engine::config::is_perf_probe_enabled()
 }
 
 /// Resolves the single-instance mutex and named-pipe names.
@@ -621,9 +655,12 @@ fn now_unix_millis() -> u128 {
 }
 
 /// Appends a timestamped line to a bounded log file, trimming the file to its newest half
-/// whenever it exceeds `MAX_DIAGNOSTIC_LOG_BYTES`.
+/// whenever it exceeds `MAX_DIAGNOSTIC_LOG_BYTES`. Serialized with an in-process mutex and
+/// atomic temp-file swap on rotation so concurrent writers cannot corrupt or lose lines.
 pub fn append_bounded_log(path: &Path, entry: &str) {
     use std::io::Write as _;
+    static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(meta) = std::fs::metadata(path) {
         if meta.len() >= MAX_DIAGNOSTIC_LOG_BYTES {
             if let Ok(bytes) = std::fs::read(path) {
@@ -633,7 +670,11 @@ pub fn append_bounded_log(path: &Path, entry: &str) {
                     .position(|&b| b == b'\n')
                     .map(|p| keep_from + p + 1)
                     .unwrap_or(keep_from);
-                let _ = std::fs::write(path, &bytes[cut..]);
+                let tmp = path.with_extension(format!("log.tmp.{}", std::process::id()));
+                if std::fs::write(&tmp, &bytes[cut..]).is_ok() {
+                    let _ = std::fs::rename(&tmp, path);
+                    let _ = std::fs::remove_file(&tmp);
+                }
             }
         }
     }

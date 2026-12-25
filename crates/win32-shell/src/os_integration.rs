@@ -550,26 +550,39 @@ fn sanitize_forwarded_args(args: Vec<String>) -> Option<Vec<String>> {
     }
 }
 
-/// Waits for an overlapped pipe operation to complete while remaining responsive to `stop`.
-/// Returns the transferred byte count on success, or `None` on error/cancellation/stop.
-fn wait_overlapped_operation(pipe: HANDLE, ov: &mut OVERLAPPED, stop: &AtomicBool) -> Option<u32> {
+enum OverlappedWait {
+    Completed(u32),
+    EofOrError,
+    TimedOutOrStopped,
+}
+
+/// Waits for an overlapped pipe operation to complete while remaining responsive to `stop`
+/// and an optional overall deadline (preventing local DoS from stalled pipe clients).
+fn wait_overlapped_operation(
+    pipe: HANDLE,
+    ov: &mut OVERLAPPED,
+    stop: &AtomicBool,
+    deadline: Option<std::time::Instant>,
+) -> OverlappedWait {
     loop {
         let wait = unsafe { WaitForSingleObject(ov.hEvent, 50) };
         if wait == WAIT_OBJECT_0 {
             let mut bytes = 0u32;
-            return unsafe {
+            return match unsafe {
                 GetOverlappedResult(pipe, ov as *const OVERLAPPED, &mut bytes, false)
-            }
-            .ok()
-            .map(|_| bytes);
+            } {
+                Ok(()) => OverlappedWait::Completed(bytes),
+                Err(_) => OverlappedWait::EofOrError,
+            };
         }
-        if stop.load(Ordering::Acquire) {
+        let timed_out = deadline.is_some_and(|d| std::time::Instant::now() >= d);
+        if stop.load(Ordering::Acquire) || timed_out {
             unsafe {
                 let _ = CancelIoEx(pipe, Some(ov as *const OVERLAPPED));
                 let mut bytes = 0u32;
                 let _ = GetOverlappedResult(pipe, ov as *const OVERLAPPED, &mut bytes, true);
             }
-            return None;
+            return OverlappedWait::TimedOutOrStopped;
         }
     }
 }
@@ -721,7 +734,10 @@ impl SingleInstanceServer {
                     Ok(()) => true,
                     Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => true,
                     Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
-                        wait_overlapped_operation(pipe, &mut connect_ov, &stop).is_some()
+                        matches!(
+                            wait_overlapped_operation(pipe, &mut connect_ov, &stop, None),
+                            OverlappedWait::Completed(_)
+                        )
                     }
                     Err(_) => false,
                 };
@@ -737,8 +753,12 @@ impl SingleInstanceServer {
                 if connected {
                     let mut payload = Vec::new();
                     let mut chunk = [0u8; 4096];
+                    let read_deadline = std::time::Instant::now() + Duration::from_secs(5);
                     loop {
-                        if stop.load(Ordering::Acquire) {
+                        if stop.load(Ordering::Acquire)
+                            || std::time::Instant::now() >= read_deadline
+                        {
+                            payload.clear();
                             break;
                         }
                         unsafe {
@@ -759,9 +779,18 @@ impl SingleInstanceServer {
                         } {
                             Ok(()) => read_bytes,
                             Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
-                                match wait_overlapped_operation(pipe, &mut read_ov, &stop) {
-                                    Some(n) => n,
-                                    None => break,
+                                match wait_overlapped_operation(
+                                    pipe,
+                                    &mut read_ov,
+                                    &stop,
+                                    Some(read_deadline),
+                                ) {
+                                    OverlappedWait::Completed(n) => n,
+                                    OverlappedWait::EofOrError => break,
+                                    OverlappedWait::TimedOutOrStopped => {
+                                        payload.clear();
+                                        break;
+                                    }
                                 }
                             }
                             Err(_) => break,
@@ -1207,8 +1236,22 @@ pub fn trash_file(path: &Path) -> Result<()> {
         )));
     }
 
+    // SHFileOperationW rejects `\\?\` extended-length prefixes on local drive paths.
+    let raw_str = path.to_string_lossy();
+    let normalized = if let Some(rest) = raw_str.strip_prefix(r"\\?\") {
+        if rest.to_ascii_uppercase().starts_with("UNC\\") {
+            return Err(Win32ShellError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to trash UNC path",
+            )));
+        }
+        rest
+    } else {
+        raw_str.as_ref()
+    };
+
     // SHFileOperationW requires double-null-terminated string.
-    let mut wide: Vec<u16> = path.to_string_lossy().encode_utf16().collect();
+    let mut wide: Vec<u16> = normalized.encode_utf16().collect();
     wide.push(0);
     wide.push(0);
 
@@ -1268,9 +1311,24 @@ fn parse_pid_prefix(rest: &str) -> Option<u32> {
     }
 }
 
+fn is_symlink_or_reparse_point(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return true;
+    };
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+fn parse_cookie_temp_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("hybrid-")?;
+    let (_, after_cookies) = rest.split_once("-cookies-")?;
+    parse_pid_prefix(after_cookies)
+}
+
 /// Clean up orphaned or own-PID temporary directories (`hybrid-player-thumbs-*`,
-/// `hybrid-player-input-*`, `hybrid_screenshot_undo*`, `hybrid-player-paused-frames*`),
-/// matching `main.js:2374-2444`.
+/// `hybrid-player-input-*`, `hybrid_screenshot_undo*`, `hybrid-player-paused-frames*`,
+/// `hybrid-*-cookies-*`), matching `main.js:2374-2444`.
 pub fn cleanup_temp_files(temp_dir: &Path, current_pid: u32, is_shutting_down: bool) {
     let Ok(entries) = fs::read_dir(temp_dir) else {
         return;
@@ -1279,6 +1337,11 @@ pub fn cleanup_temp_files(temp_dir: &Path, current_pid: u32, is_shutting_down: b
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         let full_path = entry.path();
+
+        // Never follow symlinks or NTFS junctions in %TEMP%.
+        if is_symlink_or_reparse_point(&full_path) {
+            continue;
+        }
 
         let should_clean_pid = |owner_pid: u32| -> bool {
             (is_shutting_down && owner_pid == current_pid)
@@ -1297,6 +1360,11 @@ pub fn cleanup_temp_files(temp_dir: &Path, current_pid: u32, is_shutting_down: b
                     let _ = fs::remove_dir_all(&full_path);
                 }
             }
+        } else if let Some(owner_pid) = parse_cookie_temp_pid(&name) {
+            // Orphaned Chromium CDP cookie extraction copies (`hybrid-{browser}-cookies-{pid}*`).
+            if should_clean_pid(owner_pid) {
+                let _ = fs::remove_dir_all(&full_path);
+            }
         } else if name.starts_with("hybrid_screenshot_undo") {
             let pid_opt = name
                 .strip_prefix("hybrid_screenshot_undo_")
@@ -1304,18 +1372,23 @@ pub fn cleanup_temp_files(temp_dir: &Path, current_pid: u32, is_shutting_down: b
                 .and_then(parse_pid_prefix);
             if let Some(owner_pid) = pid_opt {
                 if should_clean_pid(owner_pid) {
-                    if full_path.is_dir() {
+                    let meta = match fs::symlink_metadata(&full_path) {
+                        Ok(m) => m,
+                        Err(_) => continue,
+                    };
+                    if meta.is_dir() {
                         if let Ok(children) = fs::read_dir(&full_path) {
                             for child in children.flatten() {
                                 let child_path = child.path();
+                                if is_symlink_or_reparse_point(&child_path) {
+                                    continue;
+                                }
                                 if trash_file(&child_path).is_err() {
                                     let _ = fs::remove_file(&child_path);
                                 }
                             }
                         }
-                        if fs::remove_dir(&full_path).is_err() {
-                            let _ = fs::remove_dir_all(&full_path);
-                        }
+                        let _ = fs::remove_dir(&full_path);
                     } else if trash_file(&full_path).is_err() {
                         let _ = fs::remove_file(&full_path);
                     }
@@ -1324,7 +1397,11 @@ pub fn cleanup_temp_files(temp_dir: &Path, current_pid: u32, is_shutting_down: b
         } else if let Some(rest) = name.strip_prefix("hybrid-undo-") {
             if let Some(owner_pid) = parse_pid_prefix(rest) {
                 if should_clean_pid(owner_pid) {
-                    if full_path.is_dir() {
+                    let meta = match fs::symlink_metadata(&full_path) {
+                        Ok(m) => m,
+                        Err(_) => continue,
+                    };
+                    if meta.is_dir() {
                         let _ = fs::remove_dir_all(&full_path);
                     } else if trash_file(&full_path).is_err() {
                         let _ = fs::remove_file(&full_path);

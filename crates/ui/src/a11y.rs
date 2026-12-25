@@ -2,9 +2,12 @@
 //! Enforces modal inertness (background controls excluded when a modal is open),
 //! ARIA roles, slider ranges, toggle states, live OSD announcements, and hit bounds.
 
+use std::collections::HashSet;
+
 use accesskit::{Action, Live, Node, NodeId, Rect, Role, Toggled, TreeId, TreeInfo, TreeUpdate};
 use hybrid_shaders::parse_hex_rgb;
 
+use crate::layout::dropdown_option_labels;
 use crate::primitives::{HitRegion, HitTarget, RectPx, VirtualSlice};
 use crate::state::{
     BgControlInputType, ColorPickerTarget, ModalId, RecordingIndicatorMode, RepeatMode, UiState,
@@ -37,27 +40,47 @@ fn find_bounds(hit_regions: &[HitRegion], target: &HitTarget) -> Option<RectPx> 
 
 struct TreeBuilder<'a> {
     nodes: Vec<(NodeId, Node)>,
-    next_id: u64,
+    used_ids: HashSet<u64>,
     hit_regions: &'a [HitRegion],
     focused_target: Option<&'a HitTarget>,
     focused_node: Option<NodeId>,
+}
+
+fn stable_node_hash(tag: &str) -> u64 {
+    // Deterministic FNV-1a 64-bit hash kept >= 1000 so it never collides with reserved root/container IDs (1..=99).
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in tag.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    if h < 1000 {
+        h + 1000
+    } else {
+        h
+    }
 }
 
 impl<'a> TreeBuilder<'a> {
     fn new(hit_regions: &'a [HitRegion], focused_target: Option<&'a HitTarget>) -> Self {
         Self {
             nodes: Vec::new(),
-            next_id: 100,
+            used_ids: HashSet::new(),
             hit_regions,
             focused_target,
             focused_node: None,
         }
     }
 
-    fn alloc_id(&mut self) -> NodeId {
-        let id = NodeId(self.next_id);
-        self.next_id += 1;
-        id
+    fn alloc_id_for_key(&mut self, key: &str) -> NodeId {
+        let mut raw = stable_node_hash(key);
+        while !self.used_ids.insert(raw) {
+            raw = raw.wrapping_add(1).max(1000);
+        }
+        NodeId(raw)
+    }
+
+    fn alloc_id_for_target(&mut self, target: &HitTarget) -> NodeId {
+        self.alloc_id_for_key(&format!("{target:?}"))
     }
 
     fn track_focus(&mut self, id: NodeId, target: &HitTarget) {
@@ -68,7 +91,7 @@ impl<'a> TreeBuilder<'a> {
 
     fn push_button(&mut self, parent_children: &mut Vec<NodeId>, label: &str, target: &HitTarget) {
         if let Some(bounds) = find_bounds(self.hit_regions, target) {
-            let id = self.alloc_id();
+            let id = self.alloc_id_for_target(target);
             let mut node = Node::new(Role::Button);
             node.set_label(label);
             node.set_bounds(to_ak_rect(bounds));
@@ -88,7 +111,7 @@ impl<'a> TreeBuilder<'a> {
         target: &HitTarget,
     ) {
         if let Some(bounds) = find_bounds(self.hit_regions, target) {
-            let id = self.alloc_id();
+            let id = self.alloc_id_for_target(target);
             let mut node = Node::new(Role::Button);
             node.set_label(label);
             node.set_toggled(Toggled::from(pressed));
@@ -109,7 +132,7 @@ impl<'a> TreeBuilder<'a> {
         target: &HitTarget,
     ) {
         if let Some(bounds) = find_bounds(self.hit_regions, target) {
-            let id = self.alloc_id();
+            let id = self.alloc_id_for_target(target);
             let mut node = Node::new(Role::CheckBox);
             node.set_label(label);
             node.set_toggled(Toggled::from(checked));
@@ -132,7 +155,7 @@ impl<'a> TreeBuilder<'a> {
         target: &HitTarget,
     ) {
         if let Some(bounds) = find_bounds(self.hit_regions, target) {
-            let id = self.alloc_id();
+            let id = self.alloc_id_for_target(target);
             let mut node = Node::new(Role::Slider);
             node.set_label(label);
             node.set_min_numeric_value(min);
@@ -154,13 +177,18 @@ impl<'a> TreeBuilder<'a> {
         parent_children: &mut Vec<NodeId>,
         state: &UiState,
     ) {
-        if state.active_dropdown.is_some() {
+        if let Some(kind) = state.active_dropdown {
+            let labels = dropdown_option_labels(state, kind);
             for h in self.hit_regions {
                 if let HitTarget::DropdownOption(idx) = &h.target {
                     if let Some(bounds) = h.clipped_rect() {
-                        let id = self.alloc_id();
+                        let id = self.alloc_id_for_target(&h.target);
                         let mut node = Node::new(Role::ListBoxOption);
-                        node.set_label(format!("Option {}", idx + 1));
+                        let lbl = labels
+                            .get(*idx)
+                            .cloned()
+                            .unwrap_or_else(|| format!("Option {}", idx + 1));
+                        node.set_label(lbl);
                         node.set_bounds(to_ak_rect(bounds));
                         node.add_action(Action::Click);
                         node.add_action(Action::Focus);
@@ -379,7 +407,7 @@ pub fn build_accessibility_tree(
                     &mut modal_children,
                     "Subtitle Font Size",
                     12.0,
-                    64.0,
+                    96.0,
                     state.subtitle_font_size as f64,
                     &HitTarget::SubtitleFontSizeSlider,
                 );
@@ -479,6 +507,21 @@ pub fn build_accessibility_tree(
                 );
                 b.push_button(
                     &mut modal_children,
+                    "Choose Screenshot Folder",
+                    &HitTarget::SettingsScreenshotDirPick,
+                );
+                b.push_button(
+                    &mut modal_children,
+                    "Open Screenshot Folder",
+                    &HitTarget::SettingsScreenshotDirOpen,
+                );
+                b.push_button(
+                    &mut modal_children,
+                    "Reset Screenshot Folder",
+                    &HitTarget::SettingsScreenshotDirReset,
+                );
+                b.push_button(
+                    &mut modal_children,
                     "Image Format",
                     &HitTarget::SettingsScreenshotFormatSelect,
                 );
@@ -494,7 +537,7 @@ pub fn build_accessibility_tree(
                     &HitTarget::SettingsMouseScreenshotSelect,
                 );
                 if let Some(bounds) = find_bounds(hit_regions, &HitTarget::ShortcutSearch) {
-                    let id = b.alloc_id();
+                    let id = b.alloc_id_for_target(&HitTarget::ShortcutSearch);
                     let mut input = Node::new(Role::TextInput);
                     input.set_label("Search Shortcuts");
                     input.set_value(state.shortcut_search_query.as_str());
@@ -513,6 +556,12 @@ pub fn build_accessibility_tree(
                 for (id_str, _cat, label, combo) in state.filtered_shortcuts() {
                     let target = HitTarget::ShortcutRebind(id_str.to_string());
                     b.push_button(&mut modal_children, &format!("{label} ({combo})"), &target);
+                    let reset_target = HitTarget::ShortcutResetOne(id_str.to_string());
+                    b.push_button(
+                        &mut modal_children,
+                        &format!("Reset {label}"),
+                        &reset_target,
+                    );
                 }
                 b.push_button(
                     &mut modal_children,
@@ -526,8 +575,23 @@ pub fn build_accessibility_tree(
                 );
                 b.push_button(
                     &mut modal_children,
+                    "Update yt-dlp Now",
+                    &HitTarget::YtdlpPerformUpdate,
+                );
+                b.push_button(
+                    &mut modal_children,
                     "Sign in to YouTube",
                     &HitTarget::YoutubeSignIn,
+                );
+                b.push_button(
+                    &mut modal_children,
+                    "Switch YouTube Account",
+                    &HitTarget::YoutubeSwitchAccount,
+                );
+                b.push_button(
+                    &mut modal_children,
+                    "Sign Out of YouTube",
+                    &HitTarget::YoutubeSignOut,
                 );
                 if state.youtube_extras_enabled {
                     b.push_button(
@@ -555,7 +619,7 @@ pub fn build_accessibility_tree(
             }
             ModalId::NetworkStream => {
                 if let Some(bounds) = find_bounds(hit_regions, &HitTarget::NetworkStreamInput) {
-                    let id = b.alloc_id();
+                    let id = b.alloc_id_for_target(&HitTarget::NetworkStreamInput);
                     let mut input = Node::new(Role::TextInput);
                     input.set_label("Network Stream URL");
                     input.set_value(state.network_stream_url.as_str());
@@ -926,7 +990,7 @@ pub fn build_accessibility_tree(
             );
 
             if let Some(bounds) = find_bounds(hit_regions, &HitTarget::PlaylistSearch) {
-                let id = b.alloc_id();
+                let id = b.alloc_id_for_target(&HitTarget::PlaylistSearch);
                 let mut search = Node::new(Role::TextInput);
                 search.set_label("Search Playlist");
                 search.set_value(state.playlist.search_query.as_str());
@@ -944,7 +1008,7 @@ pub fn build_accessibility_tree(
                 if let Some((orig_idx, item)) = filtered.get(row_pos) {
                     let row_target = HitTarget::PlaylistRow(*orig_idx);
                     if let Some(bounds) = find_bounds(hit_regions, &row_target) {
-                        let row_id = b.alloc_id();
+                        let row_id = b.alloc_id_for_target(&row_target);
                         let mut row = Node::new(Role::ListItem);
                         row.set_label(item.name.as_str());
                         row.set_bounds(to_ak_rect(bounds));
@@ -965,7 +1029,7 @@ pub fn build_accessibility_tree(
                     }
                 }
             }
-            let list_id = b.alloc_id();
+            let list_id = b.alloc_id_for_key("PlaylistItemsList");
             let mut list = Node::new(Role::List);
             list.set_label("Playlist Items");
             list.set_children(list_children);

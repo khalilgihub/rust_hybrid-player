@@ -817,7 +817,9 @@ mod tests {
         );
         assert_eq!(
             actions,
-            vec![InputAction::ShortcutAction("toggle-mini-player".to_string())]
+            vec![InputAction::ShortcutAction(
+                "toggle-mini-player".to_string()
+            )]
         );
     }
 }

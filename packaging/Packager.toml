@@ -16,7 +16,7 @@ out-dir = "./dist"
 category = "Video"
 
 # Build the desktop shell binary and stage `win-unpacked` resources before packaging.
-before-packaging-command = "cargo build --release -p hybrid-app && powershell -ExecutionPolicy Bypass -File ./stage-and-verify.ps1 -Stage"
+before-packaging-command = "cargo build --release -p hybrid-app && powershell -ExecutionPolicy Bypass -File packaging/stage-and-verify.ps1 -Stage"
 
 icons = [
   "../hybrid-player/assets/icons/icon.ico",
@@ -37,7 +37,6 @@ resources = [
   { src = "../hybrid-player/mpv/yt-dlp.exe", target = "resources/mpv/yt-dlp.exe" },
   { src = "../hybrid-player/mpv/mpv.exe", target = "resources/mpv/mpv.exe" },
   { src = "../hybrid-player/mpv/mpv.com", target = "resources/mpv/mpv.com" },
-  { src = "../hybrid-player/mpv/updater.bat", target = "resources/mpv/updater.bat" },
   { src = "../hybrid-player/node_modules/ffmpeg-static/ffmpeg.exe", target = "resources/ffmpeg/ffmpeg.exe" },
   { src = "../hybrid-player/node_modules/ffmpeg-static/ffmpeg.exe.LICENSE", target = "resources/ffmpeg/ffmpeg.exe.LICENSE" },
   { src = "../hybrid-player/node_modules/ffmpeg-static/ffmpeg.exe.README", target = "resources/ffmpeg/ffmpeg.exe.README" },

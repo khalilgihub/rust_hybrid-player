@@ -108,7 +108,7 @@ fn is_valid_hex_color(hex: &str) -> bool {
     hex.len() == 7 && hex.starts_with('#') && hex[1..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Converts a `#rrggbb` color + opacity `[0.0, 1.0]` into `#rrggbbaa` for mpv `sub-back-color`.
+/// Converts a `#rrggbb` color + opacity `[0.0, 1.0]` into libmpv's `#aarrggbb` for `sub-back-color`.
 pub fn color_with_alpha(hex_color: &str, opacity: f64) -> String {
     let clamped = if opacity.is_finite() {
         opacity.clamp(0.0, 1.0)
@@ -121,7 +121,8 @@ pub fn color_with_alpha(hex_color: &str, opacity: f64) -> String {
     } else {
         DEFAULT_SUBTITLE_BG_COLOR
     };
-    format!("{base}{alpha:02x}")
+    let rgb = &base[1..];
+    format!("#{alpha:02x}{rgb}")
 }
 
 /// Clamps audio sync offset in milliseconds to `±600_000 ms` (±10 min).

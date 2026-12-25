@@ -290,28 +290,43 @@ impl Default for PlaylistUiState {
 
 impl PlaylistUiState {
     pub fn max_width_for_viewport(viewport_w: f32) -> f32 {
+        if !viewport_w.is_finite() || viewport_w <= 0.0 {
+            return PLAYLIST_MIN_WIDTH;
+        }
         (viewport_w - 240.0)
-            .max(PLAYLIST_MIN_WIDTH)
-            .min(PLAYLIST_MAX_WIDTH)
+            .clamp(PLAYLIST_MIN_WIDTH, PLAYLIST_MAX_WIDTH)
             .min(viewport_w)
     }
 
     pub fn effective_width(&self, viewport_w: f32) -> f32 {
-        let base = if self.width_px > 0.0 {
+        let vw = if viewport_w.is_finite() && viewport_w > 0.0 {
+            viewport_w
+        } else {
+            PLAYLIST_DEFAULT_WIDTH
+        };
+        let base = if self.width_px.is_finite() && self.width_px > 0.0 {
             self.width_px
         } else {
             PLAYLIST_DEFAULT_WIDTH
         };
-        if viewport_w <= 640.0 {
-            viewport_w.min(base)
+        if vw <= 640.0 {
+            vw.min(base)
         } else {
-            base.clamp(PLAYLIST_MIN_WIDTH, Self::max_width_for_viewport(viewport_w))
+            let max_w = Self::max_width_for_viewport(vw);
+            let min_w = PLAYLIST_MIN_WIDTH.min(max_w);
+            base.clamp(min_w, max_w)
         }
     }
 
     pub fn clamp_width(&mut self, desired_w: f32, viewport_w: f32) {
         let max_w = Self::max_width_for_viewport(viewport_w);
-        self.width_px = desired_w.clamp(PLAYLIST_MIN_WIDTH, max_w);
+        let min_w = PLAYLIST_MIN_WIDTH.min(max_w);
+        let desired = if desired_w.is_finite() {
+            desired_w
+        } else {
+            PLAYLIST_DEFAULT_WIDTH
+        };
+        self.width_px = desired.clamp(min_w, max_w);
     }
 
     /// Computes `(slot_index, orig_index)` pairs in display order when dragging, or normal order otherwise.
@@ -365,11 +380,11 @@ impl PlaylistUiState {
             return;
         };
         let filtered_origs: Vec<usize> = {
-            let q = self.search_query.trim().to_ascii_lowercase();
+            let q = self.search_query.trim().to_lowercase();
             self.items
                 .iter()
                 .enumerate()
-                .filter(|(_, item)| q.is_empty() || item.name.to_ascii_lowercase().contains(&q))
+                .filter(|(_, item)| q.is_empty() || item.name.to_lowercase().contains(&q))
                 .map(|(idx, _)| idx)
                 .collect()
         };
@@ -393,8 +408,8 @@ impl PlaylistUiState {
             let old_slot = if i < old_tp { i } else { i + 1 };
             let new_slot = if i < next_tp { i } else { i + 1 };
             if old_slot != new_slot {
-                self.row_offsets_y[orig] += ((old_slot as isize - new_slot as isize) as f32)
-                    * PLAYLIST_ITEM_HEIGHT;
+                self.row_offsets_y[orig] +=
+                    ((old_slot as isize - new_slot as isize) as f32) * PLAYLIST_ITEM_HEIGHT;
             }
         }
         self.drag_target_vis_pos = Some(next_tp);
@@ -405,6 +420,11 @@ impl PlaylistUiState {
         let drag_orig = self.drag_orig_idx?;
         let target_pos = self.drag_target_vis_pos?;
         let filtered = self.filtered_items();
+        // Dropping a filtered item back onto its own visual slot must be a no-op so
+        // hidden items between filtered matches are never displaced.
+        if filtered.iter().position(|(orig, _)| *orig == drag_orig) == Some(target_pos) {
+            return Some((drag_orig, drag_orig));
+        }
         let non_dragged: Vec<usize> = filtered
             .iter()
             .filter_map(|(orig, _)| (*orig != drag_orig).then_some(*orig))
@@ -439,8 +459,7 @@ impl PlaylistUiState {
     }
 
     pub fn has_row_animations(&self) -> bool {
-        self.drag_orig_idx.is_some()
-            || self.row_offsets_y.iter().any(|&v| v.abs() > 0.08)
+        self.drag_orig_idx.is_some() || self.row_offsets_y.iter().any(|&v| v.abs() > 0.08)
     }
 
     pub fn step_row_animations(&mut self, dt: f32) -> bool {
@@ -449,13 +468,13 @@ impl PlaylistUiState {
         }
         let mut active = false;
         if let (Some(drag_orig), Some(tp)) = (self.drag_orig_idx, self.drag_target_vis_pos) {
-            let q = self.search_query.trim().to_ascii_lowercase();
+            let q = self.search_query.trim().to_lowercase();
             let non_dragged: Vec<usize> = self
                 .items
                 .iter()
                 .enumerate()
                 .filter(|(idx, item)| {
-                    *idx != drag_orig && (q.is_empty() || item.name.to_ascii_lowercase().contains(&q))
+                    *idx != drag_orig && (q.is_empty() || item.name.to_lowercase().contains(&q))
                 })
                 .map(|(idx, _)| idx)
                 .collect();
@@ -499,11 +518,11 @@ impl PlaylistUiState {
 impl PlaylistUiState {
     /// Returns filtered `(original_index, &PlaylistItemEntry)` list matching `search_query`.
     pub fn filtered_items(&self) -> Vec<(usize, &PlaylistItemEntry)> {
-        let q = self.search_query.trim().to_ascii_lowercase();
+        let q = self.search_query.trim().to_lowercase();
         self.items
             .iter()
             .enumerate()
-            .filter(|(_, item)| q.is_empty() || item.name.to_ascii_lowercase().contains(&q))
+            .filter(|(_, item)| q.is_empty() || item.name.to_lowercase().contains(&q))
             .collect()
     }
 
@@ -943,6 +962,8 @@ pub struct UiState {
     pub recording_pts: Option<String>,
     /// Elapsed clip-stop/save morph time; the app calls `begin_clip_stop_save`.
     pub clip_stop_elapsed_secs: f32,
+    /// True while FFmpeg clip export is actively running (holds `ClipSaving` open until finished).
+    pub clip_export_in_flight: bool,
     pub carousel_mode: CarouselMode,
     pub carousel_index: usize,
     pub carousel_total: usize,
@@ -1139,6 +1160,7 @@ impl Default for UiState {
             recording_saved_frame_count: 0,
             recording_pts: None,
             clip_stop_elapsed_secs: 0.0,
+            clip_export_in_flight: false,
             carousel_mode: CarouselMode::Hidden,
             carousel_index: 0,
             carousel_total: 0,
@@ -1467,18 +1489,24 @@ impl UiState {
             active = true;
         }
         if self.recording_indicator == RecordingIndicatorMode::ClipSaving {
-            self.clip_stop_elapsed_secs += dt;
-            if self.clip_stop_elapsed_secs >= 1.0 && self.anim.clip_exit_t == 0.0 {
-                self.anim.trigger_clip_exit();
-            }
-            if self.anim.clip_exit_t > 0.0 {
-                self.anim.clip_exit_t = (self.anim.clip_exit_t - dt).max(0.0);
-                if self.anim.clip_exit_t == 0.0 {
-                    self.recording_indicator = RecordingIndicatorMode::Hidden;
+            if self.clip_export_in_flight {
+                // Keep ClipSaving spinner alive while FFmpeg is still exporting instead of auto-hiding at 1.35s.
+                self.anim.spinner_phase = (self.anim.spinner_phase + dt / 0.8).fract();
+                active = true;
+            } else {
+                self.clip_stop_elapsed_secs += dt;
+                if self.clip_stop_elapsed_secs >= 1.0 && self.anim.clip_exit_t == 0.0 {
+                    self.anim.trigger_clip_exit();
                 }
-                active = true;
-            } else if self.recording_indicator == RecordingIndicatorMode::ClipSaving {
-                active = true;
+                if self.anim.clip_exit_t > 0.0 {
+                    self.anim.clip_exit_t = (self.anim.clip_exit_t - dt).max(0.0);
+                    if self.anim.clip_exit_t == 0.0 {
+                        self.recording_indicator = RecordingIndicatorMode::Hidden;
+                    }
+                    active = true;
+                } else if self.recording_indicator == RecordingIndicatorMode::ClipSaving {
+                    active = true;
+                }
             }
         } else if self.anim.clip_exit_t > 0.0 {
             self.anim.clip_exit_t = (self.anim.clip_exit_t - dt).max(0.0);
@@ -1743,13 +1771,18 @@ impl UiState {
         if matches!(
             self.recording_indicator,
             RecordingIndicatorMode::BurstActive { .. } | RecordingIndicatorMode::ClipActive { .. }
-        ) {
+        ) && self.motion_profile != MotionProfile::Reduced
+        {
             self.anim.recording_pulse_phase = (self.anim.recording_pulse_phase + dt / 1.8).fract();
             active = true;
         }
         if self.ab_loop != AbLoopState::Off {
-            self.anim.ab_pulse_phase = (self.anim.ab_pulse_phase + dt / 1.5).fract();
-            active = true;
+            if self.motion_profile != MotionProfile::Reduced {
+                self.anim.ab_pulse_phase = (self.anim.ab_pulse_phase + dt / 1.5).fract();
+                active = true;
+            } else {
+                self.anim.ab_pulse_phase = 0.0;
+            }
         } else {
             // Electron hides the indicator with `[hidden] { display: none }`, which restarts its
             // CSS animation the next time it is shown. Keep the next A-B badge fading in from
@@ -1806,6 +1839,8 @@ impl UiState {
         self.active_dropdown = None;
         self.active_color_picker = None;
         self.hover_tooltip_elapsed_secs = 0.0;
+        self.recording_shortcut_id = None;
+        self.recording_shortcut_preview = None;
         if modal == ModalId::NetworkStream {
             self.focused_text_field = Some(FocusedTextField::NetworkStreamUrl);
             self.focused_target = Some(HitTarget::NetworkStreamInput);
@@ -1828,6 +1863,8 @@ impl UiState {
         self.active_dropdown = None;
         self.active_color_picker = None;
         self.hover_tooltip_elapsed_secs = 0.0;
+        self.recording_shortcut_id = None;
+        self.recording_shortcut_preview = None;
         if modal == ModalId::NetworkStream {
             self.focused_text_field = Some(FocusedTextField::NetworkStreamUrl);
             self.focused_target = Some(HitTarget::NetworkStreamInput);
@@ -1963,30 +2000,56 @@ impl UiState {
         }
     }
 
+    fn max_chars_for_field(field: FocusedTextField) -> usize {
+        match field {
+            FocusedTextField::NetworkStreamUrl => 4096,
+            FocusedTextField::PlaylistSearch | FocusedTextField::ShortcutSearch => 256,
+        }
+    }
+
     pub fn text_field_insert(&mut self, field: FocusedTextField, text: &str) {
-        let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+        let max_chars = Self::max_chars_for_field(field);
+        let (s, cur) = self.text_field_parts_mut(field);
+        Self::delete_selection_if_any(s, cur);
+        let existing_chars = s.chars().count();
+        let remaining = max_chars.saturating_sub(existing_chars);
+        if remaining == 0 {
+            return;
+        }
+        let filtered: String = text
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(remaining)
+            .collect();
         if filtered.is_empty() {
             return;
         }
-        let (s, cur) = self.text_field_parts_mut(field);
-        Self::delete_selection_if_any(s, cur);
         let idx = Self::clamp_char_boundary(s, cur.cursor);
         s.insert_str(idx, &filtered);
         cur.cursor = idx + filtered.len();
         cur.anchor = None;
-        if field == FocusedTextField::ShortcutSearch {
-            self.shortcut_scroll_y = 0.0;
+        match field {
+            FocusedTextField::ShortcutSearch => self.shortcut_scroll_y = 0.0,
+            FocusedTextField::PlaylistSearch => self.playlist.scroll_top_px = 0.0,
+            FocusedTextField::NetworkStreamUrl => {}
         }
     }
 
     pub fn text_field_set(&mut self, field: FocusedTextField, text: &str) {
-        let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+        let max_chars = Self::max_chars_for_field(field);
+        let filtered: String = text
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(max_chars)
+            .collect();
         let (s, cur) = self.text_field_parts_mut(field);
         *s = filtered;
         cur.cursor = s.len();
         cur.anchor = None;
-        if field == FocusedTextField::ShortcutSearch {
-            self.shortcut_scroll_y = 0.0;
+        match field {
+            FocusedTextField::ShortcutSearch => self.shortcut_scroll_y = 0.0,
+            FocusedTextField::PlaylistSearch => self.playlist.scroll_top_px = 0.0,
+            FocusedTextField::NetworkStreamUrl => {}
         }
     }
 
@@ -2003,8 +2066,12 @@ impl UiState {
                 }
             }
         }
-        if changed && field == FocusedTextField::ShortcutSearch {
-            self.shortcut_scroll_y = 0.0;
+        if changed {
+            match field {
+                FocusedTextField::ShortcutSearch => self.shortcut_scroll_y = 0.0,
+                FocusedTextField::PlaylistSearch => self.playlist.scroll_top_px = 0.0,
+                FocusedTextField::NetworkStreamUrl => {}
+            }
         }
     }
 
@@ -2020,8 +2087,12 @@ impl UiState {
                 }
             }
         }
-        if changed && field == FocusedTextField::ShortcutSearch {
-            self.shortcut_scroll_y = 0.0;
+        if changed {
+            match field {
+                FocusedTextField::ShortcutSearch => self.shortcut_scroll_y = 0.0,
+                FocusedTextField::PlaylistSearch => self.playlist.scroll_top_px = 0.0,
+                FocusedTextField::NetworkStreamUrl => {}
+            }
         }
     }
 

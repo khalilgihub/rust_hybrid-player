@@ -108,7 +108,14 @@ fn hud_frosted_glass(
     border: [f32; 4],
     is_notch: bool,
 ) -> GlassRect {
-    let mut g = GlassRect::new(rect.x, rect.y, rect.width, rect.height, 0.0, ThemeMode::Dark);
+    let mut g = GlassRect::new(
+        rect.x,
+        rect.y,
+        rect.width,
+        rect.height,
+        0.0,
+        ThemeMode::Dark,
+    );
     g.corner_radii = corner_radii;
     g.blur_px = 22.0;
     g.saturation = 1.65;
@@ -232,7 +239,12 @@ fn classify_info_toast(raw_msg: &str) -> ClassifiedInfoToast {
         )
     } else if lower.contains("network disconnected") || lower.contains("offline") {
         (
-            icon(SvgId::ToastWarningAlert, [0xfb, 0xbf, 0x24, 255], 15.0, 15.0),
+            icon(
+                SvgId::ToastWarningAlert,
+                [0xfb, 0xbf, 0x24, 255],
+                15.0,
+                15.0,
+            ),
             InfoToastTone::Warning,
         )
     } else if lower.contains("youtube account linked")
@@ -242,7 +254,12 @@ fn classify_info_toast(raw_msg: &str) -> ClassifiedInfoToast {
         || lower.starts_with("imported ")
     {
         (
-            icon(SvgId::ToastSuccessCheck, [0x34, 0xd3, 0x99, 255], 15.0, 15.0),
+            icon(
+                SvgId::ToastSuccessCheck,
+                [0x34, 0xd3, 0x99, 255],
+                15.0,
+                15.0,
+            ),
             InfoToastTone::Success,
         )
     } else {
@@ -931,6 +948,13 @@ pub fn build_ui_frame(state: &UiState) -> UiFrameOutput {
         0.0
     };
     let main_w = (w - playlist_w).max(0.0);
+    // Evaluate control-bar breakpoints against the actual main viewport width when the
+    // playlist is widened beyond the default 320px sidebar so controls never overflow behind it.
+    let ctrl_bp = if state.playlist.open && playlist_w > 320.0 {
+        BreakpointState::evaluate((main_w + 320.0).min(w), h, true)
+    } else {
+        bp
+    };
 
     // 1. Welcome Shader Backdrop (full window behind UI when welcome screen active)
     if state.welcome_active && state.welcome_background != WelcomeBackgroundKind::None {
@@ -1211,9 +1235,7 @@ pub fn build_ui_frame(state: &UiState) -> UiFrameOutput {
         if !state.auto_hide_controls || state.anim.controls_t > 0.005 {
             let pip_cp = b.checkpoint();
             build_mini_player_overlay(&mut b, state, &theme, w, h);
-            if state.auto_hide_controls && state.anim.controls_t >= 0.999 {
-                // Before fade-out starts (or when unanimated), keep overlay rendered at full opacity.
-            } else if state.anim.controls_t < 0.999 {
+            if state.anim.controls_t < 0.999 {
                 let alpha = state.anim.controls_t.clamp(0.0, 1.0);
                 b.apply_subtree_anim(
                     pip_cp,
@@ -1232,10 +1254,8 @@ pub fn build_ui_frame(state: &UiState) -> UiFrameOutput {
         }
     } else if !state.auto_hide_controls || state.anim.controls_t > 0.005 {
         let ctrl_cp = b.checkpoint();
-        build_controls_bar(&mut b, state, &bp, &theme, main_w, h);
-        if state.auto_hide_controls && state.anim.controls_t >= 0.999 {
-            // Unanimated direct test override: keep hidden
-        } else if state.anim.controls_t < 0.999 {
+        build_controls_bar(&mut b, state, &ctrl_bp, &theme, main_w, h);
+        if state.anim.controls_t < 0.999 {
             let ctrl_alpha = state.anim.controls_t.clamp(0.0, 1.0);
             b.apply_subtree_anim(
                 ctrl_cp,
@@ -1258,32 +1278,32 @@ pub fn build_ui_frame(state: &UiState) -> UiFrameOutput {
     let playlist_slice = if !state.mini_player
         && (state.playlist.open || (state.anim.playlist_closing && state.anim.playlist_t < 1.0))
     {
-            let pl_cp = b.checkpoint();
-            let slice = build_playlist_sidebar(&mut b, state, &bp, &theme, w, h);
-            let slide_x = if state.playlist.open {
-                (1.0 - playlist_eased) * raw_pw
-            } else {
-                playlist_eased * raw_pw
-            };
-            if slide_x.abs() > 0.05 {
-                b.apply_subtree_anim(
-                    pl_cp,
-                    w - raw_pw,
-                    0.0,
-                    KeyframeSample {
-                        translate_x: slide_x,
-                        ..Default::default()
-                    },
-                    false,
-                );
-            }
-            if state.anim.playlist_closing {
-                b.hit_regions.truncate(pl_cp.hit);
-            }
-            slice
+        let pl_cp = b.checkpoint();
+        let slice = build_playlist_sidebar(&mut b, state, &bp, &theme, w, h);
+        let slide_x = if state.playlist.open {
+            (1.0 - playlist_eased) * raw_pw
         } else {
-            VirtualSlice::default()
+            playlist_eased * raw_pw
         };
+        if slide_x.abs() > 0.05 {
+            b.apply_subtree_anim(
+                pl_cp,
+                w - raw_pw,
+                0.0,
+                KeyframeSample {
+                    translate_x: slide_x,
+                    ..Default::default()
+                },
+                false,
+            );
+        }
+        if state.anim.playlist_closing {
+            b.hit_regions.truncate(pl_cp.hit);
+        }
+        slice
+    } else {
+        VirtualSlice::default()
+    };
 
     // 6. OSDs, Recording Indicator (burst vs flush bezel tab), Screenshot Preview / Carousel, Toasts, Drop
     build_overlays(&mut b, state, &bp, &theme, w, h, playlist_w);
@@ -2382,7 +2402,12 @@ fn build_mini_player_overlay(
         b.push_text(
             format!("{id}-label"),
             ZIndex::CONTROLS_BAR,
-            RectPx::new(srect.x, srect.y + (skip_sz - 12.0) * 0.5 + 0.5, skip_sz, 12.0),
+            RectPx::new(
+                srect.x,
+                srect.y + (skip_sz - 12.0) * 0.5 + 0.5,
+                skip_sz,
+                12.0,
+            ),
             step_text,
             FontRole::Ui,
             step_font_sz,
@@ -3842,7 +3867,12 @@ fn draw_playlist_row_content(
         b.push_gradient(
             format!("{id_prefix}-shadow-bottom"),
             z,
-            RectPx::new(row_rect.x, row_rect.y + row_rect.height, row_rect.width, 10.0),
+            RectPx::new(
+                row_rect.x,
+                row_rect.y + row_rect.height,
+                row_rect.width,
+                10.0,
+            ),
             rgba(0, 0, 0, 0.42),
             rgba(0, 0, 0, 0.0),
             180.0,
@@ -3909,7 +3939,12 @@ fn draw_playlist_row_content(
     }
 
     // Left wider 3-dot + 3-bar drag grip handle
-    let grip_rect = RectPx::new(row_rect.x + 8.0, row_rect.y + 5.0, 28.0, row_rect.height - 10.0);
+    let grip_rect = RectPx::new(
+        row_rect.x + 8.0,
+        row_rect.y + 5.0,
+        28.0,
+        row_rect.height - 10.0,
+    );
     let grip_hovered = !is_floating && b.is_hovered(HitTarget::PlaylistDragHandle(orig_idx));
     if is_active || grip_hovered {
         b.push_solid(
@@ -4069,13 +4104,17 @@ fn draw_playlist_row_content(
             clip_rect,
             CursorHint::Grab,
         );
-        b.push_hit_clipped(
-            HitTarget::PlaylistRowRemove(orig_idx),
-            z + 1,
-            rm_rect,
-            clip_rect,
-            CursorHint::Pointer,
-        );
+        // Only register the remove hit target when the remove button is visible so
+        // clicking near the right edge of an unhovered row never deletes it blindly.
+        if row_hovered || is_active {
+            b.push_hit_clipped(
+                HitTarget::PlaylistRowRemove(orig_idx),
+                z + 1,
+                rm_rect,
+                clip_rect,
+                CursorHint::Pointer,
+            );
+        }
     }
 }
 
@@ -4123,8 +4162,7 @@ fn build_playlist_sidebar(
         panel_rect,
         CursorHint::Default,
     );
-    let resize_active =
-        state.playlist.resizing || b.is_hovered(HitTarget::PlaylistResizeHandle);
+    let resize_active = state.playlist.resizing || b.is_hovered(HitTarget::PlaylistResizeHandle);
     b.push_solid(
         "playlist-sidebar-border",
         ZIndex::PLAYLIST_SIDEBAR + 2,
@@ -4142,7 +4180,12 @@ fn build_playlist_sidebar(
     b.push_hit(
         HitTarget::PlaylistResizeHandle,
         ZIndex::PLAYLIST_SIDEBAR + 2,
-        RectPx::new((px - 4.0).max(0.0), 0.0, 8.0, h),
+        RectPx::new(
+            (px - 2.5).max(0.0),
+            TITLEBAR_HEIGHT,
+            5.0,
+            (h - TITLEBAR_HEIGHT).max(0.0),
+        ),
         CursorHint::ResizeEw,
     );
 
@@ -4354,7 +4397,8 @@ fn build_playlist_sidebar(
                         .get(orig_idx)
                         .copied()
                         .unwrap_or(0.0);
-                    let row_rect = RectPx::new(list_rect.x, base_y + offset_y, list_rect.width, 39.0);
+                    let row_rect =
+                        RectPx::new(list_rect.x, base_y + offset_y, list_rect.width, 39.0);
                     let row_hovered = !is_dragging
                         && (b.is_hovered(HitTarget::PlaylistRow(orig_idx))
                             || b.is_hovered(HitTarget::PlaylistDragHandle(orig_idx))
@@ -4384,14 +4428,24 @@ fn build_playlist_sidebar(
                     (list_rect.width - 8.0).max(20.0),
                     37.0,
                 );
+                let pocket_fill = if theme.mode == ThemeMode::Oled {
+                    rgba(255, 255, 255, 0.08)
+                } else {
+                    rgba(0, 0, 0, 0.28)
+                };
+                let pocket_border = if theme.mode == ThemeMode::Oled {
+                    with_alpha(theme.accent, 0.45)
+                } else {
+                    with_alpha(theme.accent, 0.28)
+                };
                 b.push_solid(
                     "playlist-drop-pocket",
                     ZIndex::PLAYLIST_SIDEBAR,
                     pocket_rect,
-                    rgba(0, 0, 0, 0.28),
+                    pocket_fill,
                     [4.0; 4],
-                    0.0,
-                    [0.0; 4],
+                    1.0,
+                    pocket_border,
                     Some(list_rect),
                 );
                 b.push_gradient(
@@ -4601,7 +4655,14 @@ fn build_overlays(
         let vol_str = format!("Volume {}%", state.volume_osd.percent);
         let font_sz = 28.0;
         let letter_sp = -0.28;
-        let text_w = measure_text_width(&vol_str, FontRole::Ui, font_sz, 500, letter_sp, state.font_config);
+        let text_w = measure_text_width(
+            &vol_str,
+            FontRole::Ui,
+            font_sz,
+            500,
+            letter_sp,
+            state.font_config,
+        );
         let right_offset = 28.0 + playlist_w;
         let base_x = (w - right_offset - text_w).max(8.0);
         let text_rect = RectPx::new(base_x, top, text_w + 4.0, 34.0);
@@ -4742,7 +4803,8 @@ fn build_overlays(
         let (pill_w, cur_w, tot_w) = if let Some((cur, tot)) = split_parts {
             let tot_str = format!("/ {tot}");
             let cw = measure_text_width(cur, FontRole::Mono, 13.5, 600, 0.0, state.font_config);
-            let tw = measure_text_width(&tot_str, FontRole::Mono, 13.5, 500, 0.0, state.font_config);
+            let tw =
+                measure_text_width(&tot_str, FontRole::Mono, 13.5, 500, 0.0, state.font_config);
             ((16.0 + cw + 5.0 + tw + 16.0).max(96.0), cw, tw)
         } else {
             let lw = measure_text_width(
@@ -5016,10 +5078,7 @@ fn build_overlays(
         let right = 28.0 + playlist_w;
         let (prefix, range_text) = match state.ab_loop {
             AbLoopState::Off => ("", String::new()),
-            AbLoopState::PointASet(a_ms) => (
-                "A:",
-                UiState::format_time((a_ms as f64) / 1000.0),
-            ),
+            AbLoopState::PointASet(a_ms) => ("A:", UiState::format_time((a_ms as f64) / 1000.0)),
             AbLoopState::Active(a_ms, b_ms) => (
                 "A–B",
                 format!(
@@ -5029,9 +5088,16 @@ fn build_overlays(
                 ),
             ),
         };
-        let prefix_w = measure_text_width(prefix, FontRole::Mono, 11.5, 600, 0.0, state.font_config);
-        let range_w =
-            measure_text_width(&range_text, FontRole::Mono, 11.5, 600, 0.0, state.font_config);
+        let prefix_w =
+            measure_text_width(prefix, FontRole::Mono, 11.5, 600, 0.0, state.font_config);
+        let range_w = measure_text_width(
+            &range_text,
+            FontRole::Mono,
+            11.5,
+            600,
+            0.0,
+            state.font_config,
+        );
         let pw = 11.0 + 7.0 + 7.0 + prefix_w + 6.0 + range_w + 11.0;
         let ph = 30.0;
         let rect = RectPx::new((w - right - pw).max(8.0), 102.0, pw, ph);
@@ -5289,7 +5355,14 @@ fn build_overlays(
             let secs = (elapsed_ds % 600) / 10;
             let tenths = elapsed_ds % 10;
             let timer_str = format!("{mins:02}:{secs:02}.{tenths}");
-            let timer_w = measure_text_width(&timer_str, FontRole::Mono, 12.0, 700, 0.36, state.font_config);
+            let timer_w = measure_text_width(
+                &timer_str,
+                FontRole::Mono,
+                12.0,
+                700,
+                0.36,
+                state.font_config,
+            );
             let notch_h = 30.0;
             let notch_w = (12.0 + 7.0 + 9.0 + timer_w + 10.0 + 1.0 + 10.0 + 20.0 + 8.0).max(122.0);
             let rect = RectPx::new((main_w - notch_w) * 0.5, 0.0, notch_w, notch_h);
@@ -6364,7 +6437,14 @@ fn build_overlays(
                 tone: InfoToastTone::Neutral,
             }
         };
-        let text_w = measure_text_width(&display_msg, FontRole::Ui, 13.0, 500, 0.0, state.font_config);
+        let text_w = measure_text_width(
+            &display_msg,
+            FontRole::Ui,
+            13.0,
+            500,
+            0.0,
+            state.font_config,
+        );
         let ver_str = toast.version_tag.as_deref().map(|v| {
             if v.starts_with('v') {
                 v.to_string()
@@ -6381,7 +6461,8 @@ fn build_overlays(
             "Update"
         };
         let action_w = if is_update_avail {
-            let lbl_w = measure_text_width(action_lbl, FontRole::Ui, 11.5, 600, 0.0, state.font_config);
+            let lbl_w =
+                measure_text_width(action_lbl, FontRole::Ui, 11.5, 600, 0.0, state.font_config);
             if toast.downloading {
                 (10.0 + 12.0 + 6.0 + lbl_w + 10.0).max(86.0)
             } else {
@@ -6412,8 +6493,7 @@ fn build_overlays(
         let actions_group_w: f32 = if action_widths.is_empty() {
             0.0
         } else {
-            action_widths.iter().sum::<f32>()
-                + (action_widths.len().saturating_sub(1) as f32) * 6.0
+            action_widths.iter().sum::<f32>() + (action_widths.len().saturating_sub(1) as f32) * 6.0
         };
         let actions_slot_w = if actions_group_w > 0.0 {
             actions_group_w + 10.0
@@ -6424,8 +6504,9 @@ fn build_overlays(
         let wrap_line_h = (13.0_f32 * 1.35).round();
         let (tw, th, is_multiline, text_box_h, err_actions_stacked) = if is_update_avail {
             let ver_slot = if ver_w > 0.0 { ver_w + 8.0 } else { 0.0 };
-            let width = (12.0 + 16.0 + 9.0 + text_w + ver_slot + 10.0 + action_w + 6.0 + 20.0 + 10.0)
-                .clamp(240.0, (w - 24.0).min(560.0));
+            let width =
+                (12.0 + 16.0 + 9.0 + text_w + ver_slot + 10.0 + action_w + 6.0 + 20.0 + 10.0)
+                    .clamp(240.0, (w - 24.0).min(560.0));
             (width, 38.0, false, 18.0, false)
         } else if is_update_ok {
             let width = (14.0 + 16.0 + 9.0 + text_w + 8.0 + 20.0 + 10.0)
@@ -6500,11 +6581,7 @@ fn build_overlays(
                 );
                 let multi = lines > 1;
                 let width = (chrome_w + mw + 4.0).clamp(160.0, max_info_w);
-                let height = if multi {
-                    (mh + 16.0).max(46.0)
-                } else {
-                    36.0
-                };
+                let height = if multi { (mh + 16.0).max(46.0) } else { 36.0 };
                 (width, height, multi, mh, false)
             }
         };
@@ -6543,7 +6620,12 @@ fn build_overlays(
                 rgba_f32_to_u8(theme.accent),
                 Some(rect),
             );
-            let close_r = RectPx::new(rect.x + rect.width - 30.0, rect.y + (th - 20.0) * 0.5, 20.0, 20.0);
+            let close_r = RectPx::new(
+                rect.x + rect.width - 30.0,
+                rect.y + (th - 20.0) * 0.5,
+                20.0,
+                20.0,
+            );
             let act_r = RectPx::new(
                 close_r.x - 6.0 - action_w,
                 rect.y + (th - 24.0) * 0.5,
@@ -6559,7 +6641,12 @@ fn build_overlays(
             b.push_text(
                 format!("toast-msg-{}", toast.id),
                 ZIndex::TOAST_CONTAINER,
-                RectPx::new(msg_x, rect.y + (th - 18.0) * 0.5, (msg_w + 2.0).min(msg_max_w), 18.0),
+                RectPx::new(
+                    msg_x,
+                    rect.y + (th - 18.0) * 0.5,
+                    (msg_w + 2.0).min(msg_max_w),
+                    18.0,
+                ),
                 display_msg,
                 FontRole::Ui,
                 13.0,
@@ -6573,7 +6660,9 @@ fn build_overlays(
                     let ver_r = RectPx::new(
                         msg_x + msg_w + 8.0,
                         rect.y + (th - 20.0) * 0.5,
-                        ver_w.max(32.0).min((act_r.x - 8.0 - (msg_x + msg_w + 8.0)).max(0.0)),
+                        ver_w
+                            .max(32.0)
+                            .min((act_r.x - 8.0 - (msg_x + msg_w + 8.0)).max(0.0)),
                         20.0,
                     );
                     b.push_solid(
@@ -6589,7 +6678,12 @@ fn build_overlays(
                     b.push_text(
                         format!("toast-ver-txt-{}", toast.id),
                         ZIndex::TOAST_CONTAINER,
-                        RectPx::new(ver_r.x + 2.0, ver_r.y + 2.0, (ver_r.width - 4.0).max(0.0), 16.0),
+                        RectPx::new(
+                            ver_r.x + 2.0,
+                            ver_r.y + 2.0,
+                            (ver_r.width - 4.0).max(0.0),
+                            16.0,
+                        ),
                         ver.clone(),
                         FontRole::Mono,
                         10.5,
@@ -6680,7 +6774,11 @@ fn build_overlays(
                 SvgId::ToastUpdateClose,
                 SvgVariant::Default,
                 RectPx::new(close_r.x + 4.5, close_r.y + 4.5, 11.0, 11.0),
-                if close_hov { [255; 4] } else { [255, 255, 255, 150] },
+                if close_hov {
+                    [255; 4]
+                } else {
+                    [255, 255, 255, 150]
+                },
                 Some(rect),
             );
             b.push_hit(
@@ -6699,7 +6797,12 @@ fn build_overlays(
                 [0x34, 0xd3, 0x99, 255],
                 Some(rect),
             );
-            let close_r = RectPx::new(rect.x + rect.width - 30.0, rect.y + (th - 20.0) * 0.5, 20.0, 20.0);
+            let close_r = RectPx::new(
+                rect.x + rect.width - 30.0,
+                rect.y + (th - 20.0) * 0.5,
+                20.0,
+                20.0,
+            );
             b.push_text(
                 format!("toast-msg-{}", toast.id),
                 ZIndex::TOAST_CONTAINER,
@@ -6736,7 +6839,11 @@ fn build_overlays(
                 SvgId::ToastUpdateClose,
                 SvgVariant::Default,
                 RectPx::new(close_r.x + 4.5, close_r.y + 4.5, 11.0, 11.0),
-                if close_hov { [255; 4] } else { [255, 255, 255, 150] },
+                if close_hov {
+                    [255; 4]
+                } else {
+                    [255, 255, 255, 150]
+                },
                 Some(rect),
             );
             b.push_hit(
@@ -6791,7 +6898,11 @@ fn build_overlays(
                 SvgId::ToastErrorClose,
                 SvgVariant::Default,
                 RectPx::new(close_r.x + 4.5, close_r.y + 4.5, 11.0, 11.0),
-                if close_hov { [255; 4] } else { [255, 255, 255, 150] },
+                if close_hov {
+                    [255; 4]
+                } else {
+                    [255, 255, 255, 150]
+                },
                 Some(rect),
             );
             b.push_hit(
@@ -6806,7 +6917,10 @@ fn build_overlays(
                     .min((rect.x + rect.width - 12.0 - actions_group_w).max(rect.x + 12.0));
                 (start_x, rect.y + 10.0 + text_box_h + 8.0)
             } else {
-                (close_r.x - 8.0 - actions_group_w, rect.y + (th - 24.0) * 0.5)
+                (
+                    close_r.x - 8.0 - actions_group_w,
+                    rect.y + (th - 24.0) * 0.5,
+                )
             };
             let mut cur_x = actions_start_x;
             for (idx, (act, aw)) in toast.actions.iter().zip(action_widths.iter()).enumerate() {
@@ -6919,7 +7033,12 @@ fn build_overlays(
                     ZIndex::TOAST_CONTAINER,
                     ico.svg,
                     SvgVariant::Default,
-                    RectPx::new(msg_x, rect.y + (th - ico.height) * 0.5, ico.width, ico.height),
+                    RectPx::new(
+                        msg_x,
+                        rect.y + (th - ico.height) * 0.5,
+                        ico.width,
+                        ico.height,
+                    ),
                     ico.tint,
                     Some(rect),
                 );
@@ -6935,12 +7054,7 @@ fn build_overlays(
                 b.push_text_wrapped(
                     format!("toast-msg-{}", toast.id),
                     ZIndex::TOAST_CONTAINER,
-                    RectPx::new(
-                        msg_x,
-                        rect.y + (th - text_box_h) * 0.5,
-                        avail_w,
-                        text_box_h,
-                    ),
+                    RectPx::new(msg_x, rect.y + (th - text_box_h) * 0.5, avail_w, text_box_h),
                     display_msg,
                     FontRole::Ui,
                     13.0,
@@ -7095,10 +7209,13 @@ fn build_modal(
     } else {
         0.85
     }) * backdrop_fade;
+    let is_light = state.theme == ThemeMode::Light;
+    let backdrop_y = if is_light { TITLEBAR_HEIGHT } else { 0.0 };
+    let backdrop_rect = RectPx::new(0.0, backdrop_y, w, (h - backdrop_y).max(0.0));
     b.push_solid(
         "modal-backdrop",
         ZIndex::MODAL_OVERLAY,
-        RectPx::new(0.0, 0.0, w, h),
+        backdrop_rect,
         rgba(0, 0, 0, backdrop_alpha),
         [0.0; 4],
         0.0,
@@ -7108,12 +7225,10 @@ fn build_modal(
     b.push_hit(
         HitTarget::ModalBackdrop,
         ZIndex::MODAL_OVERLAY,
-        RectPx::new(0.0, 0.0, w, h),
+        backdrop_rect,
         CursorHint::Default,
     );
     let modal_panel_cp = b.checkpoint();
-
-    let is_light = state.theme == ThemeMode::Light;
     let card_bg = if is_light {
         rgba(0, 0, 0, 0.025)
     } else {
@@ -7805,7 +7920,8 @@ fn build_modal(
                 );
                 b.push_hit(target, z, r, CursorHint::Pointer);
             }
-            let custom_r = RectPx::new(cx, panel_rect.y + panel_rect.height - 68.0, cw, 50.0);
+            let custom_y = (panel_rect.y + 304.0).max(panel_rect.y + panel_rect.height - 68.0);
+            let custom_r = RectPx::new(cx, custom_y, cw, 50.0);
             b.push_solid(
                 "speed-custom-card",
                 z,
@@ -7895,6 +8011,37 @@ fn build_modal(
                 TextAlign::Center,
                 Some(panel_rect),
             );
+
+            let content_bottom = (custom_r.y + custom_r.height + 18.0) - panel_rect.y;
+            let max_scroll = (content_bottom - panel_rect.height).max(0.0);
+            if max_scroll > 0.5 {
+                let body_clip = RectPx::new(
+                    panel_rect.x,
+                    panel_rect.y + header_h + 1.0,
+                    panel_rect.width,
+                    (panel_rect.height - header_h - 2.0).max(40.0),
+                );
+                let scroll_y = state.modal_scroll_y.clamp(0.0, max_scroll);
+                b.scroll_and_clip_subtree(compact_modal_body_cp, scroll_y, body_clip, panel_rect);
+                let track_h_sb = (body_clip.height - 8.0).max(20.0);
+                let thumb_h = ((body_clip.height / (body_clip.height + max_scroll)) * track_h_sb)
+                    .clamp(24.0, track_h_sb);
+                let thumb_y = body_clip.y + 4.0 + (scroll_y / max_scroll) * (track_h_sb - thumb_h);
+                b.push_solid(
+                    "speed-scroll-thumb",
+                    z + 1,
+                    RectPx::new(panel_rect.x + panel_rect.width - 7.0, thumb_y, 4.0, thumb_h),
+                    if is_light {
+                        rgba(0, 0, 0, 0.20)
+                    } else {
+                        rgba(255, 255, 255, 0.18)
+                    },
+                    [2.0; 4],
+                    0.0,
+                    [0.0; 4],
+                    Some(body_clip),
+                );
+            }
         }
         ModalId::Subtitles => {
             let cx = panel_rect.x + 18.0;
@@ -10954,7 +11101,7 @@ fn build_modal(
                 let picker_w = 170.0_f32.min((cw - 104.0).max(120.0));
                 let picker_btn = RectPx::new(cx + cw - picker_w, cy, picker_w, 30.0);
                 let picker_hovered = b.is_hovered(HitTarget::BgEffectPickerToggle);
-                let picker_bg = if picker_hovered {
+                let picker_bg = if picker_hovered || state.bg_accordion_open {
                     if is_light {
                         rgba(0, 0, 0, 0.10)
                     } else {
@@ -11173,9 +11320,16 @@ fn build_modal(
                 let Some(ctrl) = BG_CONTROLS_CATALOG.iter().find(|c| c.id == ctrl_id) else {
                     return;
                 };
-                let row_h = match ctrl.input_type {
-                    BgControlInputType::Color => 49.0,
-                    _ => 42.0,
+                let row_h = if state.welcome_background == WelcomeBackgroundKind::Gridmotion {
+                    match ctrl.input_type {
+                        BgControlInputType::Color => 44.0,
+                        _ => 38.0,
+                    }
+                } else {
+                    match ctrl.input_type {
+                        BgControlInputType::Color => 49.0,
+                        _ => 42.0,
+                    }
                 };
                 if *cy_ref + row_h > body_clip.y && *cy_ref < body_clip.y + body_clip.height {
                     let row_lbl = ctrl.label.to_uppercase();
@@ -11426,26 +11580,36 @@ fn build_modal(
                                 Some(body_clip),
                             );
                             let ratio_lbl = match state.gridmotion_cfg.aspect_ratio {
-                                hybrid_shaders::GridAspectRatio::Ratio16x9 => "16:9 Widescreen",
-                                hybrid_shaders::GridAspectRatio::Ratio1x1 => "1:1 Square",
-                                hybrid_shaders::GridAspectRatio::Ratio3x4 => "3:4 Portrait",
-                                hybrid_shaders::GridAspectRatio::Ratio4x3 => "4:3 Standard",
-                                hybrid_shaders::GridAspectRatio::Auto => "Auto Fill",
+                                hybrid_shaders::GridAspectRatio::Ratio16x9 => "16:9 (Widescreen)",
+                                hybrid_shaders::GridAspectRatio::Ratio1x1 => "1:1 (Square)",
+                                hybrid_shaders::GridAspectRatio::Ratio3x4 => "3:4 (Portrait)",
+                                hybrid_shaders::GridAspectRatio::Ratio4x3 => "4:3 (Standard)",
+                                hybrid_shaders::GridAspectRatio::Auto => "Auto",
                             };
                             let sel_r = RectPx::new(
                                 cx + 116.0,
                                 *cy_ref + 3.0,
                                 (cw - 116.0).max(96.0),
-                                36.0,
+                                32.0,
                             );
+                            let sel_bg = if is_light {
+                                rgba(255, 255, 255, 0.90)
+                            } else {
+                                rgba(8, 12, 26, 0.68)
+                            };
+                            let sel_br = if is_light {
+                                theme.border_focus
+                            } else {
+                                rgba(255, 255, 255, 0.22)
+                            };
                             b.push_solid(
                                 format!("bg-ctrl-sel-{}", ctrl.id),
                                 z,
                                 sel_r,
-                                rgba(8, 12, 26, 0.68),
-                                [12.0; 4],
+                                sel_bg,
+                                [10.0; 4],
                                 1.0,
-                                rgba(255, 255, 255, 0.22),
+                                sel_br,
                                 Some(body_clip),
                             );
                             b.push_text(
@@ -11453,13 +11617,13 @@ fn build_modal(
                                 z,
                                 RectPx::new(
                                     sel_r.x + 12.0,
-                                    sel_r.y + 9.0,
+                                    sel_r.y + 7.0,
                                     sel_r.width - 36.0,
                                     18.0,
                                 ),
                                 ratio_lbl,
                                 FontRole::Ui,
-                                12.5,
+                                12.0,
                                 600,
                                 theme.text_primary,
                                 TextAlign::Left,
@@ -11472,7 +11636,7 @@ fn build_modal(
                                 SvgVariant::Default,
                                 RectPx::new(
                                     sel_r.x + sel_r.width - 24.0,
-                                    sel_r.y + 11.0,
+                                    sel_r.y + 9.0,
                                     14.0,
                                     14.0,
                                 ),
@@ -11716,6 +11880,29 @@ fn build_modal(
             }
 
             b.clip_hits_since(bg_hits_start, body_clip);
+            let bg_max_scroll = bg_settings_scroll_max(state);
+            if bg_max_scroll > 0.5 {
+                let track_h_sb = (body_clip.height - 12.0).max(20.0);
+                let thumb_h = ((body_clip.height / (body_clip.height + bg_max_scroll))
+                    * track_h_sb)
+                    .clamp(24.0, track_h_sb);
+                let thumb_y =
+                    body_clip.y + 6.0 + (scroll_y / bg_max_scroll) * (track_h_sb - thumb_h);
+                b.push_solid(
+                    "bg-settings-scroll-thumb",
+                    z + 1,
+                    RectPx::new(panel_rect.x + panel_rect.width - 8.0, thumb_y, 4.0, thumb_h),
+                    if is_light {
+                        rgba(0, 0, 0, 0.22)
+                    } else {
+                        rgba(255, 255, 255, 0.22)
+                    },
+                    [2.0; 4],
+                    0.0,
+                    [0.0; 4],
+                    Some(body_clip),
+                );
+            }
             // Apply `bgSectionIn` BEFORE `#bgAccordionPopover` so the sibling popover is not captured
             // and live clicks are preserved during the enter transition.
             if state.anim.bg_section_t < 0.999 {
@@ -11748,40 +11935,48 @@ fn build_modal(
                 let snap = |v: f32| -> f32 { (v * dpr).round() / dpr };
                 let border_1px = (1.0 * dpr).floor().max(1.0) / dpr;
                 let stacked_vertical = bp.max_w_640;
+                let compact_hdr = stacked_vertical && h <= 420.0;
                 let left_room = panel_rect.x - 30.0;
                 let max_side_w = left_room.max(140.0);
+                let pop_hdr_overhead = if compact_hdr { 62.0 } else { 97.6 };
                 let (pop_x_raw, pop_w_raw, pop_bottom, gallery_h) = if stacked_vertical {
                     // `@media (max-width: 640px)` (`settings.css:2276-2280`):
                     // vertical column layout; keep side-by-side left of BgSettings when >=140px fits
-                    // so BgSettings body is not obscured, otherwise fit cleanly within `main_w`.
+                    // and fit strictly between titlebar (`40px`) and bottom controls (`h - 76px`).
                     let pw = if left_room >= 140.0 {
                         left_room.min(260.0)
                     } else {
                         (w - playlist_w - 32.0).max(180.0)
                     };
-                    let col_h = (5.0_f32 * 44.0 + 4.0 * 6.0 + 8.0).min((h - 190.0).max(160.0));
-                    (16.0, pw, 72.0, col_h)
+                    let max_pop_h = (h - 78.0 - 40.0).max(150.0);
+                    let col_h = (5.0_f32 * 64.0 + 4.0 * 6.0 + 8.0)
+                        .min((max_pop_h - pop_hdr_overhead).max(110.0));
+                    (16.0, pw, 78.0, col_h)
                 } else if bp.max_w_950 {
                     let avail = if left_room >= 140.0 {
                         left_room.min((w - playlist_w - panel_rect.width - 44.0).max(140.0))
                     } else {
                         (w - playlist_w - 32.0).max(180.0)
                     };
-                    (16.0, avail, 72.0, (h - 210.0).clamp(120.0, 200.0))
+                    let max_gh = (h - 80.0 - 44.0 - pop_hdr_overhead).max(100.0);
+                    (16.0, avail, 78.0, 200.0_f32.min(max_gh))
                 } else {
                     let pw = (w - 410.0)
                         .min(w - 32.0)
                         .min(max_side_w)
                         .clamp(140.0, 860.0);
                     let px = (panel_rect.x - 14.0 - pw).max(16.0);
-                    (px, pw, 80.0, 240.0)
+                    // On short wide viewports (e.g. 1280x420), cap gallery_h so the popover stays
+                    // cleanly above the bottom playback controls while remaining 240px at 720p+.
+                    let max_gh = (h - 80.0 - 44.0 - pop_hdr_overhead).max(110.0);
+                    (px, pw, 80.0, 240.0_f32.min(max_gh))
                 };
                 let pop_x = snap(pop_x_raw);
                 let pop_w = snap(pop_w_raw);
-                let pop_h = 16.0 + 45.6 + 14.0 + gallery_h + 22.0;
+                let pop_h = pop_hdr_overhead + gallery_h;
                 let pop_rect = RectPx::new(
                     pop_x,
-                    snap((h - pop_bottom - pop_h).max(48.0)),
+                    snap((h - pop_bottom - pop_h).max(40.0)),
                     pop_w,
                     pop_h,
                 );
@@ -11805,7 +12000,6 @@ fn build_modal(
                         last.glass.inset_highlight = [0.0; 4];
                     }
                     last.glass.apply_backdrop_dim(backdrop_alpha);
-                    last.glass.shadow_color[3] *= 0.5;
                     last.glass.border_width = border_1px;
                 }
                 b.push_hit(
@@ -11814,38 +12008,46 @@ fn build_modal(
                     pop_rect,
                     CursorHint::Default,
                 );
-                let content_left = pop_rect.x + border_1px + snap(18.0);
+                let content_left =
+                    pop_rect.x + border_1px + snap(if compact_hdr { 12.0 } else { 18.0 });
                 b.push_text(
                     "bg-pop-title",
                     ZIndex::BG_ACCORDION_POPOVER,
-                    RectPx::new(content_left, pop_rect.y + 18.0, pop_rect.width - 70.0, 20.0),
+                    RectPx::new(
+                        content_left,
+                        pop_rect.y + if compact_hdr { 10.0 } else { 18.0 },
+                        pop_rect.width - 56.0,
+                        20.0,
+                    ),
                     "Background Effects",
                     FontRole::Display,
-                    14.0,
+                    if compact_hdr { 13.0 } else { 14.0 },
                     700,
                     theme.text_primary,
                     TextAlign::Left,
                     Some(pop_rect),
                 );
-                b.push_text(
-                    "bg-pop-sub",
-                    ZIndex::BG_ACCORDION_POPOVER,
-                    RectPx::new(content_left, pop_rect.y + 40.5, pop_rect.width - 70.0, 16.0),
-                    "Select an effect to customize parameters",
-                    FontRole::Ui,
-                    11.0,
-                    400,
-                    chameleon.fg_dim,
-                    TextAlign::Left,
-                    Some(pop_rect),
-                );
+                if !compact_hdr {
+                    b.push_text(
+                        "bg-pop-sub",
+                        ZIndex::BG_ACCORDION_POPOVER,
+                        RectPx::new(content_left, pop_rect.y + 40.5, pop_rect.width - 70.0, 16.0),
+                        "Select an effect to customize parameters",
+                        FontRole::Ui,
+                        11.0,
+                        400,
+                        chameleon.fg_dim,
+                        TextAlign::Left,
+                        Some(pop_rect),
+                    );
+                }
                 b.push_solid(
                     "bg-pop-divider",
                     ZIndex::BG_ACCORDION_POPOVER,
                     RectPx::new(
                         content_left,
-                        pop_rect.y + 64.0,
-                        pop_rect.width - 36.0,
+                        pop_rect.y + if compact_hdr { 38.0 } else { 64.0 },
+                        pop_rect.width - if compact_hdr { 24.0 } else { 36.0 },
                         border_1px,
                     ),
                     divider_col,
@@ -11855,8 +12057,8 @@ fn build_modal(
                     Some(pop_rect),
                 );
                 let pop_close = RectPx::new(
-                    pop_rect.x + pop_rect.width - 44.0,
-                    pop_rect.y + 21.0,
+                    pop_rect.x + pop_rect.width - if compact_hdr { 34.0 } else { 44.0 },
+                    pop_rect.y + if compact_hdr { 7.0 } else { 21.0 },
                     26.0,
                     26.0,
                 );
@@ -11938,13 +12140,22 @@ fn build_modal(
                     target_reveals
                 };
                 let weight_sum: f32 = weights.iter().sum();
-                let gap = 8.0;
+                let gap = if compact_hdr {
+                    4.0
+                } else if stacked_vertical {
+                    6.0
+                } else {
+                    8.0
+                };
                 let avail_w = (pop_rect.width - 38.0 - gap * 4.0).max(120.0);
                 let content_avail = (avail_w - 2.0 * kinds.len() as f32).max(20.0);
                 let horiz_card_h = snap((gallery_h - 8.0).max(80.0));
-                let vert_card_w = snap((pop_rect.width - 38.0).max(160.0));
-                let vert_card_h = snap(((gallery_h - 8.0 - gap * 4.0) / 5.0).max(64.0));
-                let card_y = snap(pop_rect.y + 83.2);
+                let vert_pad_x = if compact_hdr { 24.0 } else { 38.0 };
+                let vert_card_w = snap((pop_rect.width - vert_pad_x).max(120.0));
+                let vert_card_h = snap(
+                    ((gallery_h - if compact_hdr { 4.0 } else { 8.0 } - gap * 4.0) / 5.0).max(24.0),
+                );
+                let card_y = snap(pop_rect.y + if compact_hdr { 46.0 } else { 83.2 });
                 let mut cur_x = content_left;
                 let mut cur_y = card_y;
                 for (idx, ((kind, check_svg, name, desc), flex_w)) in
@@ -11971,32 +12182,9 @@ fn build_modal(
                         reveals[idx].clamp(0.0, 1.0)
                     };
                     if is_sel {
-                        let mut drop_shadow = GlassRect::new(
-                            card_rect.x,
-                            card_rect.y,
-                            card_rect.width,
-                            card_rect.height,
-                            12.0,
-                            theme.mode,
-                        );
-                        drop_shadow.blur_px = 0.0;
-                        drop_shadow.saturation = 1.0;
-                        drop_shadow.fill_color_0 = [0.0; 4];
-                        drop_shadow.fill_color_1 = [0.0; 4];
-                        drop_shadow.border_width = 0.0;
-                        drop_shadow.inset_highlight = [0.0; 4];
-                        drop_shadow.shadow_offset = [0.0, 10.0];
-                        drop_shadow.shadow_blur = 28.0;
-                        drop_shadow.shadow_spread = 0.0;
-                        drop_shadow.shadow_color = rgba(0, 0, 0, 0.30);
-                        b.push_custom_glass(
-                            format!("bg-card-drop-{kind:?}"),
-                            ZIndex::BG_ACCORDION_POPOVER,
-                            drop_shadow,
-                            None,
-                            Some(pop_rect),
-                        );
-
+                        // CSS paints earlier box-shadow layers on top of later ones
+                        // (`0 10px 28px rgba(0,0,0,0.6), 0 0 16px rgba(229,9,20,0.35)`),
+                        // so emit the red glow first and the dark bottom drop shadow over it.
                         let mut glow = GlassRect::new(
                             card_rect.x,
                             card_rect.y,
@@ -12014,11 +12202,37 @@ fn build_modal(
                         glow.shadow_offset = [0.0, 0.0];
                         glow.shadow_blur = 16.0;
                         glow.shadow_spread = 0.0;
-                        glow.shadow_color = with_alpha(theme.accent, 0.14);
+                        glow.shadow_color = with_alpha(theme.accent, 0.32);
                         b.push_custom_glass(
                             format!("bg-card-glow-{kind:?}"),
                             ZIndex::BG_ACCORDION_POPOVER,
                             glow,
+                            None,
+                            Some(pop_rect),
+                        );
+
+                        let mut drop_shadow = GlassRect::new(
+                            card_rect.x,
+                            card_rect.y,
+                            card_rect.width,
+                            card_rect.height,
+                            12.0,
+                            theme.mode,
+                        );
+                        drop_shadow.blur_px = 0.0;
+                        drop_shadow.saturation = 1.0;
+                        drop_shadow.fill_color_0 = [0.0; 4];
+                        drop_shadow.fill_color_1 = [0.0; 4];
+                        drop_shadow.border_width = 0.0;
+                        drop_shadow.inset_highlight = [0.0; 4];
+                        drop_shadow.shadow_offset = [0.0, 10.0];
+                        drop_shadow.shadow_blur = 28.0;
+                        drop_shadow.shadow_spread = 0.0;
+                        drop_shadow.shadow_color = rgba(0, 0, 0, 0.60);
+                        b.push_custom_glass(
+                            format!("bg-card-drop-{kind:?}"),
+                            ZIndex::BG_ACCORDION_POPOVER,
+                            drop_shadow,
                             None,
                             Some(pop_rect),
                         );
@@ -12059,8 +12273,8 @@ fn build_modal(
                                 (rgba(5, 5, 8, 1.0), rgba(5, 5, 8, 1.0), 135.0)
                             }
                         };
-                        // Always render each effect's distinct preview gradient so unselected cards
-                        // are visually distinguishable rather than flat unlabeled `#050508` boxes.
+                        // Render each effect's distinct preview gradient so unselected cards
+                        // remain visually distinguishable (A-09).
                         b.push_gradient(
                             format!("bg-accordion-preview-{kind:?}"),
                             ZIndex::BG_ACCORDION_POPOVER,
@@ -12123,59 +12337,128 @@ fn build_modal(
                         );
                     }
                     if reveal > 0.01 {
-                        let slide_y = (1.0 - reveal) * 8.0;
+                        let compact_card = card_rect.height < 58.0;
+                        let slide_y = if compact_card {
+                            0.0
+                        } else {
+                            (1.0 - reveal) * 8.0
+                        };
+                        let grad_h = if compact_card {
+                            card_rect.height
+                        } else {
+                            61.0_f32.min(card_rect.height)
+                        };
                         let grad_rect = RectPx::new(
                             card_rect.x + border_1px,
-                            card_rect.y + card_rect.height - 72.0,
+                            card_rect.y + card_rect.height - grad_h,
                             card_rect.width - 2.0 * border_1px,
-                            72.0 - border_1px,
+                            (grad_h - border_1px).max(1.0),
                         );
-                        b.push_gradient(
-                            format!("bg-card-grad-{kind:?}"),
-                            ZIndex::BG_ACCORDION_POPOVER + 1,
-                            grad_rect,
-                            rgba(0, 0, 0, 0.94 * reveal),
-                            rgba(0, 0, 0, 0.0),
-                            0.0,
-                            [0.0, 0.0, 11.0, 11.0],
-                            0.0,
-                            [0.0; 4],
-                            Some(card_rect),
-                        );
-                        b.push_text(
-                            format!("bg-card-name-{kind:?}"),
-                            ZIndex::BG_ACCORDION_POPOVER + 1,
-                            RectPx::new(
-                                card_rect.x + 14.0,
-                                card_rect.y + card_rect.height - 50.0 + slide_y,
-                                (card_w - 28.0).max(16.0),
-                                18.0,
-                            ),
-                            name,
-                            FontRole::Display,
-                            13.0,
-                            700,
-                            [1.0, 1.0, 1.0, reveal],
-                            TextAlign::Left,
-                            Some(card_rect),
-                        );
-                        b.push_text(
-                            format!("bg-card-desc-{kind:?}"),
-                            ZIndex::BG_ACCORDION_POPOVER + 1,
-                            RectPx::new(
-                                card_rect.x + 14.0,
-                                card_rect.y + card_rect.height - 27.6 + slide_y,
-                                (card_w - 28.0).max(16.0),
-                                16.0,
-                            ),
-                            desc,
-                            FontRole::Ui,
-                            11.0,
-                            400,
-                            rgba(255, 255, 255, 0.82 * reveal),
-                            TextAlign::Left,
-                            Some(card_rect),
-                        );
+                        if compact_card {
+                            b.push_gradient(
+                                format!("bg-card-grad-{kind:?}"),
+                                ZIndex::BG_ACCORDION_POPOVER + 1,
+                                grad_rect,
+                                rgba(0, 0, 0, 0.65 * reveal),
+                                rgba(0, 0, 0, 0.0),
+                                0.0,
+                                [0.0, 0.0, 11.0, 11.0],
+                                0.0,
+                                [0.0; 4],
+                                Some(card_rect),
+                            );
+                        } else {
+                            // Exact 3-stop Electron CSS gradient (`settings.css:1805`):
+                            // `linear-gradient(0deg, rgba(0,0,0,0.94) 0%, rgba(0,0,0,0.60) 70%, transparent 100%)`
+                            let split_h = (grad_rect.height * 0.70).round().max(1.0);
+                            let top_h = (grad_rect.height - split_h).max(1.0);
+                            let bot_rect = RectPx::new(
+                                grad_rect.x,
+                                grad_rect.y + top_h,
+                                grad_rect.width,
+                                split_h,
+                            );
+                            let top_rect =
+                                RectPx::new(grad_rect.x, grad_rect.y, grad_rect.width, top_h);
+                            b.push_gradient(
+                                format!("bg-card-grad-{kind:?}"),
+                                ZIndex::BG_ACCORDION_POPOVER + 1,
+                                bot_rect,
+                                rgba(0, 0, 0, 0.94 * reveal),
+                                rgba(0, 0, 0, 0.60 * reveal),
+                                0.0,
+                                [0.0, 0.0, 11.0, 11.0],
+                                0.0,
+                                [0.0; 4],
+                                Some(card_rect),
+                            );
+                            b.push_gradient(
+                                format!("bg-card-grad-top-{kind:?}"),
+                                ZIndex::BG_ACCORDION_POPOVER + 1,
+                                top_rect,
+                                rgba(0, 0, 0, 0.60 * reveal),
+                                rgba(0, 0, 0, 0.0),
+                                0.0,
+                                [0.0; 4],
+                                0.0,
+                                [0.0; 4],
+                                Some(card_rect),
+                            );
+                        }
+                        if compact_card {
+                            b.push_text(
+                                format!("bg-card-name-{kind:?}"),
+                                ZIndex::BG_ACCORDION_POPOVER + 1,
+                                RectPx::new(
+                                    card_rect.x + 10.0,
+                                    card_rect.y + (card_rect.height - 16.0) * 0.5,
+                                    (card_w - 38.0).max(16.0),
+                                    16.0,
+                                ),
+                                name,
+                                FontRole::Display,
+                                11.5,
+                                700,
+                                [1.0, 1.0, 1.0, reveal],
+                                TextAlign::Left,
+                                Some(card_rect),
+                            );
+                        } else {
+                            b.push_text(
+                                format!("bg-card-name-{kind:?}"),
+                                ZIndex::BG_ACCORDION_POPOVER + 1,
+                                RectPx::new(
+                                    card_rect.x + 14.0,
+                                    card_rect.y + card_rect.height - 50.0 + slide_y,
+                                    (card_w - 28.0).max(16.0),
+                                    18.0,
+                                ),
+                                name,
+                                FontRole::Display,
+                                13.0,
+                                700,
+                                [1.0, 1.0, 1.0, reveal],
+                                TextAlign::Left,
+                                Some(card_rect),
+                            );
+                            b.push_text(
+                                format!("bg-card-desc-{kind:?}"),
+                                ZIndex::BG_ACCORDION_POPOVER + 1,
+                                RectPx::new(
+                                    card_rect.x + 14.0,
+                                    card_rect.y + card_rect.height - 27.6 + slide_y,
+                                    (card_w - 28.0).max(16.0),
+                                    16.0,
+                                ),
+                                desc,
+                                FontRole::Ui,
+                                11.0,
+                                400,
+                                rgba(255, 255, 255, 0.82 * reveal),
+                                TextAlign::Left,
+                                Some(card_rect),
+                            );
+                        }
                     } else {
                         // Compact bottom scrim + label on unselected cards so every card is identifiable.
                         let compact_h = 34.0_f32.min(card_rect.height);
@@ -12215,28 +12498,41 @@ fn build_modal(
                         );
                     }
                     if is_sel && reveal > 0.01 {
+                        let badge_sz = if card_rect.height < 42.0 { 18.0 } else { 22.0 };
+                        let badge_y = if card_rect.height < 42.0 {
+                            card_rect.y + (card_rect.height - badge_sz) * 0.5
+                        } else {
+                            card_rect.y + 8.0
+                        };
                         let check_badge = RectPx::new(
-                            card_rect.x + card_rect.width - 30.0,
-                            card_rect.y + 8.0,
-                            22.0,
-                            22.0,
+                            card_rect.x + card_rect.width - badge_sz - 8.0,
+                            badge_y,
+                            badge_sz,
+                            badge_sz,
                         );
                         b.push_solid(
                             format!("bg-check-badge-{kind:?}"),
                             ZIndex::BG_ACCORDION_POPOVER + 1,
                             check_badge,
                             with_alpha(theme.accent, reveal),
-                            [11.0; 4],
+                            [badge_sz * 0.5; 4],
                             0.0,
                             [0.0; 4],
                             Some(card_rect),
                         );
+                        let icon_sz = if card_rect.height < 42.0 { 11.0 } else { 14.0 };
+                        let icon_off = (badge_sz - icon_sz) * 0.5;
                         b.push_svg(
                             format!("bg-check-{kind:?}"),
                             ZIndex::BG_ACCORDION_POPOVER + 1,
                             check_svg,
                             SvgVariant::Default,
-                            RectPx::new(check_badge.x + 4.0, check_badge.y + 4.0, 14.0, 14.0),
+                            RectPx::new(
+                                check_badge.x + icon_off,
+                                check_badge.y + icon_off,
+                                icon_sz,
+                                icon_sz,
+                            ),
                             [
                                 255,
                                 255,
@@ -12342,6 +12638,76 @@ fn rgb_to_sv_local(rgb: [f32; 3]) -> (f32, f32) {
     let min = rgb[0].min(rgb[1]).min(rgb[2]).clamp(0.0, 1.0);
     let s = if max < 1e-6 { 0.0 } else { (max - min) / max };
     (s, max)
+}
+
+/// Returns the user-visible option labels for a dropdown (shared between layout and AccessKit).
+pub(crate) fn dropdown_option_labels(state: &UiState, kind: DropdownKind) -> Vec<String> {
+    match kind {
+        DropdownKind::SettingsTheme => vec!["Dark".into(), "OLED Black".into(), "Light".into()],
+        DropdownKind::SettingsMotion => {
+            vec!["Reduced".into(), "Balanced".into(), "Showcase".into()]
+        }
+        DropdownKind::SettingsSeekStep => vec![
+            "3 seconds".into(),
+            "5 seconds (Default)".into(),
+            "10 seconds".into(),
+        ],
+        DropdownKind::SettingsScreenshotFormat => vec![
+            "JPEG (.jpg)".into(),
+            "PNG (.png)".into(),
+            "WebP (.webp)".into(),
+        ],
+        DropdownKind::SettingsMouseScreenshot => vec![
+            "Mouse 4 (Back Button)".into(),
+            "Mouse 5 (Forward Button)".into(),
+            "Middle Click".into(),
+            "Off".into(),
+        ],
+        DropdownKind::EqPreset => EqualizerPreset::BUILTIN_PRESETS
+            .iter()
+            .copied()
+            .chain(std::iter::once(EqualizerPreset::Custom))
+            .map(|p| eq_preset_label(p).to_string())
+            .collect(),
+        DropdownKind::YoutubeQuality => state
+            .youtube_quality_options
+            .iter()
+            .map(|q| {
+                if q.eq_ignore_ascii_case("auto") {
+                    "Auto".to_string()
+                } else if q.eq_ignore_ascii_case("loading...") || q.eq_ignore_ascii_case("loading")
+                {
+                    "Loading...".to_string()
+                } else if q.eq_ignore_ascii_case("audio") || q.eq_ignore_ascii_case("audio only") {
+                    "Audio only".to_string()
+                } else {
+                    let mapped = hybrid_core::network::map_quality_label(q);
+                    if mapped != "Auto" {
+                        mapped.to_string()
+                    } else if let Ok(stripped) = q.trim_end_matches(['p', 'P']).parse::<f64>() {
+                        hybrid_core::network::map_quality_label(&stripped.to_string()).to_string()
+                    } else {
+                        q.clone()
+                    }
+                }
+            })
+            .collect(),
+        DropdownKind::MiniPlayerSubtitles => {
+            let mut labels = Vec::with_capacity(state.subtitle_tracks.len() + 1);
+            labels.push("Off".to_string());
+            for trk in &state.subtitle_tracks {
+                labels.push(trk.label.clone());
+            }
+            labels
+        }
+        DropdownKind::BgGridmotionAspectRatio => vec![
+            "16:9 (Widescreen)".into(),
+            "1:1 (Square)".into(),
+            "3:4 (Portrait)".into(),
+            "4:3 (Standard)".into(),
+            "Auto".into(),
+        ],
+    }
 }
 
 fn build_floating_popovers(
@@ -12526,13 +12892,7 @@ fn build_floating_popovers(
             }
             DropdownKind::BgGridmotionAspectRatio => (
                 HitTarget::BgControlInput("bgGridmotionAspectRatio".to_string()),
-                vec![
-                    "16:9 (Widescreen)".into(),
-                    "1:1 (Square)".into(),
-                    "3:4 (Portrait)".into(),
-                    "4:3 (Classic)".into(),
-                    "Auto".into(),
-                ],
+                dropdown_option_labels(state, DropdownKind::BgGridmotionAspectRatio),
                 match state.gridmotion_cfg.aspect_ratio {
                     GridAspectRatio::Ratio16x9 => 0,
                     GridAspectRatio::Ratio1x1 => 1,
@@ -13075,6 +13435,11 @@ pub fn settings_scroll_max(state: &UiState) -> f32 {
         sc_list_h.clamp(80.0, 290.0)
     };
     let sc_card_h = 104.0 + sc_viewport_h;
+    let yt_card_h = if state.youtube_extras_enabled {
+        346.0
+    } else {
+        311.0
+    };
     let total_settings_h = 14.0
         + 173.0
         + 11.0
@@ -13084,11 +13449,12 @@ pub fn settings_scroll_max(state: &UiState) -> f32 {
         + 14.0
         + sc_card_h
         + 14.0
-        + 346.0
+        + yt_card_h
         + 14.0
         + 250.0
         + 20.0;
-    let body_clip_h = (state.viewport_h * 0.88 - 71.0).max(40.0);
+    let (_, h) = clamped_viewport(state);
+    let body_clip_h = (h * 0.88 - 71.0).max(40.0);
     (total_settings_h - body_clip_h).max(0.0)
 }
 
@@ -13154,6 +13520,12 @@ pub fn modal_scroll_max(state: &UiState) -> f32 {
             let content_bottom = (191.0 + track_h + 28.0).max(panel_h - 62.0) + 62.0;
             (content_bottom - panel_h).max(0.0)
         }
+        Some(ModalId::Speed) => {
+            let panel_h = (h * 0.86).min(372.0);
+            let custom_y = 304.0_f32.max(panel_h - 68.0);
+            let content_bottom = custom_y + 50.0 + 18.0;
+            (content_bottom - panel_h).max(0.0)
+        }
         Some(ModalId::Subtitles) => {
             let sub_extra_h = compute_sub_modal_extra_h(state, w);
             let panel_h = (h * 0.88)
@@ -13178,7 +13550,8 @@ pub fn modal_scroll_max(state: &UiState) -> f32 {
 
 /// Computes the exact maximum vertical scroll offset (in DIP) for the Background Settings modal body.
 pub fn bg_settings_scroll_max(state: &UiState) -> f32 {
-    let panel_h = (state.viewport_h - 124.0).clamp(220.0, 640.0);
+    let (_, h) = clamped_viewport(state);
+    let panel_h = (h - 124.0).clamp(220.0, 640.0);
     let body_clip_h = (panel_h - 99.0).max(40.0);
     let content_h = match state.welcome_background {
         WelcomeBackgroundKind::Dither => 33.0 + 3.0 * 42.0 + 9.0 + 33.0 + 2.0 * 49.0 + 2.0 * 42.0,
@@ -13193,11 +13566,11 @@ pub fn bg_settings_scroll_max(state: &UiState) -> f32 {
             } else {
                 0.0
             };
-            33.0 + 4.0 * 42.0 + 8.0 + 33.0 + 42.0 + 49.0 + 42.0 + thumbs_h
+            33.0 + 4.0 * 38.0 + 8.0 + 33.0 + 38.0 + 44.0 + 42.0 + thumbs_h
         }
         WelcomeBackgroundKind::None => 36.0,
     };
-    let total_h = 21.0 + 54.0 + 12.0 + 52.0 + content_h + 20.0;
+    let total_h = 21.0 + 54.0 + 12.0 + 52.0 + content_h + 24.0;
     (total_h - body_clip_h).max(0.0)
 }
 

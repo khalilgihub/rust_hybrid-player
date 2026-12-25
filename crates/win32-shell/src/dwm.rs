@@ -167,6 +167,17 @@ fn set_dwm_u32(hwnd: HWND, attr: u32, value: u32) -> Result<()> {
     })
 }
 
+pub const DWMWA_CLOAK_ID: u32 = 13;
+
+/// Cloaks or uncloaks a window in DWM (`DWMWA_CLOAK`), allowing `ShowWindow(SW_MAXIMIZE)`
+/// and initial swapchain presentation to finish invisibly with zero unpainted-frame flash.
+pub fn set_window_cloaked(hwnd: HWND, cloaked: bool) -> Result<()> {
+    if hwnd.0.is_null() || unsafe { !IsWindow(Some(hwnd)).as_bool() } {
+        return Err(Win32ShellError::InvalidHwnd);
+    }
+    set_dwm_u32(hwnd, DWMWA_CLOAK_ID, u32::from(cloaked))
+}
+
 /// Set the window class background brush to `NULL_BRUSH` (stock object 5)
 /// to eliminate white/black GDI flashes during creation, move, or drag.
 pub fn apply_null_brush(hwnd: HWND) -> Result<()> {
@@ -181,11 +192,14 @@ pub fn apply_null_brush(hwnd: HWND) -> Result<()> {
 }
 
 unsafe extern "system" fn enum_child_style_proc(child_hwnd: HWND, _lparam: LPARAM) -> BOOL {
-    let cur_style = GetWindowLongPtrW(child_hwnd, GWL_STYLE);
-    SetWindowLongPtrW(child_hwnd, GWL_STYLE, cur_style | CHILD_WINDOW_STYLE_MASK);
-    let null_brush = GetStockObject(NULL_BRUSH);
-    SetClassLongPtrW(child_hwnd, GCLP_HBRBACKGROUND, null_brush.0 as isize);
-    BOOL(1)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let cur_style = GetWindowLongPtrW(child_hwnd, GWL_STYLE);
+        SetWindowLongPtrW(child_hwnd, GWL_STYLE, cur_style | CHILD_WINDOW_STYLE_MASK);
+        let null_brush = GetStockObject(NULL_BRUSH);
+        SetClassLongPtrW(child_hwnd, GCLP_HBRBACKGROUND, null_brush.0 as isize);
+        BOOL(1)
+    }))
+    .unwrap_or(BOOL(1))
 }
 
 /// Apply `WS_CLIPCHILDREN | WS_CLIPSIBLINGS` and `NULL_BRUSH` to all child HWNDs

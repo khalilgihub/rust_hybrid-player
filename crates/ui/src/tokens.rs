@@ -32,7 +32,8 @@ impl ZIndex {
     /// `animations.css:508`; `controls.css:107` — `.seek-indicator`, `.progress-hover-thumb`.
     pub const SEEK_INDICATOR: i32 = 30;
     /// `controls.css:294`; `main.css:2064` — `.quality-dropdown`, `.welcome-bg-select` popup layer.
-    pub const QUALITY_DROPDOWN: i32 = 40;
+    /// Offset `60` ensures `CONTROLS_WRAPPER (1350) + QUALITY_DROPDOWN (60) = 1410 > TITLEBAR (1400)`.
+    pub const QUALITY_DROPDOWN: i32 = 60;
     /// `main.css:2612, 2643` — `.stats-overlay`, `.ab-loop-indicator`.
     pub const STATS_AND_AB_LOOP: i32 = 50;
     /// `main.css:639` — `.recording-indicator` (burst dynamic island pill).

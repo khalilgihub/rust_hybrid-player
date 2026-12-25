@@ -15,7 +15,7 @@
 
 !macro HYBRID_REGISTER_EXT EXT DESC
   WriteRegStr SHCTX "Software\Classes\HybridPlayer.${EXT}" "" "${DESC}"
-  WriteRegStr SHCTX "Software\Classes\HybridPlayer.${EXT}\DefaultIcon" "" "$INSTDIR\resources\assets\icons\video.ico,0"
+  WriteRegStr SHCTX "Software\Classes\HybridPlayer.${EXT}\DefaultIcon" "" "$INSTDIR\resources\assets\icons\icon.ico,0"
   WriteRegStr SHCTX "Software\Classes\HybridPlayer.${EXT}\shell\open\command" "" '"$INSTDIR\Hybrid Player.exe" "%1"'
   WriteRegStr SHCTX "Software\Classes\.${EXT}\OpenWithProgids" "HybridPlayer.${EXT}" ""
   WriteRegStr SHCTX "${HYBRID_CAP_ROOT}\FileAssociations" ".${EXT}" "HybridPlayer.${EXT}"
@@ -75,7 +75,10 @@
 
   DeleteRegValue SHCTX "${HYBRID_REG_APPS}" "${HYBRID_PRODUCT_NAME}"
   DeleteRegKey SHCTX "${HYBRID_CAP_ROOT}"
+  DeleteRegKey SHCTX "Software\HybridPlayer"
   DeleteRegKey SHCTX "Software\Classes\AppUserModelId\${HYBRID_APP_ID}"
+  ; Also remove per-user AUMID registration in case runtime registered it under HKCU during an all-users install.
+  DeleteRegKey HKCU "Software\Classes\AppUserModelId\${HYBRID_APP_ID}"
 
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0x0000, p 0, p 0)'
 !macroend

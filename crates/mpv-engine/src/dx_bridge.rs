@@ -55,10 +55,9 @@ use crate::error::{MpvError, Result};
 use crate::ffi::{
     mpv_opengl_fbo, mpv_opengl_init_params, mpv_render_context, mpv_render_frame_info,
     mpv_render_param, MPV_RENDER_API_TYPE_OPENGL, MPV_RENDER_PARAM_ADVANCED_CONTROL,
-    MPV_RENDER_PARAM_API_TYPE, MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
-    MPV_RENDER_PARAM_FLIP_Y, MPV_RENDER_PARAM_INVALID, MPV_RENDER_PARAM_NEXT_FRAME_INFO,
-    MPV_RENDER_PARAM_OPENGL_FBO, MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
-    MPV_RENDER_UPDATE_FRAME,
+    MPV_RENDER_PARAM_API_TYPE, MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, MPV_RENDER_PARAM_FLIP_Y,
+    MPV_RENDER_PARAM_INVALID, MPV_RENDER_PARAM_NEXT_FRAME_INFO, MPV_RENDER_PARAM_OPENGL_FBO,
+    MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, MPV_RENDER_UPDATE_FRAME,
 };
 
 pub const NUM_BUFFERS: usize = 3;
@@ -93,8 +92,8 @@ pub(crate) mod perf {
     use std::collections::VecDeque;
     use std::ffi::CStr;
     use std::fs::{File, OpenOptions};
-    use std::os::raw::c_void;
     use std::io::Write;
+    use std::os::raw::c_void;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -102,11 +101,10 @@ pub(crate) mod perf {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
     use windows::Win32::System::Diagnostics::Debug::{
-        AddrModeFlat, GetThreadContext, StackWalk64, SymCleanup, SymFromAddrW,
-        SymFunctionTableAccess64, SymGetLineFromAddr64, SymGetModuleBase64, SymGetModuleInfo64,
+        GetThreadContext, SymCleanup, SymFromAddrW, SymGetLineFromAddr64, SymGetModuleInfo64,
         SymInitializeW, SymSetOptions, CONTEXT, CONTEXT_FULL_AMD64, IMAGEHLP_LINE64,
-        IMAGEHLP_MODULE64, STACKFRAME64, SYMBOL_INFOW, SYMOPT_DEFERRED_LOADS,
-        SYMOPT_FAIL_CRITICAL_ERRORS, SYMOPT_LOAD_LINES, SYMOPT_NO_PROMPTS, SYMOPT_UNDNAME,
+        IMAGEHLP_MODULE64, SYMBOL_INFOW, SYMOPT_DEFERRED_LOADS, SYMOPT_FAIL_CRITICAL_ERRORS,
+        SYMOPT_LOAD_LINES, SYMOPT_NO_PROMPTS, SYMOPT_UNDNAME,
     };
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
@@ -118,23 +116,15 @@ pub(crate) mod perf {
         THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
     };
 
-    const IMAGE_FILE_MACHINE_AMD64: u32 = 0x8664;
-
     pub fn enabled() -> bool {
         static EN: OnceLock<bool> = OnceLock::new();
-        *EN.get_or_init(|| {
-            std::env::var_os("HYBRID_PERF_PROBE").is_some_and(|v| !v.is_empty())
-        })
+        *EN.get_or_init(crate::config::is_perf_probe_enabled)
     }
 
     fn file() -> Option<&'static Mutex<File>> {
         static F: OnceLock<Option<Mutex<File>>> = OnceLock::new();
         F.get_or_init(|| {
-            let raw = std::env::var_os("HYBRID_PERF_PROBE")?;
-            let mut path = std::path::PathBuf::from(raw);
-            if path.as_os_str().is_empty() {
-                return None;
-            }
+            let mut path = crate::config::perf_probe_path()?;
             let mut ext = path
                 .extension()
                 .map(|e| e.to_os_string())
@@ -308,8 +298,7 @@ pub(crate) mod perf {
 
     pub fn mark_render_start() {
         RENDER_GEN.fetch_add(1, Ordering::Relaxed);
-        RENDER_IN_FLIGHT_START_MONO_US
-            .store(mono_now_us().max(1), Ordering::Relaxed);
+        RENDER_IN_FLIGHT_START_MONO_US.store(mono_now_us().max(1), Ordering::Relaxed);
     }
 
     pub fn mark_render_end() {
@@ -431,8 +420,7 @@ pub(crate) mod perf {
                 st.max_slot_wait_us = st.max_slot_wait_us.max(s.slot_wait_us);
                 st.max_target_delta_start_us =
                     st.max_target_delta_start_us.max(s.target_delta_start_us);
-                st.max_target_delta_end_us =
-                    st.max_target_delta_end_us.max(s.target_delta_end_us);
+                st.max_target_delta_end_us = st.max_target_delta_end_us.max(s.target_delta_end_us);
                 if st.recent.len() >= 32 {
                     st.recent.pop_front();
                 }
@@ -736,17 +724,6 @@ pub(crate) mod perf {
         tids
     }
 
-    unsafe extern "system" fn sym_function_table_access(
-        hprocess: HANDLE,
-        addrbase: u64,
-    ) -> *mut c_void {
-        unsafe { SymFunctionTableAccess64(hprocess, addrbase) }
-    }
-
-    unsafe extern "system" fn sym_get_module_base(hprocess: HANDLE, address: u64) -> u64 {
-        unsafe { SymGetModuleBase64(hprocess, address) }
-    }
-
     struct CapturedThread {
         tid: u32,
         name: String,
@@ -758,12 +735,11 @@ pub(crate) mod perf {
     }
 
     fn capture_thread_stacks() -> Vec<ThreadStack> {
-        let process = unsafe { GetCurrentProcess() };
         let tids = thread_ids();
         let mut captured: Vec<CapturedThread> = Vec::with_capacity(tids.len());
         for tid in tids {
             let mut name = String::new();
-            let mut note = String::new();
+            let mut note_static: &'static str = "";
             let mut handle = HANDLE::default();
             let mut open_ok = false;
             let mut have_ctx = false;
@@ -785,27 +761,28 @@ pub(crate) mod perf {
                                 let _ = LocalFree(Some(HLOCAL(p.0 as *mut c_void)));
                             }
                         }
+                        // Never allocate or acquire locks while the target thread is suspended.
                         if SuspendThread(h) == u32::MAX {
-                            note = "suspend_failed".to_owned();
+                            note_static = "suspend_failed";
                         } else {
                             ctx.ContextFlags = CONTEXT_FULL_AMD64;
                             if GetThreadContext(h, &mut ctx).is_ok() {
                                 have_ctx = true;
                             } else {
-                                note = "context_failed".to_owned();
+                                note_static = "context_failed";
                             }
                             let _ = ResumeThread(h);
                         }
                     }
                     Err(_) => {
-                        note = "open_failed".to_owned();
+                        note_static = "open_failed";
                     }
                 }
             }
             captured.push(CapturedThread {
                 tid,
                 name,
-                note,
+                note: note_static.to_owned(),
                 handle,
                 open_ok,
                 have_ctx,
@@ -821,50 +798,10 @@ pub(crate) mod perf {
                 frames: Vec::new(),
             };
             unsafe {
-                if c.open_ok && c.have_ctx {
-                    let mut ctx = c.ctx;
-                    stack.frames.push(ctx.Rip);
-                    let mut frame = STACKFRAME64::default();
-                    frame.AddrPC.Offset = ctx.Rip;
-                    frame.AddrPC.Mode = AddrModeFlat;
-                    frame.AddrFrame.Offset = ctx.Rbp;
-                    frame.AddrFrame.Mode = AddrModeFlat;
-                    frame.AddrStack.Offset = ctx.Rsp;
-                    frame.AddrStack.Mode = AddrModeFlat;
-                    for _ in 0..24 {
-                        let ok = StackWalk64(
-                            IMAGE_FILE_MACHINE_AMD64,
-                            process,
-                            c.handle,
-                            &mut frame,
-                            (&mut ctx as *mut CONTEXT).cast(),
-                            None,
-                            Some(sym_function_table_access),
-                            Some(sym_get_module_base),
-                            None,
-                        )
-                        .as_bool();
-                        if !ok {
-                            break;
-                        }
-                        let pc = frame.AddrPC.Offset;
-                        if pc == 0 {
-                            break;
-                        }
-                        if stack.frames.last().copied() == Some(pc) {
-                            if frame.AddrReturn.Offset == 0 {
-                                break;
-                            }
-                            continue;
-                        }
-                        stack.frames.push(pc);
-                        if frame.AddrReturn.Offset == 0 {
-                            break;
-                        }
-                        if stack.frames.len() >= 28 {
-                            break;
-                        }
-                    }
+                // Only record the safely-copied Rip from the suspended context; never walk a
+                // resumed thread's live mutating stack with StackWalk64.
+                if c.open_ok && c.have_ctx && c.ctx.Rip != 0 {
+                    stack.frames.push(c.ctx.Rip);
                 }
                 if c.open_ok {
                     let _ = CloseHandle(c.handle);
@@ -1344,6 +1281,7 @@ pub struct DxBridge {
     adapter_info: wgpu::AdapterInfo,
     wake_event: Arc<BridgeWakeEvent>,
     running: Arc<AtomicBool>,
+    fatal_tdr: Arc<AtomicBool>,
     needs_recreate: Arc<AtomicBool>,
     pending_resize: Arc<AtomicU64>,
     flip_y: Arc<AtomicBool>,
@@ -1361,6 +1299,7 @@ struct RenderThreadContext {
     wake_event: Arc<BridgeWakeEvent>,
     wake_raw: *const BridgeWakeEvent,
     running: Arc<AtomicBool>,
+    fatal_tdr: Arc<AtomicBool>,
     needs_recreate: Arc<AtomicBool>,
     pending_resize: Arc<AtomicU64>,
     flip_y: Arc<AtomicBool>,
@@ -1424,6 +1363,7 @@ impl DxBridge {
         let wake_event = BridgeWakeEvent::new()?;
         let wake_raw = Arc::into_raw(wake_event.clone());
         let running = Arc::new(AtomicBool::new(true));
+        let fatal_tdr = Arc::new(AtomicBool::new(false));
         let needs_recreate = Arc::new(AtomicBool::new(false));
         let w = initial_width.max(1);
         let h = initial_height.max(1);
@@ -1441,6 +1381,7 @@ impl DxBridge {
             wake_event: wake_event.clone(),
             wake_raw,
             running: running.clone(),
+            fatal_tdr: fatal_tdr.clone(),
             needs_recreate: needs_recreate.clone(),
             pending_resize: pending_resize.clone(),
             flip_y: flip_y_atom.clone(),
@@ -1537,6 +1478,7 @@ impl DxBridge {
             adapter_info,
             wake_event,
             running,
+            fatal_tdr,
             needs_recreate,
             pending_resize,
             flip_y: flip_y_atom,
@@ -1554,6 +1496,11 @@ impl DxBridge {
     pub fn is_10bit(&self) -> bool {
         let (lock, _) = &*self.shared;
         lock_unpoisoned(lock).gl_internal_format == GL_RGB10_A2
+    }
+
+    /// Returns `true` if D3D11/WGL interop recovery hit the fatal TDR limit and stopped rendering.
+    pub fn is_fatal_tdr(&self) -> bool {
+        self.fatal_tdr.load(Ordering::Acquire)
     }
 
     pub fn set_flip_y(&self, flip: bool) {
@@ -2763,6 +2710,7 @@ impl RenderThreadContext {
                         eprintln!(
                             "[mpv-dx-bridge] Exceeded max recovery attempts ({MAX_RECOVERY_ATTEMPTS}); stopping render loop."
                         );
+                        self.fatal_tdr.store(true, Ordering::Release);
                         self.running.store(false, Ordering::Release);
                         break;
                     }
@@ -2994,9 +2942,7 @@ impl RenderThreadContext {
                     type_: MPV_RENDER_PARAM_NEXT_FRAME_INFO,
                     data: (&mut frame_info as *mut mpv_render_frame_info).cast(),
                 };
-                info_rc = unsafe {
-                    (api.render_context_get_info)(self.mpv_gl_ctx, info_param)
-                };
+                info_rc = unsafe { (api.render_context_get_info)(self.mpv_gl_ctx, info_param) };
                 info_us = perf::elapsed_us(info_started);
                 mpv_t0_us = unsafe { (api.get_time_us)(self.mpv_client.raw_handle()) };
             }
@@ -3406,11 +3352,35 @@ mod tests {
 
     #[test]
     fn has_non_pinned_in_use_indices_excludes_retained_and_latest() {
-        assert!(!has_non_pinned_in_use_indices(&[false, false, false], None, None));
-        assert!(!has_non_pinned_in_use_indices(&[true, false, false], Some(0), None));
-        assert!(!has_non_pinned_in_use_indices(&[false, true, false], None, Some(1)));
-        assert!(!has_non_pinned_in_use_indices(&[true, true, false], Some(0), Some(1)));
-        assert!(has_non_pinned_in_use_indices(&[true, true, true], Some(0), Some(1)));
-        assert!(has_non_pinned_in_use_indices(&[true, false, false], None, Some(1)));
+        assert!(!has_non_pinned_in_use_indices(
+            &[false, false, false],
+            None,
+            None
+        ));
+        assert!(!has_non_pinned_in_use_indices(
+            &[true, false, false],
+            Some(0),
+            None
+        ));
+        assert!(!has_non_pinned_in_use_indices(
+            &[false, true, false],
+            None,
+            Some(1)
+        ));
+        assert!(!has_non_pinned_in_use_indices(
+            &[true, true, false],
+            Some(0),
+            Some(1)
+        ));
+        assert!(has_non_pinned_in_use_indices(
+            &[true, true, true],
+            Some(0),
+            Some(1)
+        ));
+        assert!(has_non_pinned_in_use_indices(
+            &[true, false, false],
+            None,
+            Some(1)
+        ));
     }
 }

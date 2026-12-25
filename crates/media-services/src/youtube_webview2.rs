@@ -10,7 +10,7 @@
 //! `cookies.txt` from the persisted WebView2 profile, matching Electron's
 //! `writeCookiesFromPartition({ silent: true })` self-heal.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -69,6 +69,11 @@ const BLOCK_DETECT_SCRIPT: &str = r#"(() => { try { const t = String(document.ti
 
 thread_local! {
     static ACTIVE_SESSION: RefCell<Option<Rc<RefCell<SignInSession>>>> = const { RefCell::new(None) };
+    static IN_MESSAGE_LOOP: Cell<bool> = const { Cell::new(false) };
+}
+
+fn is_auth_login_cookie_name(name: &str) -> bool {
+    matches!(name, "LOGIN_INFO" | "SAPISID" | "__Secure-3PSID")
 }
 
 /// Directory of the persistent WebView2 profile used by the embedded sign-in window.
@@ -103,12 +108,12 @@ pub fn is_webview2_runtime_available() -> bool {
 }
 
 /// URL allowlist matching Electron's `isAllowedAuthNavigationUrl`:
-/// only http(s) URLs on google.com / youtube.com / gstatic.com (and subdomains) may load.
+/// only HTTPS URLs on google.com / youtube.com / gstatic.com (and subdomains) may load.
 pub fn is_allowed_auth_navigation_url(raw: &str) -> bool {
     let Ok(parsed) = url::Url::parse(raw) else {
         return false;
     };
-    if parsed.scheme() != "https" && parsed.scheme() != "http" {
+    if parsed.scheme() != "https" {
         return false;
     }
     let Some(host) = parsed.host_str() else {
@@ -119,6 +124,31 @@ pub fn is_allowed_auth_navigation_url(raw: &str) -> bool {
     BASES
         .iter()
         .any(|base| host == *base || host.ends_with(&format!(".{base}")))
+}
+
+/// Runs a closure on a dedicated STA Win32 thread (never on Tokio's reused blocking pool)
+/// so COM apartment state and Win32 thread message queues (`WM_QUIT`) never pollute pooled threads.
+async fn run_on_dedicated_sta_thread<F, T>(name: &str, f: F) -> Result<T, AuthError>
+where
+    F: FnOnce() -> Result<T, AuthError> + Send + 'static,
+    T: Send + 'static,
+{
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(move || {
+            let res =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
+                    Err(AuthError::WebView2(
+                        "embedded sign-in STA thread panicked".to_string(),
+                    ))
+                });
+            let _ = tx.send(res);
+        })
+        .map_err(|e| AuthError::WebView2(format!("failed to spawn WebView2 STA thread: {e}")))?;
+
+    rx.await
+        .map_err(|e| AuthError::WebView2(format!("WebView2 STA worker cancelled: {e}")))?
 }
 
 /// Runs Electron's embedded BrowserWindow sign-in flow on top of WebView2.
@@ -135,18 +165,25 @@ pub async fn run_embedded_youtube_sign_in(
     let dir = user_data_dir.to_path_buf();
     let profile_dir = get_embedded_auth_profile_dir(&dir);
     if profile_dir.join(SIGNED_OUT_MARKER).is_file() {
-        // A previous sign-out could not delete the locked profile; drop whatever is
-        // left before reusing it so a stale session cannot be resurrected.
-        let _ = fs::remove_dir_all(&profile_dir);
+        // A previous sign-out could not delete the locked profile; remove it before reusing
+        // so a stale session cannot be resurrected. Fail closed if still locked.
+        if let Err(err) = fs::remove_dir_all(&profile_dir) {
+            if profile_dir.join(SIGNED_OUT_MARKER).is_file() {
+                let auth_err = AuthError::WebView2(format!(
+                    "previous signed-out WebView2 profile could not be cleared: {err}"
+                ));
+                controller.set_state(CompanionAuthState::Error(auth_err.to_string()));
+                return Err(auth_err);
+            }
+        }
     }
     let controller_for_worker = Arc::clone(&controller);
-    let result = tokio::task::spawn_blocking(move || {
+    let result = run_on_dedicated_sta_thread("hybrid-webview2-signin", move || {
         run_sign_in_window(&profile_dir, controller_for_worker, switch_account)
     })
-    .await
-    .map_err(|e| AuthError::WebView2(format!("sign-in worker failed: {e}")))?;
+    .await?;
 
-    finish_with_outcome(user_data_dir, &controller, result?)
+    finish_with_outcome(user_data_dir, &controller, result)
 }
 
 /// Re-exports authenticated cookies from the persisted WebView2 profile without showing
@@ -163,9 +200,10 @@ pub async fn export_cookies_from_webview2_profile(
             "embedded profile missing or signed out".to_string(),
         ));
     }
-    tokio::task::spawn_blocking(move || read_profile_cookies(&profile_dir))
-        .await
-        .map_err(|e| AuthError::WebView2(format!("cookie export worker failed: {e}")))?
+    run_on_dedicated_sta_thread("hybrid-webview2-export", move || {
+        read_profile_cookies(&profile_dir)
+    })
+    .await
 }
 
 fn finish_with_outcome(
@@ -273,7 +311,7 @@ unsafe extern "system" fn auth_window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    match message {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match message {
         WM_TIMER if wparam.0 == POLL_TIMER_ID => {
             poll_active_session();
             LRESULT(0)
@@ -292,12 +330,15 @@ unsafe extern "system" fn auth_window_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
-            PostQuitMessage(0);
+            if IN_MESSAGE_LOOP.with(|flag| flag.get()) {
+                PostQuitMessage(0);
+            }
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
         _ => DefWindowProcW(hwnd, message, wparam, lparam),
-    }
+    }))
+    .unwrap_or_else(|_| DefWindowProcW(hwnd, message, wparam, lparam))
 }
 
 fn active_session() -> Option<Rc<RefCell<SignInSession>>> {
@@ -439,7 +480,7 @@ fn handle_cookie_poll_result(
     };
     let logged_in = cookies_are_authenticated(&cookies);
     let has_new_token = cookies.iter().any(|c| {
-        matches!(c.name.as_str(), "LOGIN_INFO" | "SAPISID")
+        is_auth_login_cookie_name(c.name.as_str())
             && !s
                 .initial_auth_tokens
                 .contains(&format!("{}:{}", c.name, c.value))
@@ -580,7 +621,9 @@ fn run_sign_in_window(
                     ));
                 }
             }
+            IN_MESSAGE_LOOP.with(|flag| flag.set(true));
             run_message_loop();
+            IN_MESSAGE_LOOP.with(|flag| flag.set(false));
 
             let session = ACTIVE_SESSION.with(|slot| slot.borrow_mut().take());
             if let Some(session) = session {
@@ -593,6 +636,9 @@ fn run_sign_in_window(
                 Ok(SignInOutcome::Cancelled)
             }
         })();
+        unsafe {
+            let _ = KillTimer(Some(hwnd), POLL_TIMER_ID);
+        }
         if flow.is_err() {
             let session = ACTIVE_SESSION.with(|slot| slot.borrow_mut().take());
             if let Some(session) = session {
@@ -835,7 +881,7 @@ fn initial_auth_tokens(webview: &ICoreWebView2) -> HashSet<String> {
     let mut tokens = HashSet::new();
     if let Ok(cookies) = fetch_all_cookies_blocking(webview) {
         for cookie in cookies {
-            if matches!(cookie.name.as_str(), "LOGIN_INFO" | "SAPISID") {
+            if is_auth_login_cookie_name(cookie.name.as_str()) {
                 tokens.insert(format!("{}:{}", cookie.name, cookie.value));
             }
         }
@@ -974,7 +1020,7 @@ mod tests {
         assert!(is_allowed_auth_navigation_url(
             "https://ssl.gstatic.com/accounts/ui/logo.png"
         ));
-        assert!(is_allowed_auth_navigation_url("http://youtube.com/"));
+        assert!(!is_allowed_auth_navigation_url("http://youtube.com/"));
         assert!(!is_allowed_auth_navigation_url("https://example.com/"));
         assert!(!is_allowed_auth_navigation_url(
             "https://google.com.evil.example/"
@@ -1061,11 +1107,23 @@ mod tests {
         initial_tokens.insert("LOGIN_INFO:new-token".to_string());
         let has_new = |cookies: &[NetscapeCookie], initial: &HashSet<String>| {
             cookies.iter().any(|c| {
-                matches!(c.name.as_str(), "LOGIN_INFO" | "SAPISID")
+                is_auth_login_cookie_name(c.name.as_str())
                     && !initial.contains(&format!("{}:{}", c.name, c.value))
             })
         };
         assert!(!has_new(std::slice::from_ref(&login), &initial_tokens));
+
+        let secure_3psid = NetscapeCookie {
+            name: "__Secure-3PSID".into(),
+            value: "new-3psid".into(),
+            domain: ".youtube.com".into(),
+            host_only: false,
+            path: "/".into(),
+            secure: true,
+            session: false,
+            expiration_date: Some(future),
+        };
+        assert!(has_new(&[secure_3psid], &initial_tokens));
 
         let visitor = NetscapeCookie {
             name: "SOCS".into(),

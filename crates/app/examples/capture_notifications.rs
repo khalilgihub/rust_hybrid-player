@@ -102,11 +102,7 @@ fn create_cinematic_frame_rgba(w: u32, h: u32) -> Vec<u8> {
             // Atmospheric sky -> warm amber horizon -> moody deep teal water
             let (mut r, mut g, mut b) = if ny < 0.56 {
                 let t = (ny / 0.56).powf(1.35);
-                (
-                    14.0 + t * 52.0,
-                    20.0 + t * 38.0,
-                    36.0 + t * 34.0,
-                )
+                (14.0 + t * 52.0, 20.0 + t * 38.0, 36.0 + t * 34.0)
             } else {
                 let t = ((ny - 0.56) / 0.44).clamp(0.0, 1.0);
                 (
@@ -157,7 +153,9 @@ fn create_cinematic_frame_rgba(w: u32, h: u32) -> Vec<u8> {
 
             // Subtle soft bokeh circles in mid-ground
             for (bx, by, br, cr, cg, cb) in [
-                (0.28_f32, 0.48_f32, 0.045_f32, 90.0_f32, 140.0_f32, 185.0_f32),
+                (
+                    0.28_f32, 0.48_f32, 0.045_f32, 90.0_f32, 140.0_f32, 185.0_f32,
+                ),
                 (0.79, 0.34, 0.055, 220.0, 140.0, 75.0),
                 (0.47, 0.50, 0.035, 175.0, 120.0, 95.0),
             ] {
@@ -1395,6 +1393,10 @@ fn main() -> Result<(), String> {
     std::fs::write(out_dir.join("manifest.json"), json)
         .map_err(|e| format!("write manifest: {e}"))?;
 
-    println!("Done! Wrote {} notification screenshots to {}", manifest.len(), out_dir.display());
+    println!(
+        "Done! Wrote {} notification screenshots to {}",
+        manifest.len(),
+        out_dir.display()
+    );
     Ok(())
 }

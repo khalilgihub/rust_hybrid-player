@@ -61,8 +61,9 @@ impl BinarySearchPaths {
             }
         };
         #[cfg(not(debug_assertions))]
-        let mut app_dir: Option<PathBuf> = None;
+        let app_dir: Option<PathBuf> = None;
 
+        #[cfg(debug_assertions)]
         if app_dir.is_none() {
             if let Ok(cwd) = env::current_dir() {
                 for dir in cwd.ancestors().take(4) {
@@ -78,6 +79,7 @@ impl BinarySearchPaths {
             }
         }
 
+        #[cfg(debug_assertions)]
         if app_dir.is_none() {
             if let Some(exe) = exec_path.as_deref() {
                 let mut cur = exe.parent();
@@ -118,7 +120,11 @@ pub fn is_usable_file(candidate: &Path) -> bool {
     if meta.len() > 1024 {
         return true;
     }
-    candidate.to_string_lossy().contains("hybrid-binary-test-")
+    #[cfg(debug_assertions)]
+    if candidate.to_string_lossy().contains("hybrid-binary-test-") {
+        return true;
+    }
+    false
 }
 
 pub fn find_binary_in_path_var(

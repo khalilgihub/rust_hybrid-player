@@ -211,10 +211,14 @@ pub fn get_youtube_dedicated_profile_dir(user_data_dir: &Path) -> PathBuf {
     user_data_dir.join("yt-profile")
 }
 
-/// True when the dedicated Chrome/Edge profile still contains a cookie SQLite store.
-/// Sign-out deletes these files, so the startup self-heal can skip spawning a headless
-/// browser against a profile that is known to be signed out.
+const DEDICATED_SIGNED_OUT_MARKER: &str = ".signed-out";
+
+/// True when the dedicated Chrome/Edge profile still contains a cookie SQLite store
+/// and was not marked signed out (e.g. when a locked Cookies file could not be deleted).
 fn dedicated_profile_has_cookie_store(profile_dir: &Path) -> bool {
+    if profile_dir.join(DEDICATED_SIGNED_OUT_MARKER).is_file() {
+        return false;
+    }
     profile_dir
         .join("Default")
         .join("Network")
@@ -239,6 +243,12 @@ pub fn is_youtube_related_domain(domain: &str) -> bool {
         .any(|base| clean == *base || clean.ends_with(&format!(".{base}")))
 }
 
+fn sanitize_netscape_field(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !matches!(c, '\r' | '\n' | '\t' | '\0'))
+        .collect()
+}
+
 pub fn build_netscape_cookie_file(cookies: &[NetscapeCookie]) -> String {
     let mut lines = vec![
         "# Netscape HTTP Cookie File".to_string(),
@@ -247,7 +257,15 @@ pub fn build_netscape_cookie_file(cookies: &[NetscapeCookie]) -> String {
     ];
 
     for c in cookies {
-        if c.domain.is_empty() || c.name.is_empty() {
+        if c.domain.is_empty()
+            || c.name.is_empty()
+            || c.domain
+                .chars()
+                .any(|ch| matches!(ch, '\r' | '\n' | '\t' | '\0'))
+            || c.name
+                .chars()
+                .any(|ch| matches!(ch, '\r' | '\n' | '\t' | '\0'))
+        {
             continue;
         }
         let include_subdomains = if c.host_only || !c.domain.starts_with('.') {
@@ -255,7 +273,13 @@ pub fn build_netscape_cookie_file(cookies: &[NetscapeCookie]) -> String {
         } else {
             "TRUE"
         };
-        let path = if c.path.is_empty() { "/" } else { &c.path };
+        let clean_path = sanitize_netscape_field(if c.path.is_empty() { "/" } else { &c.path });
+        let path = if clean_path.is_empty() {
+            "/"
+        } else {
+            clean_path.as_str()
+        };
+        let value = sanitize_netscape_field(&c.value);
         let secure = if c.secure { "TRUE" } else { "FALSE" };
         let expiry = if c.session {
             0
@@ -264,7 +288,7 @@ pub fn build_netscape_cookie_file(cookies: &[NetscapeCookie]) -> String {
         };
         lines.push(format!(
             "{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            c.domain, include_subdomains, path, secure, expiry, c.name, c.value
+            c.domain, include_subdomains, path, secure, expiry, c.name, value
         ));
     }
 
@@ -644,7 +668,9 @@ pub async fn cdp_call(
                     }
                 }
                 Message::Close(_) => {
-                    return Ok(serde_json::json!({}));
+                    return Err(AuthError::CdpError(
+                        "CDP websocket closed before response".to_string(),
+                    ));
                 }
                 _ => {}
             }
@@ -1039,8 +1065,14 @@ pub async fn import_chromium_cookies_via_cdp(
         return Err(("No Chromium profile directory found".to_string(), false));
     };
 
+    static CDP_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = CDP_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
     let tmp_root = env::temp_dir().join(format!(
-        "hybrid-{}-cookies-{}",
+        "hybrid-{}-cookies-{}-{seq}-{nonce}",
         install.browser.as_str(),
         std::process::id()
     ));
@@ -1360,6 +1392,35 @@ pub fn sign_out_youtube(cookie_path: &Path) -> std::io::Result<()> {
 
 /// Removes `user_data_dir/cookies.txt` and dedicated `yt-profile/Default/(Network/)Cookies*` files
 /// matching `hybrid-player/src/main/youtube-auth.js:1474-1519`.
+fn purge_dedicated_profile_cookies(profile_dir: &Path) -> bool {
+    let candidate_files = [
+        profile_dir.join("Default").join("Network").join("Cookies"),
+        profile_dir
+            .join("Default")
+            .join("Network")
+            .join("Cookies-journal"),
+        profile_dir
+            .join("Default")
+            .join("Network")
+            .join("Cookies-wal"),
+        profile_dir
+            .join("Default")
+            .join("Network")
+            .join("Cookies-shm"),
+        profile_dir.join("Default").join("Cookies"),
+        profile_dir.join("Default").join("Cookies-journal"),
+        profile_dir.join("Default").join("Cookies-wal"),
+        profile_dir.join("Default").join("Cookies-shm"),
+    ];
+    let mut locked_cookie_file = false;
+    for file in candidate_files {
+        if file.exists() && fs::remove_file(&file).is_err() {
+            locked_cookie_file = true;
+        }
+    }
+    locked_cookie_file
+}
+
 pub fn sign_out_youtube_in_dir(user_data_dir: &Path) -> std::io::Result<bool> {
     let cookie_path = get_cookie_file_path(user_data_dir);
     let mut removed_file = false;
@@ -1369,19 +1430,12 @@ pub fn sign_out_youtube_in_dir(user_data_dir: &Path) -> std::io::Result<bool> {
     }
 
     let profile_dir = get_youtube_dedicated_profile_dir(user_data_dir);
-    let candidate_files = [
-        profile_dir.join("Default").join("Network").join("Cookies"),
-        profile_dir
-            .join("Default")
-            .join("Network")
-            .join("Cookies-journal"),
-        profile_dir.join("Default").join("Cookies"),
-        profile_dir.join("Default").join("Cookies-journal"),
-    ];
-    for file in candidate_files {
-        if file.exists() {
-            let _ = fs::remove_file(file);
-        }
+    let locked_cookie_file = purge_dedicated_profile_cookies(&profile_dir);
+    if locked_cookie_file {
+        let _ = fs::create_dir_all(&profile_dir);
+        let _ = fs::write(profile_dir.join(DEDICATED_SIGNED_OUT_MARKER), b"signed out");
+    } else {
+        let _ = fs::remove_file(profile_dir.join(DEDICATED_SIGNED_OUT_MARKER));
     }
 
     // Electron clears the `persist:youtube-auth` partition on sign-out. The WebView2
@@ -1502,6 +1556,21 @@ pub async fn run_option_a_sign_in_with_install(
         let err = AuthError::Io(e);
         controller.set_state(CompanionAuthState::Error(err.to_string()));
         return Err(err);
+    }
+
+    // If a previous sign-out had to leave a `.signed-out` marker because Chromium held a
+    // lock on `Cookies*`, purge those stale cookie files BEFORE clearing the marker so a
+    // cancelled sign-in can never resurrect the signed-out session on next startup.
+    let signed_out_marker = profile_dir.join(DEDICATED_SIGNED_OUT_MARKER);
+    if signed_out_marker.is_file() {
+        if purge_dedicated_profile_cookies(&profile_dir) {
+            let err = AuthError::LaunchFailed(
+                "Previous YouTube sign-in cookies are still locked by another browser process. Close open sign-in windows and try again.".to_string(),
+            );
+            controller.set_state(CompanionAuthState::Error(err.to_string()));
+            return Err(err);
+        }
+        let _ = fs::remove_file(&signed_out_marker);
     }
 
     // Pre-launch lock/window-placement cleanup matching `youtube-auth.js:542-548`

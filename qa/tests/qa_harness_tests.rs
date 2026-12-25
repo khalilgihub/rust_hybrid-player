@@ -3,26 +3,26 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hybrid_qa::pixel_diff::{
-    GoldenCaptureManifest, IgnoreRect, PixelDiffConfig, RgbaImageBuffer, compare_png_files,
-    compare_rgba, solid_rgba,
+    compare_png_files, compare_rgba, solid_rgba, GoldenCaptureManifest, IgnoreRect,
+    PixelDiffConfig, RgbaImageBuffer,
 };
 use hybrid_qa::uia_runner::{
-    AppLaunchConfig, EXPECTED_FRAMELESS_STYLE_MASK, HeadlessSnapshotSpec, InputInjector,
-    LaunchedApp, Modifiers, UiaSession, capture_window_rgba, discover_hybrid_app_binary,
-    inspect_window_state, run_headless_snapshot_cli,
+    capture_window_rgba, discover_hybrid_app_binary, inspect_window_state,
+    run_headless_snapshot_cli, AppLaunchConfig, HeadlessSnapshotSpec, InputInjector, LaunchedApp,
+    Modifiers, UiaSession, EXPECTED_FRAMELESS_STYLE_MASK,
 };
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, HDC, PAINTSTRUCT, UpdateWindow,
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, UpdateWindow, HDC, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_S};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW, PM_REMOVE,
-    RegisterClassW, SW_SHOWNA, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WNDCLASSW,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_POPUP, WS_VISIBLE, MSG,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW, RegisterClassW,
+    ShowWindow, TranslateMessage, MSG, PM_REMOVE, SW_SHOWNA, WINDOW_EX_STYLE, WNDCLASSW,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_POPUP, WS_VISIBLE,
 };
-use windows::core::PCWSTR;
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -109,14 +109,18 @@ fn pixel_diff_metrics_ignore_rects_and_diff_png_generation() {
 #[test]
 fn golden_manifest_and_all_27_pngs_validate_cleanly() {
     let golden_dir = workspace_root().join(".rust-migration").join("golden");
-    let manifest =
-        GoldenCaptureManifest::load_from_golden_dir(&golden_dir).expect("load capture-manifest.json");
+    let manifest = GoldenCaptureManifest::load_from_golden_dir(&golden_dir)
+        .expect("load capture-manifest.json");
     assert_eq!(manifest.captures.len(), 27);
     assert!(manifest.errors.is_empty());
 
     for entry in &manifest.captures {
         let png_path = GoldenCaptureManifest::resolve_png_path(&golden_dir, entry);
-        assert!(png_path.is_file(), "missing golden PNG {}", png_path.display());
+        assert!(
+            png_path.is_file(),
+            "missing golden PNG {}",
+            png_path.display()
+        );
 
         let img = RgbaImageBuffer::load_png(&png_path).expect("decode golden PNG");
         assert!(img.width >= entry.inner_width);
@@ -134,7 +138,9 @@ fn golden_manifest_and_all_27_pngs_validate_cleanly() {
         );
 
         // Self-comparison sanity check on first & modal captures
-        if entry.file == "welcome-1280x720-dark.png" || entry.file == "modal-settingsModal-1280x720.png" {
+        if entry.file == "welcome-1280x720-dark.png"
+            || entry.file == "modal-settingsModal-1280x720.png"
+        {
             let (rep, _) = compare_rgba(&img, &img, &PixelDiffConfig::strict(), false).unwrap();
             assert!(rep.passed);
             assert_eq!(rep.mae, 0.0);
@@ -290,7 +296,9 @@ fn uia_session_hwnd_inspection_and_screen_capture_self_test() {
         diff.mae, diff.ssim
     );
 
-    let root_el = uia.element_from_hwnd(hwnd).expect("ElementFromHandle failed");
+    let root_el = uia
+        .element_from_hwnd(hwnd)
+        .expect("ElementFromHandle failed");
     let tree = uia.dump_tree(&root_el, 1).expect("dump_tree failed");
     assert!(!tree.is_empty());
     assert_eq!(tree[0].name, "QA Harness Test Window");
@@ -333,7 +341,18 @@ fn live_hybrid_app_uia_sendinput_and_golden_parity() {
 
     InputInjector::focus_window(hwnd);
     let _ = InputInjector::send_key_tap(VK_S, Modifiers::default());
-    std::thread::sleep(Duration::from_millis(150));
+    // Poll window/UIA responsiveness up to 500 ms instead of a blind fixed sleep.
+    let wait_deadline = std::time::Instant::now() + Duration::from_millis(500);
+    while std::time::Instant::now() < wait_deadline {
+        if inspect_window_state(hwnd).is_ok() {
+            if let Ok(post_tree) = uia.dump_tree(&root_el, 4) {
+                if !post_tree.is_empty() {
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
     let _ = InputInjector::send_key_tap(VK_ESCAPE, Modifiers::default());
 
     let shot = capture_window_rgba(hwnd).expect("capture live hybrid-app window");
@@ -618,7 +637,13 @@ fn verify_intentional_audit_fixes(
     }
     if file == "playback-sample-1280x720.png" {
         // A-01: Top-right playback titlebar scrim must darken pure-white video bars for control legibility.
-        let luma = mean_region_luma(actual, s((logical_w - 110) as f64), s(4.0), s(90.0), s(28.0));
+        let luma = mean_region_luma(
+            actual,
+            s((logical_w - 110) as f64),
+            s(4.0),
+            s(90.0),
+            s(28.0),
+        );
         assert!(
             luma < 235.0,
             "A-01 regression on {file}: playback titlebar scrim did not darken bright top-right video (luma={luma:.1})"
@@ -627,7 +652,11 @@ fn verify_intentional_audit_fixes(
     if file == "modal-bgAccordionPopover-1280x720.png" {
         // A-09: Unselected accordion cards (Particles, Faulty Terminal, Grid Motion) must render
         // visible non-black preview gradients instead of pure black rectangles.
-        for (label, lx) in [("Particles", 460.0), ("Faulty Terminal", 575.0), ("Grid Motion", 690.0)] {
+        for (label, lx) in [
+            ("Particles", 460.0),
+            ("Faulty Terminal", 575.0),
+            ("Grid Motion", 690.0),
+        ] {
             let luma = mean_region_luma(actual, s(lx), s(450.0), s(60.0), s(120.0));
             assert!(
                 luma > 12.0,
@@ -679,7 +708,8 @@ fn snapshot_spec_and_dpi_normalization_invariants() {
         2
     );
     assert_eq!(
-        intentional_fix_ignore_rects("modal-bgAccordionPopover-1280x720.png", 1280, 720, 1.25).len(),
+        intentional_fix_ignore_rects("modal-bgAccordionPopover-1280x720.png", 1280, 720, 1.25)
+            .len(),
         1
     );
     let strict_ui = PixelDiffConfig::ui_parity();
@@ -706,7 +736,11 @@ fn live_headless_snapshot_golden_suite() {
 
     let out_dir = std::env::var_os("HYBRID_QA_DIFF_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("golden-diffs"));
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join("golden-diffs")
+        });
     let actual_dir = out_dir.join("actual");
     let diff_dir = out_dir.join("diffs");
     let app_data_dir = out_dir.join("app-data");
@@ -801,28 +835,27 @@ fn live_headless_snapshot_golden_suite() {
 
         verify_intentional_audit_fixes(&entry.file, &actual_img, render_w, render_h, session_dpr);
 
-        let golden_norm = if golden_raw.width != actual_img.width
-            || golden_raw.height != actual_img.height
-        {
-            if entry.bg == "dither" {
-                golden_raw
-                    .resize_nearest(actual_img.width, actual_img.height)
-                    .expect("normalize pixelated DPI-scaled golden png")
+        let golden_norm =
+            if golden_raw.width != actual_img.width || golden_raw.height != actual_img.height {
+                if entry.bg == "dither" {
+                    golden_raw
+                        .resize_nearest(actual_img.width, actual_img.height)
+                        .expect("normalize pixelated DPI-scaled golden png")
+                } else {
+                    golden_raw
+                        .resize_lanczos3(actual_img.width, actual_img.height)
+                        .expect("normalize DPI-scaled golden png")
+                }
             } else {
-                golden_raw
-                    .resize_lanczos3(actual_img.width, actual_img.height)
-                    .expect("normalize DPI-scaled golden png")
-            }
-        } else {
-            golden_raw.clone()
-        };
+                golden_raw.clone()
+            };
 
         let mut entry_cfg = base_cfg.clone();
         entry_cfg.ignore_rects =
             intentional_fix_ignore_rects(&entry.file, render_w, render_h, session_dpr);
 
-        let (mut report, diff_img) =
-            compare_rgba(&golden_norm, &actual_img, &entry_cfg, true).expect("compare golden vs actual");
+        let (mut report, diff_img) = compare_rgba(&golden_norm, &actual_img, &entry_cfg, true)
+            .expect("compare golden vs actual");
         if entry.file == "shader-particles-1280x720.png" || manifest.is_known_blank_capture(entry) {
             // Compare only the background canvas by diffing against the rendered
             // shader-none baseline, so overlay/UI pixels can never mask a blank canvas.

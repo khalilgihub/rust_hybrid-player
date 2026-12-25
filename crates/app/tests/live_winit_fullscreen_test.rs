@@ -469,13 +469,11 @@ fn live_winit_fullscreen_and_real_click_restore_roundtrip() {
                 // `WindowSubclass::set_fullscreen` intentionally keeps the fullscreen window
                 // 1 px shorter than the monitor height so DXGI stays on DWM `Composed: Flip`
                 // (preventing Optimus corner pulsing on 144 Hz laptops).
-                let expected_h = (s.monitor.3 - s.monitor.1).saturating_sub(1).max(1);
-                let expected_rect = (
-                    s.monitor.0,
-                    s.monitor.1,
-                    s.monitor.2,
-                    s.monitor.1 + expected_h,
-                );
+                // Note: `s.monitor` and `s.rect` store `(left, top, width, height)`, not
+                // `(left, top, right, bottom)`, so secondary monitors with `top != 0` must
+                // use `s.monitor.3` directly without subtracting/adding `s.monitor.1`.
+                let expected_h = s.monitor.3.saturating_sub(1).max(1);
+                let expected_rect = (s.monitor.0, s.monitor.1, s.monitor.2, expected_h);
                 assert_eq!(
                     s.rect, expected_rect,
                     "fullscreen rect must match monitor with 1px DWM Composed: Flip height inset"

@@ -25,7 +25,9 @@ pub enum QaError {
         actual_h: u32,
     },
 
-    #[error("invalid RGBA buffer length: expected {expected} bytes for {width}x{height}, got {actual}")]
+    #[error(
+        "invalid RGBA buffer length: expected {expected} bytes for {width}x{height}, got {actual}"
+    )]
     InvalidBufferLength {
         width: u32,
         height: u32,
