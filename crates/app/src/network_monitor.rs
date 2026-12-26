@@ -1,19 +1,29 @@
 //! Windows address-change notifications for Electron-equivalent offline/online recovery.
 
 #[cfg(windows)]
+use std::cell::UnsafeCell;
+#[cfg(windows)]
 use std::sync::mpsc;
 
 #[cfg(windows)]
-use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_BUFFER_OVERFLOW, ERROR_IO_PENDING, HANDLE, WAIT_OBJECT_0,
+};
 #[cfg(windows)]
 use windows::Win32::NetworkManagement::IpHelper::{
-    GetAdaptersAddresses, NotifyAddrChange, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
-    GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    CancelIPChangeNotify, GetAdaptersAddresses, NotifyAddrChange, GAA_FLAG_SKIP_ANYCAST,
+    GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
 };
 #[cfg(windows)]
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 #[cfg(windows)]
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC};
+#[cfg(windows)]
+use windows::Win32::System::Threading::{
+    CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
+};
+#[cfg(windows)]
+use windows::Win32::System::IO::OVERLAPPED;
 
 /// Returns whether Windows reports a running non-loopback adapter with a unicast address.
 #[cfg(windows)]
@@ -98,47 +108,134 @@ pub fn has_online_network_adapter() -> bool {
     true
 }
 
-/// Starts a blocking address-list listener with an optional wake callback (e.g. `EventLoopProxy`).
+/// Cancellable address-change listener handle. Dropping this value signals the Win32 stop
+/// event, cancels any pending overlapped `NotifyAddrChange`, and joins the background thread.
+pub struct NetworkChangeListener {
+    rx: std::sync::mpsc::Receiver<()>,
+    #[cfg(windows)]
+    stop_event: isize,
+    #[cfg(windows)]
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl NetworkChangeListener {
+    pub fn try_recv(&self) -> Result<(), std::sync::mpsc::TryRecvError> {
+        self.rx.try_recv()
+    }
+}
+
+#[cfg(windows)]
+impl Drop for NetworkChangeListener {
+    fn drop(&mut self) {
+        if self.stop_event != 0 {
+            let h = HANDLE(self.stop_event as *mut std::ffi::c_void);
+            unsafe {
+                let _ = SetEvent(h);
+            }
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        if self.stop_event != 0 {
+            let h = HANDLE(self.stop_event as *mut std::ffi::c_void);
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            self.stop_event = 0;
+        }
+    }
+}
+
+/// Starts a cancellable overlapped address-list listener with an optional wake callback (e.g. `EventLoopProxy`).
 /// Each notification is only a hint: the application checks whether at least one routable address
 /// is present before changing playback state.
 #[cfg(windows)]
 pub fn spawn_network_change_listener_with_wake(
     on_wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
-) -> mpsc::Receiver<()> {
+) -> NetworkChangeListener {
     let (tx, rx) = mpsc::channel();
-    std::thread::Builder::new()
+    let stop_event_handle = unsafe { CreateEventW(None, true, false, None) }.ok();
+    let stop_raw = stop_event_handle.map(|h| h.0 as isize).unwrap_or(0);
+    if stop_raw == 0 {
+        return NetworkChangeListener {
+            rx,
+            stop_event: 0,
+            thread: None,
+        };
+    }
+
+    let thread = std::thread::Builder::new()
         .name("hybrid-network-monitor".to_string())
-        .spawn(move || loop {
-            let status = unsafe { NotifyAddrChange(std::ptr::null_mut(), std::ptr::null_mut()) };
-            if status != 0 {
-                break;
+        .spawn(move || {
+            let stop_h = HANDLE(stop_raw as *mut std::ffi::c_void);
+            let Ok(io_event) = (unsafe { CreateEventW(None, true, false, None) }) else {
+                return;
+            };
+            loop {
+                unsafe {
+                    let _ = ResetEvent(io_event);
+                }
+                let overlapped = Box::new(UnsafeCell::new(OVERLAPPED {
+                    hEvent: io_event,
+                    ..Default::default()
+                }));
+                let mut notify_handle = HANDLE::default();
+                let status = unsafe { NotifyAddrChange(&mut notify_handle, overlapped.get()) };
+                if status != 0 && status != ERROR_IO_PENDING.0 {
+                    break;
+                }
+                if status == ERROR_IO_PENDING.0 {
+                    let handles = [stop_h, io_event];
+                    let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                    if wait == WAIT_OBJECT_0 || wait.0 != WAIT_OBJECT_0.0 + 1 {
+                        // Stop signaled or wait error: cancel pending IP change notification and
+                        // wait briefly for the kernel to finish updating `overlapped` before drop.
+                        let cancelled = unsafe { CancelIPChangeNotify(overlapped.get()).as_bool() };
+                        if cancelled {
+                            let _ = unsafe { WaitForSingleObject(io_event, 50) };
+                        }
+                        break;
+                    }
+                }
+                if tx.send(()).is_err() {
+                    break;
+                }
+                if let Some(ref wake) = on_wake {
+                    wake();
+                }
             }
-            if tx.send(()).is_err() {
-                break;
-            }
-            if let Some(ref wake) = on_wake {
-                wake();
+            unsafe {
+                let _ = CloseHandle(io_event);
             }
         })
         .ok();
-    rx
+
+    NetworkChangeListener {
+        rx,
+        stop_event: stop_raw,
+        thread,
+    }
 }
 
 #[cfg(windows)]
-pub fn spawn_network_change_listener() -> mpsc::Receiver<()> {
+pub fn spawn_network_change_listener() -> NetworkChangeListener {
     spawn_network_change_listener_with_wake(None)
 }
 
 #[cfg(not(windows))]
 pub fn spawn_network_change_listener_with_wake(
     _on_wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
-) -> std::sync::mpsc::Receiver<()> {
-    std::sync::mpsc::channel().1
+) -> NetworkChangeListener {
+    NetworkChangeListener {
+        rx: std::sync::mpsc::channel().1,
+    }
 }
 
 #[cfg(not(windows))]
-pub fn spawn_network_change_listener() -> std::sync::mpsc::Receiver<()> {
-    std::sync::mpsc::channel().1
+pub fn spawn_network_change_listener() -> NetworkChangeListener {
+    NetworkChangeListener {
+        rx: std::sync::mpsc::channel().1,
+    }
 }
 
 #[cfg(test)]
@@ -154,5 +251,20 @@ mod tests {
         // Must not crash, and must return a plain bool for any adapter topology
         // (online, offline, or loopback-only machines).
         let _online = has_online_network_adapter();
+    }
+
+    /// AUD-41: Dropping the network change listener cancels overlapped `NotifyAddrChange`
+    /// and joins the background OS thread promptly instead of leaking it until process exit.
+    #[test]
+    fn network_change_listener_cancels_and_joins_on_drop() {
+        let listener = spawn_network_change_listener();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let started = std::time::Instant::now();
+        drop(listener);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "expected listener thread to join promptly on drop, took {elapsed:?}"
+        );
     }
 }

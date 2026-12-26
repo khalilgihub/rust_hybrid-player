@@ -7,6 +7,7 @@
 //! and hit-tested here.
 
 use super::{build_file_dialog_filters, FileDialogKind};
+use hybrid_shaders::ThemeMode;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -32,6 +33,9 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Diagnostics::Debug::{
+    SetThreadErrorMode, SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX, THREAD_ERROR_MODE,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{EM_SETCUEBANNER, EM_SETMARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -74,28 +78,99 @@ const DRIVE_RAMDISK: u32 = 6;
 
 // ─── Palette (0xRRGGBB) ─────────────────────────────────────────────────────
 
-const C_BG: u32 = 0x1A1A1F;
-const C_PANEL: u32 = 0x16161A;
-const C_GRID: u32 = 0x1D1D23;
-const C_INPUT: u32 = 0x111114;
-const C_BORDER: u32 = 0x30303A;
-const C_BORDER_SOFT: u32 = 0x26262E;
-const C_TEXT: u32 = 0xEDEDF2;
-const C_DIM: u32 = 0x9A9AA7;
-const C_FAINT: u32 = 0x6B6B78;
-const C_HOVER: u32 = 0x25252D;
-const C_SELECT: u32 = 0x2C3038;
-const C_TILE: u32 = 0x24242B;
-const C_ACCENT: u32 = 0xE50914;
-const C_ACCENT_HOVER: u32 = 0xF41B25;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PickerPalette {
+    is_light: bool,
+    bg: u32,
+    panel: u32,
+    grid: u32,
+    input: u32,
+    border: u32,
+    border_soft: u32,
+    text: u32,
+    text_strong: u32,
+    dim: u32,
+    faint: u32,
+    hover: u32,
+    select: u32,
+    tile: u32,
+    accent: u32,
+    accent_hover: u32,
+    frame_border: u32,
+}
+
+impl PickerPalette {
+    const fn for_theme(theme: ThemeMode) -> Self {
+        match theme {
+            ThemeMode::Light => Self {
+                is_light: true,
+                bg: 0xF5F6FA,
+                panel: 0xFFFFFF,
+                grid: 0xF8F9FC,
+                input: 0xFFFFFF,
+                border: 0xD0D4E0,
+                border_soft: 0xE2E5EE,
+                text: 0x1A1A2E,
+                text_strong: 0x0F111A,
+                dim: 0x4E4E64,
+                faint: 0x6E6E86,
+                hover: 0xEAECEF,
+                select: 0xDCE3F2,
+                tile: 0xEEF0F6,
+                accent: 0xE50914,
+                accent_hover: 0xCC0812,
+                frame_border: 0xD0D4E0,
+            },
+            ThemeMode::Oled => Self {
+                is_light: false,
+                bg: 0x000000,
+                panel: 0x080808,
+                grid: 0x050505,
+                input: 0x0E0E10,
+                border: 0x26262C,
+                border_soft: 0x1C1C22,
+                text: 0xE8E8ED,
+                text_strong: 0xFFFFFF,
+                dim: 0xA8A8B2,
+                faint: 0x7A7A82,
+                hover: 0x1A1A20,
+                select: 0x242830,
+                tile: 0x141418,
+                accent: 0xE50914,
+                accent_hover: 0xF41B25,
+                frame_border: 0x222228,
+            },
+            ThemeMode::Dark => Self {
+                is_light: false,
+                bg: 0x1A1A1F,
+                panel: 0x16161A,
+                grid: 0x1D1D23,
+                input: 0x111114,
+                border: 0x30303A,
+                border_soft: 0x26262E,
+                text: 0xEDEDF2,
+                text_strong: 0xFFFFFF,
+                dim: 0x9A9AA7,
+                faint: 0x6B6B78,
+                hover: 0x25252D,
+                select: 0x2C3038,
+                tile: 0x24242B,
+                accent: 0xE50914,
+                accent_hover: 0xF41B25,
+                frame_border: 0x2E2E36,
+            },
+        }
+    }
+}
+
 const C_WHITE: u32 = 0xFFFFFF;
-const C_FOLDER: u32 = 0xE7C05A;
-const C_VIDEO: u32 = 0x8FB8F2;
-const C_AUDIO: u32 = 0xC9A6F5;
-const C_IMAGE: u32 = 0x7CD6AC;
-const C_SUBTITLE: u32 = 0xF0A45C;
-const C_PLAYLIST: u32 = 0xE7C96B;
-const C_DOC: u32 = 0xA9A9B5;
+const C_FOLDER: u32 = 0xD9A436;
+const C_VIDEO: u32 = 0x4E89E8;
+const C_AUDIO: u32 = 0x9B6CE8;
+const C_IMAGE: u32 = 0x38A878;
+const C_SUBTITLE: u32 = 0xD9822B;
+const C_PLAYLIST: u32 = 0xC99E2C;
+const C_DOC: u32 = 0x7E8294;
 
 // Segoe MDL2 Assets glyphs.
 const G_HOME: &str = "\u{E80F}";
@@ -201,7 +276,45 @@ enum SidebarRow {
     },
 }
 
+/// Returns whether `GetVolumeInformationW` should be probed for `drive_type`.
+/// Skips network shares (`DRIVE_REMOTE`) and optical drives (`DRIVE_CDROM`) to prevent stalls
+/// and empty-tray hardware prompts (`AUD-40`).
+const fn should_query_volume_info(drive_type: u32) -> bool {
+    drive_type != DRIVE_REMOTE && drive_type != DRIVE_CDROM
+}
+
+struct ThreadErrorModeGuard {
+    previous: THREAD_ERROR_MODE,
+    active: bool,
+}
+
+impl ThreadErrorModeGuard {
+    unsafe fn suppress_critical_errors() -> Self {
+        let mut previous = THREAD_ERROR_MODE(0);
+        let ok = SetThreadErrorMode(
+            SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX,
+            Some(&mut previous),
+        )
+        .is_ok();
+        Self {
+            previous,
+            active: ok,
+        }
+    }
+}
+
+impl Drop for ThreadErrorModeGuard {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe {
+                let _ = SetThreadErrorMode(self.previous, None);
+            }
+        }
+    }
+}
+
 unsafe fn drive_sidebar_rows() -> Vec<SidebarRow> {
+    let _err_mode_guard = ThreadErrorModeGuard::suppress_critical_errors();
     let mask = GetLogicalDrives();
     let mut rows = Vec::new();
     for i in 0..26u32 {
@@ -217,7 +330,7 @@ unsafe fn drive_sidebar_rows() -> Vec<SidebarRow> {
         }
         let mut volume = vec![0u16; 261];
         let mut fs_name = vec![0u16; 32];
-        let volume_ok = drive_type != DRIVE_REMOTE
+        let volume_ok = should_query_volume_info(drive_type)
             && GetVolumeInformationW(
                 PCWSTR(root_w.as_ptr()),
                 Some(&mut volume),
@@ -366,9 +479,9 @@ struct Brushes {
 }
 
 impl Brushes {
-    unsafe fn create() -> Self {
+    unsafe fn create(palette: PickerPalette) -> Self {
         Self {
-            input: CreateSolidBrush(cr(C_INPUT)),
+            input: CreateSolidBrush(cr(palette.input)),
         }
     }
 
@@ -466,6 +579,7 @@ struct PickerState {
     result: Vec<PathBuf>,
     fonts: Fonts,
     brushes: Brushes,
+    palette: PickerPalette,
     mouse_tracked: bool,
     suppress_search: bool,
     close_requested: bool,
@@ -486,7 +600,7 @@ impl PickerState {
         (v as f32 * self.scale).round() as i32
     }
 
-    fn new(kind: FileDialogKind, scale: f32, start_dir: PathBuf) -> Box<Self> {
+    fn new(kind: FileDialogKind, scale: f32, start_dir: PathBuf, theme: ThemeMode) -> Box<Self> {
         let filters = build_file_dialog_filters(kind);
         let mut filter_names: Vec<String> = filters
             .iter()
@@ -548,6 +662,7 @@ impl PickerState {
             brushes: Brushes {
                 input: HBRUSH::default(),
             },
+            palette: PickerPalette::for_theme(theme),
             mouse_tracked: false,
             suppress_search: false,
             close_requested: false,
@@ -560,7 +675,7 @@ impl PickerState {
             self.fonts = Fonts::create(self.scale);
         }
         if self.brushes.input.0.is_null() {
-            self.brushes = Brushes::create();
+            self.brushes = Brushes::create(self.palette);
         }
     }
 
@@ -1646,7 +1761,7 @@ impl PickerState {
     unsafe fn paint_all(&self, hdc: HDC) {
         let mut client = RECT::default();
         let _ = GetClientRect(self.hwnd, &mut client);
-        fill_rect(hdc, &client, C_BG);
+        fill_rect(hdc, &client, self.palette.bg);
         self.paint_toolbar(hdc);
         self.paint_sidebar(hdc);
         self.paint_grid(hdc);
@@ -1657,20 +1772,21 @@ impl PickerState {
     }
 
     unsafe fn paint_toolbar(&self, hdc: HDC) {
+        let p = self.palette;
         let header_h = self.mul(HEADER_H);
-        fill_rect(hdc, &rect(0, 0, self.client_w, header_h), C_BG);
-        fill_rect(hdc, &rect(0, header_h - 1, self.client_w, 1), C_BORDER_SOFT);
+        fill_rect(hdc, &rect(0, 0, self.client_w, header_h), p.bg);
+        fill_rect(hdc, &rect(0, header_h - 1, self.client_w, 1), p.border_soft);
         for (hover, rc, glyph, enabled) in self.nav_buttons() {
             let hot = self.hover == hover;
             if hot && enabled {
-                round_rect(hdc, &rc, 8, C_HOVER);
+                round_rect(hdc, &rc, 8, p.hover);
             }
             let color = if !enabled {
-                C_FAINT
+                p.faint
             } else if hot {
-                C_WHITE
+                p.text_strong
             } else {
-                C_DIM
+                p.dim
             };
             draw_str(
                 hdc,
@@ -1683,29 +1799,29 @@ impl PickerState {
         }
 
         let path = self.path_rect();
-        round_rect(hdc, &path, 8, C_INPUT);
+        round_rect(hdc, &path, 8, p.input);
         round_outline(
             hdc,
             &path,
             8,
             if self.focus == Focus::Path {
-                C_ACCENT
+                p.accent
             } else {
-                C_BORDER
+                p.border
             },
             1,
         );
 
         let search = self.search_rect();
-        round_rect(hdc, &search, 8, C_INPUT);
+        round_rect(hdc, &search, 8, p.input);
         round_outline(
             hdc,
             &search,
             8,
             if self.focus == Focus::Search {
-                C_ACCENT
+                p.accent
             } else {
-                C_BORDER
+                p.border
             },
             1,
         );
@@ -1719,21 +1835,22 @@ impl PickerState {
             hdc,
             G_SEARCH,
             &icon,
-            C_DIM,
+            p.dim,
             self.fonts.glyph_small,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
     }
 
     unsafe fn paint_sidebar(&self, hdc: HDC) {
+        let p = self.palette;
         let top = self.mul(HEADER_H);
         let height = self.bottom_top() - top;
         let panel = rect(0, top, self.mul(SIDEBAR_W), height);
-        fill_rect(hdc, &panel, C_PANEL);
+        fill_rect(hdc, &panel, p.panel);
         fill_rect(
             hdc,
             &rect(self.mul(SIDEBAR_W), top, 1, height),
-            C_BORDER_SOFT,
+            p.border_soft,
         );
 
         let saved = SaveDC(hdc);
@@ -1751,7 +1868,7 @@ impl PickerState {
                         hdc,
                         title,
                         &label,
-                        C_FAINT,
+                        p.faint,
                         self.fonts.small,
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                     );
@@ -1766,7 +1883,7 @@ impl PickerState {
                         row_rc.bottom - row_rc.top - self.mul(4),
                     );
                     if selected || hot {
-                        round_rect(hdc, &inner, 7, if selected { C_SELECT } else { C_HOVER });
+                        round_rect(hdc, &inner, 7, if selected { p.select } else { p.hover });
                     }
                     if selected {
                         fill_rect(
@@ -1777,7 +1894,7 @@ impl PickerState {
                                 self.mul(3),
                                 row_rc.bottom - row_rc.top - self.mul(16),
                             ),
-                            C_ACCENT,
+                            p.accent,
                         );
                     }
                     let icon = rect(
@@ -1790,7 +1907,7 @@ impl PickerState {
                         hdc,
                         glyph,
                         &icon,
-                        if selected { C_TEXT } else { C_DIM },
+                        if selected { p.text } else { p.dim },
                         self.fonts.glyph,
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                     );
@@ -1804,7 +1921,7 @@ impl PickerState {
                         hdc,
                         label,
                         &text,
-                        if selected { C_TEXT } else { C_DIM },
+                        if selected { p.text } else { p.dim },
                         if selected {
                             self.fonts.bold
                         } else {
@@ -1819,8 +1936,9 @@ impl PickerState {
     }
 
     unsafe fn paint_grid(&self, hdc: HDC) {
+        let p = self.palette;
         let grid = self.grid_rect();
-        fill_rect(hdc, &grid, C_GRID);
+        fill_rect(hdc, &grid, p.grid);
         let inner = self.grid_inner();
         if self.visible.is_empty() {
             let message = if self.search.trim().is_empty() {
@@ -1832,7 +1950,7 @@ impl PickerState {
                 hdc,
                 message,
                 &inner,
-                C_FAINT,
+                p.faint,
                 self.fonts.ui,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
@@ -1858,11 +1976,11 @@ impl PickerState {
                     tile,
                 );
                 let bg = if selected {
-                    C_SELECT
+                    p.select
                 } else if hot {
-                    C_HOVER
+                    p.hover
                 } else {
-                    C_TILE
+                    p.tile
                 };
                 round_rect(hdc, &tile_rc, 10, bg);
                 draw_str(
@@ -1874,7 +1992,7 @@ impl PickerState {
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
                 if focused {
-                    round_outline(hdc, &tile_rc, 10, C_ACCENT, 1);
+                    round_outline(hdc, &tile_rc, 10, p.accent, 1);
                 }
                 let name_rc = rect(
                     cell.left + self.mul(2),
@@ -1886,7 +2004,7 @@ impl PickerState {
                     hdc,
                     &entry.name,
                     &name_rc,
-                    if selected { C_WHITE } else { C_TEXT },
+                    if selected { p.text_strong } else { p.text },
                     if selected {
                         self.fonts.bold
                     } else {
@@ -1904,7 +2022,7 @@ impl PickerState {
                     hdc,
                     &entry.size_label,
                     &meta_rc,
-                    if selected { C_DIM } else { C_FAINT },
+                    if selected { p.dim } else { p.faint },
                     self.fonts.small,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
@@ -1914,12 +2032,12 @@ impl PickerState {
 
         if self.scroll_max() > 0 {
             let track = self.scrollbar_rect();
-            round_rect(hdc, &track, 4, C_BORDER_SOFT);
+            round_rect(hdc, &track, 4, p.border_soft);
             if let Some(thumb) = self.scrollbar_thumb() {
                 let color = if self.scroll_drag.is_some() || self.hover == Hover::Scrollbar {
-                    C_DIM
+                    p.dim
                 } else {
-                    C_FAINT
+                    p.faint
                 };
                 round_rect(hdc, &thumb, 4, color);
             }
@@ -1927,10 +2045,11 @@ impl PickerState {
     }
 
     unsafe fn paint_bottom(&self, hdc: HDC) {
+        let p = self.palette;
         let top = self.bottom_top();
         let height = self.client_h - top;
-        fill_rect(hdc, &rect(0, top, self.client_w, height), C_BG);
-        fill_rect(hdc, &rect(0, top, self.client_w, 1), C_BORDER_SOFT);
+        fill_rect(hdc, &rect(0, top, self.client_w, height), p.bg);
+        fill_rect(hdc, &rect(0, top, self.client_w, 1), p.border_soft);
 
         let row1 = top + self.mul(14);
         let row2 = top + self.mul(50);
@@ -1943,7 +2062,7 @@ impl PickerState {
                 "File name:"
             },
             &label1,
-            C_DIM,
+            p.dim,
             self.fonts.ui,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
@@ -1954,9 +2073,9 @@ impl PickerState {
             &name_rc,
             7,
             if self.focus == Focus::Name {
-                C_ACCENT
+                p.accent
             } else {
-                C_BORDER
+                p.border
             },
             1,
         );
@@ -1966,21 +2085,21 @@ impl PickerState {
             hdc,
             "Files of type:",
             &label2,
-            C_DIM,
+            p.dim,
             self.fonts.ui,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
 
         let filter = self.filter_rect();
-        round_rect(hdc, &filter, 7, C_INPUT);
+        round_rect(hdc, &filter, 7, p.input);
         round_outline(
             hdc,
             &filter,
             7,
             if self.focus == Focus::Filter || self.filter_open {
-                C_ACCENT
+                p.accent
             } else {
-                C_BORDER
+                p.border
             },
             1,
         );
@@ -1999,7 +2118,7 @@ impl PickerState {
             hdc,
             current,
             &filter_text,
-            C_TEXT,
+            p.text,
             self.fonts.ui,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
@@ -2014,7 +2133,7 @@ impl PickerState {
                 hdc,
                 G_CHEVRON_DOWN,
                 &chevron,
-                C_DIM,
+                p.dim,
                 self.fonts.glyph_small,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
@@ -2032,7 +2151,7 @@ impl PickerState {
                 hdc,
                 "Double-click a folder to open it",
                 &hint,
-                C_FAINT,
+                p.faint,
                 self.fonts.small,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
@@ -2040,9 +2159,9 @@ impl PickerState {
 
         let open = self.open_rect();
         let open_color = if self.hover == Hover::Open {
-            C_ACCENT_HOVER
+            p.accent_hover
         } else {
-            C_ACCENT
+            p.accent
         };
         round_rect(hdc, &open, 8, open_color);
         draw_str(
@@ -2073,17 +2192,17 @@ impl PickerState {
             &cancel,
             7,
             if self.hover == Hover::Cancel {
-                C_HOVER
+                p.hover
             } else {
-                C_PANEL
+                p.panel
             },
         );
-        round_outline(hdc, &cancel, 7, C_BORDER, 1);
+        round_outline(hdc, &cancel, 7, p.border, 1);
         draw_str(
             hdc,
             "Cancel",
             &cancel,
-            C_TEXT,
+            p.text,
             self.fonts.ui,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
@@ -2094,14 +2213,15 @@ impl PickerState {
                 cancel.right - cancel.left - self.mul(4),
                 cancel.bottom - cancel.top - self.mul(4),
             );
-            round_outline(hdc, &inner, 5, C_ACCENT, 1);
+            round_outline(hdc, &inner, 5, p.accent, 1);
         }
     }
 
     unsafe fn paint_filter_popup(&self, hdc: HDC) {
+        let p = self.palette;
         let popup = self.filter_popup_rect();
-        round_rect(hdc, &popup, 8, C_PANEL);
-        round_outline(hdc, &popup, 8, C_BORDER, 1);
+        round_rect(hdc, &popup, 8, p.panel);
+        round_outline(hdc, &popup, 8, p.border, 1);
         let row_h = self.mul(28);
         for (idx, name) in self.filter_names.iter().enumerate() {
             let row = rect(
@@ -2112,7 +2232,7 @@ impl PickerState {
             );
             let hot = self.hover == Hover::FilterItem(idx);
             if hot {
-                round_rect(hdc, &row, 6, C_HOVER);
+                round_rect(hdc, &row, 6, p.hover);
             }
             let text = rect(
                 row.left + self.mul(10),
@@ -2124,7 +2244,7 @@ impl PickerState {
                 hdc,
                 name,
                 &text,
-                if hot { C_WHITE } else { C_TEXT },
+                if hot { p.text_strong } else { p.text },
                 if idx == self.filter_idx {
                     self.fonts.bold
                 } else {
@@ -2143,7 +2263,7 @@ impl PickerState {
                     hdc,
                     G_CHECK,
                     &check,
-                    C_ACCENT,
+                    p.accent,
                     self.fonts.glyph_small,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
@@ -2403,7 +2523,7 @@ unsafe fn picker_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                 let hdc = HDC(wparam.0 as *mut c_void);
                 let mut client = RECT::default();
                 let _ = GetClientRect(hwnd, &mut client);
-                fill_rect(hdc, &client, C_BG);
+                fill_rect(hdc, &client, state.palette.bg);
                 LRESULT(1)
             }
             WM_KILLFOCUS => {
@@ -2415,8 +2535,8 @@ unsafe fn picker_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
             }
             WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
                 let hdc = HDC(wparam.0 as *mut c_void);
-                SetTextColor(hdc, cr(C_TEXT));
-                SetBkColor(hdc, cr(C_INPUT));
+                SetTextColor(hdc, cr(state.palette.text));
+                SetBkColor(hdc, cr(state.palette.input));
                 LRESULT(state.brushes.input.0 as isize)
             }
             WM_COMMAND => {
@@ -2523,15 +2643,15 @@ fn register_class() {
     }
 }
 
-unsafe fn apply_dark_frame(hwnd: HWND) {
-    let dark: i32 = 1;
+unsafe fn apply_frame_theme(hwnd: HWND, palette: PickerPalette) {
+    let dark: i32 = if palette.is_light { 0 } else { 1 };
     let _ = DwmSetWindowAttribute(
         hwnd,
         DWMWA_USE_IMMERSIVE_DARK_MODE,
         &dark as *const i32 as *const c_void,
         std::mem::size_of::<i32>() as u32,
     );
-    let border = cr(0x2E2E36).0;
+    let border = cr(palette.frame_border).0;
     let _ = DwmSetWindowAttribute(
         hwnd,
         DWMWA_BORDER_COLOR,
@@ -2551,11 +2671,16 @@ unsafe fn apply_dark_frame(hwnd: HWND) {
 pub(super) fn pick_custom_paths(
     kind: FileDialogKind,
     owner_hwnd: Option<isize>,
+    theme: ThemeMode,
 ) -> Option<Vec<PathBuf>> {
-    unsafe { run_picker(kind, owner_hwnd) }
+    unsafe { run_picker(kind, owner_hwnd, theme) }
 }
 
-unsafe fn run_picker(kind: FileDialogKind, owner_hwnd: Option<isize>) -> Option<Vec<PathBuf>> {
+unsafe fn run_picker(
+    kind: FileDialogKind,
+    owner_hwnd: Option<isize>,
+    theme: ThemeMode,
+) -> Option<Vec<PathBuf>> {
     register_class();
 
     let owner = owner_hwnd
@@ -2570,7 +2695,8 @@ unsafe fn run_picker(kind: FileDialogKind, owner_hwnd: Option<isize>) -> Option<
     let m = |v: i32| (v as f32 * scale).round() as i32;
 
     let start = picker_initial_dir();
-    let state_cell = Box::new(RefCell::new(*PickerState::new(kind, scale, start)));
+    let palette = PickerPalette::for_theme(theme);
+    let state_cell = Box::new(RefCell::new(*PickerState::new(kind, scale, start, theme)));
     let cell_ptr: *const RefCell<PickerState> = &*state_cell;
 
     let mut work = RECT {
@@ -2663,7 +2789,7 @@ unsafe fn run_picker(kind: FileDialogKind, owner_hwnd: Option<isize>) -> Option<
     };
     // Release RefMut before ShowWindow/SetForegroundWindow/SetFocus so synchronous
     // WM_ERASEBKGND, WM_CTLCOLOREDIT, WM_SIZE, and EN_SETFOCUS callbacks are never dropped.
-    apply_dark_frame(picker);
+    apply_frame_theme(picker, palette);
     let _ = ShowWindow(picker, SW_SHOW);
     let _ = SetForegroundWindow(picker);
     if !name_edit_hwnd.0.is_null() {
@@ -2792,7 +2918,27 @@ mod picker_visual_tests {
         if let Ok(mut guard) = picker_last_dir().lock() {
             *guard = Some(dir);
         }
-        let result = unsafe { run_picker(FileDialogKind::MediaMulti, None) };
+        let result = unsafe { run_picker(FileDialogKind::MediaMulti, None, ThemeMode::Dark) };
         assert!(result.is_some());
+    }
+
+    #[test]
+    fn cdrom_and_remote_drives_skip_volume_info_probe() {
+        assert!(!should_query_volume_info(DRIVE_CDROM));
+        assert!(!should_query_volume_info(DRIVE_REMOTE));
+        assert!(should_query_volume_info(DRIVE_FIXED));
+        assert!(should_query_volume_info(DRIVE_REMOVABLE));
+    }
+
+    #[test]
+    fn picker_palette_tracks_light_dark_and_oled_themes() {
+        let light = PickerPalette::for_theme(ThemeMode::Light);
+        let dark = PickerPalette::for_theme(ThemeMode::Dark);
+        let oled = PickerPalette::for_theme(ThemeMode::Oled);
+        assert!(light.is_light);
+        assert!(!dark.is_light && !oled.is_light);
+        assert_ne!(light.bg, dark.bg);
+        assert_ne!(light.text, dark.text);
+        assert_eq!(oled.bg, 0x000000);
     }
 }

@@ -4,7 +4,7 @@
   "version": "12.6.0",
   "binaryName": "Hybrid Player.exe",
   "sourceBinary": "target/release/hybrid-app.exe",
-  "icon": "hybrid-player/assets/icons/icon.ico",
+  "icon": "assets/icons/icon.ico",
   "nsis": {
     "oneClick": false,
     "allowToChangeInstallationDirectory": true,
@@ -13,67 +13,75 @@
   },
   "binaries": [
     {
-      "source": "hybrid-player/mpv/libmpv-2.dll",
+      "source": "mpv/libmpv-2.dll",
+      "legacySource": "hybrid-player/mpv/libmpv-2.dll",
       "dest": "resources/mpv/libmpv-2.dll",
       "required": true,
       "minBytes": 1025
     },
     {
-      "source": "hybrid-player/mpv/d3dcompiler_43.dll",
+      "source": "mpv/d3dcompiler_43.dll",
+      "legacySource": "hybrid-player/mpv/d3dcompiler_43.dll",
       "dest": "resources/mpv/d3dcompiler_43.dll",
       "required": true,
       "minBytes": 1025
     },
     {
-      "source": "hybrid-player/mpv/yt-dlp.exe",
+      "source": "mpv/yt-dlp.exe",
+      "legacySource": "hybrid-player/mpv/yt-dlp.exe",
       "dest": "resources/mpv/yt-dlp.exe",
       "required": true,
       "minBytes": 1025
     },
     {
-      "source": "hybrid-player/mpv/mpv.exe",
+      "source": "mpv/mpv.exe",
+      "legacySource": "hybrid-player/mpv/mpv.exe",
       "dest": "resources/mpv/mpv.exe",
       "required": true,
       "minBytes": 1025
     },
     {
-      "source": "hybrid-player/mpv/mpv.com",
+      "source": "mpv/mpv.com",
+      "legacySource": "hybrid-player/mpv/mpv.com",
       "dest": "resources/mpv/mpv.com",
       "required": false,
       "minBytes": 1025
     },
     {
-      "source": "hybrid-player/node_modules/ffmpeg-static/ffmpeg.exe",
+      "source": "ffmpeg/ffmpeg.exe",
+      "legacySource": "hybrid-player/node_modules/ffmpeg-static/ffmpeg.exe",
       "dest": "resources/ffmpeg/ffmpeg.exe",
       "required": true,
       "minBytes": 1025
     },
     {
-      "source": "hybrid-player/node_modules/ffmpeg-static/ffmpeg.exe.LICENSE",
+      "source": "ffmpeg/ffmpeg.exe.LICENSE",
+      "legacySource": "hybrid-player/node_modules/ffmpeg-static/ffmpeg.exe.LICENSE",
       "dest": "resources/ffmpeg/ffmpeg.exe.LICENSE",
       "required": false,
       "minBytes": 1
     },
     {
-      "source": "hybrid-player/node_modules/ffmpeg-static/ffmpeg.exe.README",
+      "source": "ffmpeg/ffmpeg.exe.README",
+      "legacySource": "hybrid-player/node_modules/ffmpeg-static/ffmpeg.exe.README",
       "dest": "resources/ffmpeg/ffmpeg.exe.README",
       "required": false,
       "minBytes": 1
     }
   ],
   "assets": [
-    "hybrid-player/assets/fonts/IBMPlexSans-Regular.ttf",
-    "hybrid-player/assets/fonts/IBMPlexSans-Medium.ttf",
-    "hybrid-player/assets/fonts/IBMPlexSans-SemiBold.ttf",
-    "hybrid-player/assets/fonts/Sora-Regular.ttf",
-    "hybrid-player/assets/fonts/Sora-SemiBold.ttf",
-    "hybrid-player/assets/fonts/Sora-Bold.ttf",
-    "hybrid-player/assets/icons/brand-lockup.svg",
-    "hybrid-player/assets/icons/brand-mark.svg",
-    "hybrid-player/assets/icons/icon-linux.png",
-    "hybrid-player/assets/icons/icon.ico",
-    "hybrid-player/assets/icons/icon.png",
-    "hybrid-player/assets/icons/icon.svg"
+    "assets/fonts/IBMPlexSans-Regular.ttf",
+    "assets/fonts/IBMPlexSans-Medium.ttf",
+    "assets/fonts/IBMPlexSans-SemiBold.ttf",
+    "assets/fonts/Sora-Regular.ttf",
+    "assets/fonts/Sora-SemiBold.ttf",
+    "assets/fonts/Sora-Bold.ttf",
+    "assets/icons/brand-lockup.svg",
+    "assets/icons/brand-mark.svg",
+    "assets/icons/icon-linux.png",
+    "assets/icons/icon.ico",
+    "assets/icons/icon.png",
+    "assets/icons/icon.svg"
   ],
   "fileAssociations": [
     { "ext": "mp4", "name": "MP4 Video", "mimeType": "video/mp4", "role": "Viewer", "progId": "HybridPlayer.mp4" },

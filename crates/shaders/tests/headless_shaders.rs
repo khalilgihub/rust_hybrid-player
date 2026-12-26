@@ -2135,3 +2135,305 @@ fn sdf_glass_erfc_shadow_tapers_cleanly_without_muddy_halo() {
         );
     });
 }
+
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) & 1) as u32;
+    let exp = ((bits >> 10) & 0x1F) as i32;
+    let frac = (bits & 0x03FF) as u32;
+    if exp == 0 {
+        if frac == 0 {
+            f32::from_bits(sign << 31)
+        } else {
+            let v = (frac as f32) * (2.0f32).powi(-24);
+            if sign == 1 {
+                -v
+            } else {
+                v
+            }
+        }
+    } else if exp == 31 {
+        if frac == 0 {
+            if sign == 1 {
+                f32::NEG_INFINITY
+            } else {
+                f32::INFINITY
+            }
+        } else {
+            f32::NAN
+        }
+    } else {
+        let f32_exp = (exp - 15 + 127) as u32;
+        f32::from_bits((sign << 31) | (f32_exp << 23) | (frac << 13))
+    }
+}
+
+#[test]
+fn scrgb_pq_video_decode_preserves_1000_nit_highlights_and_clears_video_cache() {
+    block_on(async {
+        let ctx = GpuContext::new_headless().await.expect("headless wgpu");
+        let w = 64u32;
+        let h = 64u32;
+
+        // Encode 1000-nit neutral white in ST.2084 PQ:
+        // L = 1000/10000 = 0.1 -> PQ(0.1) ≈ 0.751827 -> 192/255 ≈ 0.752941 (≈1014 nits -> ~12.67 scRGB).
+        let pq_1000_byte = 192u8;
+        let make_video_tex = |vw: u32, vh: u32| {
+            let tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("pq-video-test"),
+                size: wgpu::Extent3d {
+                    width: vw,
+                    height: vh,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let data = vec![pq_1000_byte; (vw * vh * 4) as usize];
+            ctx.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(vw * 4),
+                    rows_per_image: Some(vh),
+                },
+                wgpu::Extent3d {
+                    width: vw,
+                    height: vh,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let view = tex.create_view(&Default::default());
+            (tex, view)
+        };
+
+        let mut compositor = FrameCompositor::new(
+            &ctx.device,
+            &ctx.queue,
+            wgpu::TextureFormat::Rgba16Float,
+            w,
+            h,
+            EffectInstanceConfig::default(),
+        )
+        .expect("scRGB compositor");
+        compositor.set_output_color_space(OutputColorMode::ScRgbLinear, 203.0);
+
+        let target_tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("scrgb-target"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target_tex.create_view(&Default::default());
+
+        let read_center_f16 = |tex: &wgpu::Texture| -> [f32; 4] {
+            let bpp = 8u32;
+            let row_bytes = w * bpp;
+            let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let padded_row = row_bytes.div_ceil(align) * align;
+            let buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("scrgb-readback"),
+                size: (padded_row * h) as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut enc = ctx.device.create_command_encoder(&Default::default());
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buf,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded_row),
+                        rows_per_image: Some(h),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            ctx.queue.submit(Some(enc.finish()));
+            let slice = buf.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let mapped = slice.get_mapped_range().expect("get_mapped_range");
+            let off = ((h / 2) * padded_row + (w / 2) * bpp) as usize;
+            let out = [
+                f16_bits_to_f32(u16::from_le_bytes([mapped[off], mapped[off + 1]])),
+                f16_bits_to_f32(u16::from_le_bytes([mapped[off + 2], mapped[off + 3]])),
+                f16_bits_to_f32(u16::from_le_bytes([mapped[off + 4], mapped[off + 5]])),
+                f16_bits_to_f32(u16::from_le_bytes([mapped[off + 6], mapped[off + 7]])),
+            ];
+            drop(mapped);
+            buf.unmap();
+            out
+        };
+
+        // 1. Exact 1:1 path (`fs_scene_blit`)
+        let (_v1_tex, v1_view) = make_video_tex(w, h);
+        let mut enc1 = ctx.device.create_command_encoder(&Default::default());
+        compositor.compose(
+            &ctx.device,
+            &ctx.queue,
+            &mut enc1,
+            &target_view,
+            ClearContext::default(),
+            SceneSource::Video {
+                texture_view: &v1_view,
+                transform: VideoFrameTransform {
+                    video_width: w,
+                    video_height: h,
+                    fit_mode: VideoFitMode::Stretch,
+                    opacity: 1.0,
+                },
+            },
+            BlurRequests::none(),
+            &[],
+            &[],
+            0.0,
+        );
+        ctx.queue.submit(Some(enc1.finish()));
+        let px_1to1 = read_center_f16(&target_tex);
+        assert!(
+            px_1to1[0] > 11.0 && px_1to1[0] < 14.5,
+            "1:1 PQ->scRGB 1000-nit highlight should decode to ~12.5 linear scRGB, got {px_1to1:?}"
+        );
+
+        // 2. Scaled Mitchell path (`fs_mitchell_h` + `fs_mitchell_v`) — also allocates `inter_target`
+        let (_v2_tex, v2_view) = make_video_tex(w * 2, h * 2);
+        let mut enc2 = ctx.device.create_command_encoder(&Default::default());
+        compositor.compose(
+            &ctx.device,
+            &ctx.queue,
+            &mut enc2,
+            &target_view,
+            ClearContext::default(),
+            SceneSource::Video {
+                texture_view: &v2_view,
+                transform: VideoFrameTransform {
+                    video_width: w * 2,
+                    video_height: h * 2,
+                    fit_mode: VideoFitMode::Stretch,
+                    opacity: 1.0,
+                },
+            },
+            BlurRequests::none(),
+            &[],
+            &[],
+            0.0,
+        );
+        ctx.queue.submit(Some(enc2.finish()));
+        let px_scaled = read_center_f16(&target_tex);
+        assert!(
+            px_scaled[0] > 11.0 && px_scaled[0] < 14.5,
+            "Mitchell PQ->scRGB 1000-nit highlight should decode to ~12.5 linear scRGB, got {px_scaled:?}"
+        );
+        assert!(
+            compositor.has_scene_video_cache(),
+            "video bind groups and Mitchell inter_target should be cached after scaled video compose"
+        );
+
+        // 3. AUD-16: Returning to Welcome screen drops both video cache and Mitchell inter_target
+        let mut enc3 = ctx.device.create_command_encoder(&Default::default());
+        compositor.compose(
+            &ctx.device,
+            &ctx.queue,
+            &mut enc3,
+            &target_view,
+            ClearContext::default(),
+            SceneSource::Welcome(WelcomeBackgroundKind::None),
+            BlurRequests::none(),
+            &[],
+            &[],
+            0.0,
+        );
+        ctx.queue.submit(Some(enc3.finish()));
+        assert!(
+            !compositor.has_scene_video_cache(),
+            "returning to Welcome must clear both video_bg_cache and inter_target"
+        );
+    });
+}
+
+#[test]
+fn aud34_ui_quad_brightness_boost_renders_brighter_than_1_0() {
+    block_on(async {
+        let ctx = GpuContext::new_headless().await.expect("headless wgpu");
+        let (w, h) = (64, 64);
+        let (target_tex, target_view) = create_target(&ctx.device, w, h);
+
+        let mut compositor = FrameCompositor::new(
+            &ctx.device,
+            &ctx.queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            w,
+            h,
+            EffectInstanceConfig::default(),
+        )
+        .expect("FrameCompositor");
+
+        let mid_gray = [128u8, 128, 128, 255].repeat(4 * 4);
+        let tex_id =
+            compositor.upload_rgba8(&ctx.device, &ctx.queue, "aud34-midgray", 4, 4, &mid_gray);
+
+        let ui_quads = [
+            UiTexturedQuad::textured(10, [4.0, 4.0, 24.0, 56.0], tex_id)
+                .with_tint([1.0, 1.0, 1.0, 1.0]),
+            UiTexturedQuad::textured(10, [36.0, 4.0, 24.0, 56.0], tex_id)
+                .with_tint([1.15, 1.15, 1.15, 1.0]),
+        ];
+
+        let mut enc = ctx.device.create_command_encoder(&Default::default());
+        compositor.compose(
+            &ctx.device,
+            &ctx.queue,
+            &mut enc,
+            &target_view,
+            ClearContext::default(),
+            SceneSource::ClearOnly,
+            BlurRequests::none(),
+            &[],
+            &ui_quads,
+            0.0,
+        );
+        ctx.queue.submit(Some(enc.finish()));
+        let px = ctx
+            .readback_texture(&target_tex, w, h)
+            .expect("readback AUD-34");
+
+        let base = pixel_at(&px, w, 16, 32);
+        let boosted = pixel_at(&px, w, 48, 32);
+        assert!(
+            boosted[0] >= base[0] + 15 && boosted[1] >= base[1] + 15 && boosted[2] >= base[2] + 15,
+            "AUD-34 brightness 1.15x ({boosted:?}) must render visibly brighter than 1.0x ({base:?})"
+        );
+    });
+}

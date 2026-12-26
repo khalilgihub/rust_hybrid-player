@@ -300,10 +300,7 @@ fn bg_control_range_value(state: &UiState, id: &str, default_display: &str) -> f
 
 fn bg_control_checkbox_state(state: &UiState, id: &str) -> bool {
     match id {
-        "bgDitherMouse" => state.dither_cfg.enable_mouse_interaction,
-        "bgParticlesHover" => state.particles_cfg.move_particles_on_hover,
         "bgParticlesAlpha" => state.particles_cfg.alpha_particles,
-        "bgFaultyMouse" => state.faulty_cfg.mouse_react,
         "bgGridmotionAutoMove" => state.gridmotion_cfg.auto_move,
         _ => false,
     }
@@ -406,8 +403,8 @@ pub fn build_accessibility_tree(
                 b.push_slider(
                     &mut modal_children,
                     "Subtitle Font Size",
-                    12.0,
-                    96.0,
+                    crate::tokens::SUBTITLE_FONT_SIZE_MIN as f64,
+                    crate::tokens::SUBTITLE_FONT_SIZE_MAX as f64,
                     state.subtitle_font_size as f64,
                     &HitTarget::SubtitleFontSizeSlider,
                 );

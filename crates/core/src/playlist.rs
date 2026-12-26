@@ -376,19 +376,29 @@ impl PlaylistState {
         let item = self.items.remove(from_index);
         self.items.insert(to_index, item);
 
-        if self.current_index >= 0 {
-            let cur = self.current_index as usize;
-            let next_cur = if cur == from_index {
+        let remap_index = |idx: usize| -> usize {
+            if idx == from_index {
                 to_index
-            } else if from_index < cur && to_index >= cur {
-                cur - 1
-            } else if from_index > cur && to_index <= cur {
-                cur + 1
+            } else if from_index < idx && to_index >= idx {
+                idx - 1
+            } else if from_index > idx && to_index <= idx {
+                idx + 1
             } else {
-                cur
-            };
-            self.current_index = next_cur as isize;
+                idx
+            }
+        };
+
+        if self.current_index >= 0 {
+            self.current_index = remap_index(self.current_index as usize) as isize;
         }
+
+        self.shuffle_history = self
+            .shuffle_history
+            .iter()
+            .copied()
+            .filter(|&idx| idx < len)
+            .map(remap_index)
+            .collect();
 
         self.played_shuffle_indices.clear();
         if self.shuffle
@@ -405,6 +415,7 @@ impl PlaylistState {
         self.items.clear();
         self.current_index = -1;
         self.played_shuffle_indices.clear();
+        self.shuffle_history.clear();
     }
 }
 

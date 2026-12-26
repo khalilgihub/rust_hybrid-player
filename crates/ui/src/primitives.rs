@@ -74,6 +74,7 @@ pub struct BreakpointState {
     pub max_w_760: bool,
     pub max_w_720: bool,
     pub max_w_640: bool,
+    pub max_w_480: bool,
     pub max_h_620: bool,
 }
 
@@ -91,6 +92,7 @@ impl BreakpointState {
             max_w_760: viewport_w <= 760.0,
             max_w_720: viewport_w <= 720.0,
             max_w_640: viewport_w <= 640.0,
+            max_w_480: viewport_w <= 480.0,
             max_h_620: viewport_h <= 620.0,
         }
     }
@@ -172,11 +174,15 @@ impl BreakpointState {
     }
 
     pub fn show_prev_next(self) -> bool {
-        !(self.playlist_open && self.max_w_760)
+        !self.max_w_480 && !(self.playlist_open && self.max_w_760)
+    }
+
+    pub fn show_volume_slider(self) -> bool {
+        !self.max_w_480
     }
 
     pub fn show_volume_value(self) -> bool {
-        if self.max_w_1150_playlist || self.max_w_760 {
+        if self.max_w_1150_playlist || self.max_w_760 || self.max_w_480 {
             return false;
         }
         if self.playlist_open && self.max_w_640 {
@@ -186,7 +192,7 @@ impl BreakpointState {
     }
 
     pub fn show_time_display(self) -> bool {
-        !(self.playlist_open && self.max_w_640)
+        !self.max_w_480 && !(self.playlist_open && self.max_w_640)
     }
 
     /// Secondary toggles hidden at `<=860px` and whenever the playlist drawer is open.
@@ -196,19 +202,19 @@ impl BreakpointState {
     }
 
     pub fn show_eq_and_subs(self) -> bool {
-        !self.max_w_1150_playlist
+        !self.max_w_480 && !self.max_w_1150_playlist
     }
 
     pub fn show_speed_btn(self) -> bool {
-        !self.max_w_1150_playlist
+        !self.max_w_480 && !self.max_w_1150_playlist
     }
 
     pub fn show_audio_track(self) -> bool {
-        !self.max_w_1150_playlist && !self.max_w_760
+        !self.max_w_480 && !self.max_w_1150_playlist && !self.max_w_760
     }
 
     pub fn show_youtube_quality(self, is_youtube: bool) -> bool {
-        is_youtube && !self.max_w_760
+        is_youtube && !self.max_w_760 && !self.max_w_480
     }
 
     /// `#btnScreenshot` is permanently hidden (`display:none !important` in `index.html:559`).

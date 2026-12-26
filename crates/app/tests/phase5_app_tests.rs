@@ -3089,3 +3089,242 @@ fn audit_app_batch7_regression_suite() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn audit_app_regressions_aud02_through_aud42() {
+    use hybrid_app::cli::AppCliArgs;
+    use hybrid_app::media_bridge::{normalize_network_media_url, MediaBridge};
+    use hybrid_core::db::{load_database, save_database_atomic, Database};
+    use hybrid_core::network::{classify_network_url_fast, NetworkUrlClassification};
+    use hybrid_core::tracks::MediaTrack;
+    use hybrid_shaders::WelcomeBackgroundKind;
+    use hybrid_ui::primitives::HitTarget;
+    use hybrid_ui::state::{ModalId, ToastKind, TrackOption};
+    use std::fs;
+    use std::sync::Arc;
+    use tokio::runtime::Runtime;
+
+    let rt = Arc::new(Runtime::new().unwrap());
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("hybrid_audit_app_{nonce}"));
+    fs::create_dir_all(&dir).unwrap();
+
+    // AUD-02: normalize_network_media_url shares url::Url::parse fail-closed gate with classify_network_url_fast
+    for malicious in [
+        "http://[fe80::1%25eth0]/stream",
+        "http://[::1%25lo]:8080/secret",
+        "rtsp://user:pass@[fe80::1%25eth0]:554/cam",
+    ] {
+        assert_eq!(
+            normalize_network_media_url(malicious),
+            None,
+            "AUD-02 parser differential must reject {malicious}"
+        );
+    }
+    // Any URL accepted by normalize_network_media_url must never bypass classify_network_url_fast:
+    assert_eq!(
+        classify_network_url_fast("rtsp://user:p[a]ss@127.0.0.1:554/cam"),
+        NetworkUrlClassification::Private
+    );
+    assert_eq!(
+        classify_network_url_fast("http://[ff02::1]/live"),
+        NetworkUrlClassification::Private
+    );
+    assert!(normalize_network_media_url("http://[ff02::1]/live").is_some());
+    assert_eq!(
+        normalize_network_media_url("http://example.com\\@127.0.0.1/secret").as_deref(),
+        Some("http://example.com/@127.0.0.1/secret"),
+        "AUD-02 must pass canonicalized URL to mpv so backslash authority tricks cannot split parsers"
+    );
+
+    // AUD-03: DATABASE_LOCKED sets db_read_only, emits Error toast, and never wipes original DB on shutdown
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let lock_dir = dir.join("locked_db_case");
+        fs::create_dir_all(&lock_dir).unwrap();
+        let db_file = lock_dir.join("hybrid-player-db.json");
+        let mut orig_db = Database::default();
+        orig_db.preferences.accent_color = "#123456".to_string();
+        orig_db.add_history("C:/Movies/keep_me.mkv", Some("Keep Me"), 120.0);
+        save_database_atomic(&orig_db, &db_file).unwrap();
+
+        let exclusive_lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&db_file)
+            .expect("acquire exclusive lock");
+        let mut locked_bridge = MediaBridge::new(lock_dir.clone(), Arc::clone(&rt));
+        assert!(
+            locked_bridge.db_read_only,
+            "DATABASE_LOCKED must enable db_read_only guard"
+        );
+        assert!(
+            locked_bridge
+                .ui
+                .toasts
+                .iter()
+                .any(|t| t.kind == ToastKind::Error),
+            "DATABASE_LOCKED must emit an Error toast"
+        );
+        drop(exclusive_lock);
+
+        locked_bridge.save_db();
+        locked_bridge.shutdown_for_exit();
+        let reloaded = load_database(&db_file);
+        assert_eq!(
+            reloaded.db.preferences.accent_color, "#123456",
+            "locked DB must never be overwritten with defaults on shutdown"
+        );
+        assert_eq!(reloaded.db.history.len(), 1);
+    }
+
+    let mut bridge = MediaBridge::new(dir.clone(), Arc::clone(&rt));
+    assert!(!bridge.db_read_only);
+
+    // AUD-07: scroll_compact_modal scrolls ModalId::Speed on 640x360
+    bridge.ui.viewport_w = 640.0;
+    bridge.ui.viewport_h = 360.0;
+    bridge.ui.open_modal(ModalId::Speed);
+    bridge.scroll_compact_modal(60.0);
+    assert!(
+        bridge.ui.modal_scroll_y > 0.0,
+        "ModalId::Speed must scroll on 640x360, got {}",
+        bridge.ui.modal_scroll_y
+    );
+
+    // AUD-17: 30 rapid drag mutations schedule debounced save instead of synchronous disk writes
+    let db_path = dir.join("hybrid-player-db.json");
+    let _ = fs::remove_file(&db_path);
+    bridge.db_save_deadline = None;
+    for i in 0..30 {
+        bridge.set_subtitle_font_size(20 + (i % 40));
+    }
+    assert!(
+        bridge.db_save_deadline.is_some(),
+        "slider drag must schedule debounced db_save_deadline"
+    );
+    assert!(
+        !db_path.exists(),
+        "rapid slider drags must not synchronously write DB on every pointer move"
+    );
+    bridge.flush_pending_db_save();
+
+    // AUD-18: SubtitleFontSizeSlider ratio 0.0 -> 12, 1.0 -> 96
+    bridge.apply_hit_with_ratio(&HitTarget::SubtitleFontSizeSlider, Some(0.0), None);
+    assert_eq!(bridge.ui.subtitle_font_size, 12);
+    bridge.apply_hit_with_ratio(&HitTarget::SubtitleFontSizeSlider, Some(1.0), None);
+    assert_eq!(bridge.ui.subtitle_font_size, 96);
+
+    // AUD-20: reset_current_bg_effect preserves gridmotion_custom_pictures across DB reload
+    bridge.ui.welcome_background = WelcomeBackgroundKind::Gridmotion;
+    bridge.gridmotion_custom_pictures = vec!["C:/Pictures/custom_bg.png".to_string()];
+    bridge.ui.gridmotion_custom_pictures = bridge.gridmotion_custom_pictures.clone();
+    bridge.ui.gridmotion_cfg.speed = 3.5;
+    bridge.reset_current_bg_effect();
+    let reloaded_gm = load_database(&db_path).db;
+    let gm_json = reloaded_gm
+        .preferences
+        .bg_opts_gridmotion
+        .as_deref()
+        .expect("bg_opts_gridmotion persisted with customPictures");
+    assert!(
+        gm_json.contains("custom_bg.png"),
+        "reset_current_bg_effect must preserve gridmotion customPictures in DB: {gm_json}"
+    );
+
+    // AUD-23: import_youtube_cookies_from_path rejects >4 MiB files and writes valid cookies atomically
+    let huge_cookie = dir.join("huge_cookies.txt");
+    fs::write(&huge_cookie, vec![b'a'; 4 * 1024 * 1024 + 16]).unwrap();
+    let huge_err = bridge.import_youtube_cookies_from_path(&huge_cookie);
+    assert!(huge_err.is_err(), ">4 MiB cookie file must be rejected");
+    let ok_cookie = dir.join("valid_cookies.txt");
+    fs::write(
+        &ok_cookie,
+        "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tSID\ttestval\n",
+    )
+    .unwrap();
+    assert!(bridge.import_youtube_cookies_from_path(&ok_cookie).is_ok());
+
+    // AUD-37: cycle_audio_track updates ui.audio_tracks & single-audio subtitle fallback .selected synchronously
+    bridge.audio_tracks = vec![
+        MediaTrack {
+            id: 1,
+            lang: "ja".into(),
+            title: "Japanese".into(),
+            selected: true,
+            external: false,
+        },
+        MediaTrack {
+            id: 2,
+            lang: "en".into(),
+            title: "English".into(),
+            selected: false,
+            external: false,
+        },
+    ];
+    bridge.ui.audio_tracks = vec![
+        TrackOption {
+            id: 1,
+            label: "Japanese".into(),
+            lang: "ja".into(),
+            selected: true,
+            external: false,
+        },
+        TrackOption {
+            id: 2,
+            label: "English".into(),
+            lang: "en".into(),
+            selected: false,
+            external: false,
+        },
+    ];
+    bridge.current_aid = Some(1);
+    bridge.cycle_audio_track();
+    assert_eq!(bridge.current_aid, Some(2));
+    assert!(!bridge.ui.audio_tracks[0].selected);
+    assert!(bridge.ui.audio_tracks[1].selected);
+
+    // Single-audio subtitle toggle fallback updates ui.subtitle_tracks.selected synchronously
+    bridge.audio_tracks.truncate(1);
+    bridge.ui.audio_tracks.truncate(1);
+    bridge.subtitle_tracks = vec![MediaTrack {
+        id: 7,
+        lang: "en".into(),
+        title: "English".into(),
+        selected: true,
+        external: false,
+    }];
+    bridge.ui.subtitle_tracks = vec![TrackOption {
+        id: 7,
+        label: "English".into(),
+        lang: "en".into(),
+        selected: true,
+        external: false,
+    }];
+    bridge.current_sid = Some(7);
+    bridge.sub_visible = true;
+    bridge.cycle_audio_track();
+    assert!(!bridge.sub_visible);
+    assert!(!bridge.ui.subtitle_tracks[0].selected);
+
+    // AUD-38: Media-only helpers are defensive no-ops when current_file is None
+    bridge.current_file = None;
+    bridge.ui.ab_loop = hybrid_ui::state::AbLoopState::Off;
+    bridge.ui.skip_indicator.visible = false;
+    bridge.cycle_ab_loop();
+    bridge.seek_relative(5.0);
+    assert_eq!(bridge.ui.ab_loop, hybrid_ui::state::AbLoopState::Off);
+    assert!(!bridge.ui.skip_indicator.visible);
+
+    // AUD-42: CLI `--` passes leading-dash filenames as positional media paths
+    let parsed_dash = AppCliArgs::parse_from_iter(["--", "-weird.mp4"])
+        .expect("CLI must accept leading-dash filename after --");
+    assert_eq!(parsed_dash.media_inputs, vec!["-weird.mp4".to_string()]);
+
+    let _ = fs::remove_dir_all(&dir);
+}

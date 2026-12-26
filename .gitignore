@@ -6,6 +6,7 @@ inspect_win.js
 inspect_windows.ps1
 
 test-results/
+qa/notifications-gallery/
 
 # Native packaging outputs
 packaging/dist/

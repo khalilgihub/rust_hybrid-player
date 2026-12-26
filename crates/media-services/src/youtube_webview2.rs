@@ -325,8 +325,9 @@ unsafe extern "system" fn auth_window_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
-            finish_session_from_user_close();
-            let _ = DestroyWindow(hwnd);
+            if !finish_session_from_user_close() {
+                let _ = DestroyWindow(hwnd);
+            }
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -507,17 +508,17 @@ fn handle_block_check_result(session: &Rc<RefCell<SignInSession>>, blocked: bool
     s.auth.set_state(CompanionAuthState::Blocked);
 }
 
-fn finish_session_from_user_close() {
+fn finish_session_from_user_close() -> bool {
     let Some(session) = active_session() else {
-        return;
+        return false;
     };
     let outcome = {
         let s = match session.try_borrow() {
             Ok(s) => s,
-            Err(_) => return,
+            Err(_) => return false,
         };
         if s.finished {
-            return;
+            return false;
         }
         if s.new_login_token_seen && s.last_logged_in && !s.last_cookies.is_empty() {
             SignInOutcome::Complete(s.last_cookies.clone())
@@ -526,6 +527,7 @@ fn finish_session_from_user_close() {
         }
     };
     finish_session(&session, outcome);
+    true
 }
 
 fn finish_session(session: &Rc<RefCell<SignInSession>>, outcome: SignInOutcome) {

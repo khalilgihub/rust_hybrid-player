@@ -71,6 +71,7 @@ pub const ALL_PREFERENCE_KEYS: &[&str] = &[
     "bgOpts_particles",
     "bgOpts_faulty",
     "bgOpts_gridmotion",
+    "playlistWidthPx",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -615,23 +616,33 @@ pub fn sanitize_equalizer_bands(value: &Value) -> Option<Vec<f64>> {
 }
 
 pub fn sanitize_background_options(value: &Value, key: &str) -> Option<String> {
+    let max_len = if key == "bgOpts_gridmotion" {
+        5 * 1024 * 1024
+    } else {
+        8192
+    };
     match value {
         Value::String(raw) => {
-            let max_len = if key == "bgOpts_gridmotion" {
-                5 * 1024 * 1024
-            } else {
-                8192
-            };
-            if raw.encode_utf16().count() > max_len {
+            if raw.len() > max_len || raw.encode_utf16().count() > max_len {
                 return None;
             }
             let parsed: Value = serde_json::from_str(raw).ok()?;
             if !parsed.is_object() {
                 return None;
             }
-            serde_json::to_string(&parsed).ok()
+            let serialized = serde_json::to_string(&parsed).ok()?;
+            if serialized.len() > max_len {
+                return None;
+            }
+            Some(serialized)
         }
-        Value::Object(_) => serde_json::to_string(value).ok(),
+        Value::Object(_) => {
+            let serialized = serde_json::to_string(value).ok()?;
+            if serialized.len() > max_len || serialized.encode_utf16().count() > max_len {
+                return None;
+            }
+            Some(serialized)
+        }
         _ => None,
     }
 }

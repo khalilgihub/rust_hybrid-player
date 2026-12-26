@@ -17,6 +17,8 @@ pub enum SceneColorTransfer {
     Srgb,
     Linear,
     Pq,
+    /// Decodes BT.2020 PQ UNORM video frames directly into linear scRGB (`Rgba16Float`, 1.0 = 80 nits).
+    PqToScRgb,
 }
 
 impl SceneColorTransfer {
@@ -25,6 +27,7 @@ impl SceneColorTransfer {
             Self::Srgb => 1.0,
             Self::Linear => 2.0,
             Self::Pq => 3.0,
+            Self::PqToScRgb => 4.0,
         }
     }
 }
@@ -380,10 +383,15 @@ impl ScenePass {
         Ok(true)
     }
 
-    /// Drops cached video `TextureView`/`BindGroup` references so old shared D3D11/DX12
-    /// video textures are never pinned in VRAM after playback stops or resizes.
+    /// Drops cached video `TextureView`/`BindGroup` references and the Mitchell
+    /// intermediate `Rgba16Float` target so VRAM is released when playback stops.
     pub fn clear_video_cache(&mut self) {
         self.video_bg_cache.clear();
+        self.inter_target = None;
+    }
+
+    pub fn has_video_cache(&self) -> bool {
+        !self.video_bg_cache.is_empty() || self.inter_target.is_some()
     }
 
     /// Clears `SceneTex` to `#0c0d12` or `#000000` depending on `ClearContext`.
@@ -514,9 +522,15 @@ impl ScenePass {
             && origin_aligned;
 
         if is_exact_1to1 {
+            let transfer_mode = self.color_transfer.mode_f32();
             let uniform = SceneBlitUniforms {
                 uv_rect,
-                params: [transform.opacity.clamp(0.0, 1.0), 1.0, fitted_w, fitted_h],
+                params: [
+                    transform.opacity.clamp(0.0, 1.0),
+                    transfer_mode,
+                    fitted_w,
+                    fitted_h,
+                ],
             };
             queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniform));
             let bg_idx = if let Some(pos) = self

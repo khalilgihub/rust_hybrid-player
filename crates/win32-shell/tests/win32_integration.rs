@@ -24,14 +24,31 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{ClientToScreen, GetStockObject, NULL_BRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClassLongPtrW, GetClientRect,
-    GetWindowLongPtrW, GetWindowTextW, RegisterClassExW, SendMessageW, GCLP_HBRBACKGROUND,
-    GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON,
-    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, NCCALCSIZE_PARAMS, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
-    WM_EXITSIZEMOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT, WNDCLASSEXW,
-    WS_CAPTION, WS_OVERLAPPEDWINDOW, WVR_REDRAW,
+    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClassLongPtrW,
+    GetClientRect, GetWindowLongPtrW, GetWindowTextW, RegisterClassExW, SendMessageW,
+    GCLP_HBRBACKGROUND, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
+    HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, NCCALCSIZE_PARAMS,
+    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_NCPAINT, WNDCLASSEXW, WS_CAPTION, WS_OVERLAPPEDWINDOW, WVR_REDRAW,
 };
+
+static HWND_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_hwnd_test() -> std::sync::MutexGuard<'static, ()> {
+    HWND_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn destroy_test_hwnd(hwnd: HWND) {
+    unsafe {
+        // Preserve this test binary's foreground permission across sequential HWND
+        // teardowns so later tests (e.g. WS_EX_TOPMOST mini-player) are not demoted
+        // by Windows 11 foreground-lock rules after a previous test destroys its HWND.
+        let _ = AllowSetForegroundWindow(GetCurrentProcessId());
+        let _ = DestroyWindow(hwnd);
+    }
+}
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -286,6 +303,7 @@ fn lparam_unpack_and_dpi_scaling() {
 
 #[test]
 fn real_hwnd_dwm_styles_and_subclass_messages() {
+    let _hwnd_guard = lock_hwnd_test();
     let hwnd = create_test_hwnd("dwm_subclass");
     let subclass = WindowSubclass::install(hwnd, ThemeMode::Dark).expect("install subclass");
 
@@ -470,9 +488,7 @@ fn real_hwnd_dwm_styles_and_subclass_messages() {
         .contains(&ShellWindowEvent::FullscreenChanged(false)));
 
     drop(subclass);
-    unsafe {
-        let _ = DestroyWindow(hwnd);
-    }
+    destroy_test_hwnd(hwnd);
 }
 
 #[test]
@@ -575,11 +591,27 @@ fn os_integration_timer_aumid_cleanup_and_trash() {
     trash_file(&trash_target).expect("SHFileOperationW FO_DELETE FOF_ALLOWUNDO");
     assert!(!trash_target.exists());
 
+    // AUD-24: trash_file must reject all UNC path forms before touching the shell
+    for unc in [
+        r"\\server\share\x.png",
+        "//server/share/x.png",
+        r"\\?\UNC\server\share\x.png",
+    ] {
+        let err = trash_file(std::path::Path::new(unc)).expect_err("UNC path must be rejected");
+        match err {
+            hybrid_win32_shell::Win32ShellError::Io(io_err) => {
+                assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidInput);
+            }
+            other => panic!("expected InvalidInput Io error for {unc}, got {other:?}"),
+        }
+    }
+
     let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
 fn companion_auth_svgs_render_pulse_and_native_window() {
+    let _hwnd_guard = lock_hwnd_test();
     let assets = CompanionSvgAssets::parse().expect("parse all 3 companion auth SVGs");
     let mut state = CompanionAuthState::from_options(&CompanionAuthOptions::default());
 
@@ -619,6 +651,33 @@ fn companion_auth_svgs_render_pulse_and_native_window() {
     .expect("render finishing spinner frame");
     assert_ne!(frame_b.data(), frame_finishing.data());
 
+    // AUD-30: Finish & Import button (focused_button == 2) renders a visible focus ring
+    let mut unfocused = CompanionAuthState::from_options(&CompanionAuthOptions::default());
+    unfocused.focused_button = 0;
+    let frame_unfocused = render_companion_vector_layer(
+        &unfocused,
+        &assets,
+        COMPANION_WIDTH_DIP as u32,
+        COMPANION_HEIGHT_DIP as u32,
+        1.0,
+    )
+    .expect("render unfocused frame");
+    let mut focused_finish = CompanionAuthState::from_options(&CompanionAuthOptions::default());
+    focused_finish.focused_button = 2;
+    let frame_focused_finish = render_companion_vector_layer(
+        &focused_finish,
+        &assets,
+        COMPANION_WIDTH_DIP as u32,
+        COMPANION_HEIGHT_DIP as u32,
+        1.0,
+    )
+    .expect("render focused finish frame");
+    assert_ne!(
+        frame_unfocused.data(),
+        frame_focused_finish.data(),
+        "focused_button == 2 must visibly paint a focus ring on Finish & Import"
+    );
+
     // Real native Win32 Companion Auth window (pure Rust, zero WebView)
     let handle = CompanionAuthHandle::open(CompanionAuthOptions::default(), |_act| {})
         .expect("open native companion auth window");
@@ -654,6 +713,7 @@ fn companion_auth_svgs_render_pulse_and_native_window() {
 
 #[test]
 fn fullscreen_restore_and_toggle_maximize_exit_cleanly() {
+    let _hwnd_guard = lock_hwnd_test();
     let hwnd = create_test_hwnd("fs_restore");
     let subclass = WindowSubclass::install(hwnd, ThemeMode::Dark).expect("install subclass");
 
@@ -731,9 +791,7 @@ fn fullscreen_restore_and_toggle_maximize_exit_cleanly() {
         !subclass.is_fullscreen(),
         "external resize smaller than monitor while fullscreen must clear is_fullscreen"
     );
-    unsafe {
-        let _ = DestroyWindow(hwnd);
-    }
+    destroy_test_hwnd(hwnd);
 }
 
 fn assert_strictly_windowed_bounds(hwnd: windows::Win32::Foundation::HWND, context: &str) {
@@ -781,6 +839,7 @@ fn assert_strictly_windowed_bounds(hwnd: windows::Win32::Foundation::HWND, conte
 
 #[test]
 fn fullscreen_then_restore_and_subsequent_restores_stay_windowed() {
+    let _hwnd_guard = lock_hwnd_test();
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
@@ -875,13 +934,12 @@ fn fullscreen_then_restore_and_subsequent_restores_stay_windowed() {
     assert!(!subclass.is_maximized());
     assert_strictly_windowed_bounds(hwnd, "corrupted rcNormalPosition restore recovery");
 
-    unsafe {
-        let _ = DestroyWindow(hwnd);
-    }
+    destroy_test_hwnd(hwnd);
 }
 
 #[test]
 fn fullscreen_exit_repairs_placement_and_external_restore_recovers() {
+    let _hwnd_guard = lock_hwnd_test();
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
@@ -998,9 +1056,7 @@ fn fullscreen_exit_repairs_placement_and_external_restore_recovers() {
     }
     assert_strictly_windowed_bounds(hwnd, "stuck work-area -> WM_SYSCOMMAND(SC_RESTORE)");
 
-    unsafe {
-        let _ = DestroyWindow(hwnd);
-    }
+    destroy_test_hwnd(hwnd);
 }
 
 #[test]
@@ -1021,6 +1077,7 @@ fn companion_layout_cancel_button_stable_across_finishing_and_close_idempotent()
 
 #[test]
 fn modal_dialog_paint_guard_prevents_winit_paint_spin_and_timer_starvation() {
+    let _hwnd_guard = lock_hwnd_test();
     use std::sync::atomic::{AtomicUsize, Ordering};
     use windows::Win32::Foundation::LRESULT;
     use windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_INTERNALPAINT};
@@ -1162,6 +1219,7 @@ fn modal_dialog_paint_guard_prevents_winit_paint_spin_and_timer_starvation() {
 
 #[test]
 fn mini_player_roundtrip_fullscreen_exit_and_invalid_hwnd_rollback() {
+    let _hwnd_guard = lock_hwnd_test();
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TOPMOST};
 
     let hwnd = create_test_hwnd("mini_player_roundtrip");

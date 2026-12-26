@@ -1685,3 +1685,34 @@ fn audit_media_services_fixes_regression_suite() {
         || a.starts_with("--allow-run")
         || a.starts_with("--allow-ffi")));
 }
+
+#[test]
+fn atomic_write_cookie_file_creates_dir_and_cleans_staging_on_error() {
+    use hybrid_media_services::youtube_auth::atomic_write_cookie_file;
+
+    let tmp = TempDirGuard::new("hybrid-cookie-atomic");
+    let nested = tmp.path().join("nested").join("profile");
+    let written = atomic_write_cookie_file(&nested, "test", b"# Netscape HTTP Cookie File\n")
+        .expect("should create missing dir and write cookies.txt");
+    assert_eq!(written, nested.join("cookies.txt"));
+    assert_eq!(
+        fs::read_to_string(&written).unwrap(),
+        "# Netscape HTTP Cookie File\n"
+    );
+
+    // Replace failure: turn cookies.txt into a directory so fs::rename onto it fails;
+    // verify no `.tmp` staging file leaks behind.
+    let blocked_dir = tmp.path().join("blocked");
+    fs::create_dir_all(blocked_dir.join("cookies.txt")).unwrap();
+    let err = atomic_write_cookie_file(&blocked_dir, "fail", b"secret-token");
+    assert!(err.is_err(), "rename onto directory must fail");
+    let leftover_tmps: Vec<_> = fs::read_dir(&blocked_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "staging .tmp file leaked after failed atomic replace: {leftover_tmps:?}"
+    );
+}

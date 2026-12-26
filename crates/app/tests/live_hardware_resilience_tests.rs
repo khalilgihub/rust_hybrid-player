@@ -287,10 +287,15 @@ fn live_mixed_dpi_wm_dpichanged_updates_winit_scale_factor() {
 /// Findings #1 & #2: Live DX12/WGL interop `request_recreate()` (TDR recovery pipeline) +
 /// resize latency check while `retained_frame` is held (`in_use = true`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires local libmpv-2.dll and test-sample.mp4 (HYBRID_LIBMPV_PATH / HYBRID_TEST_SAMPLE or hybrid-player/)"]
 async fn live_dx_bridge_recreate_recovery_and_fast_resize() {
     let root = workspace_root();
-    let dll_path = root.join("hybrid-player").join("mpv").join("libmpv-2.dll");
-    let sample_path = root.join("hybrid-player").join("test-sample.mp4");
+    let dll_path = std::env::var_os("HYBRID_LIBMPV_PATH")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| root.join("hybrid-player").join("mpv").join("libmpv-2.dll"));
+    let sample_path = std::env::var_os("HYBRID_TEST_SAMPLE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| root.join("hybrid-player").join("test-sample.mp4"));
     assert!(dll_path.is_file(), "missing {}", dll_path.display());
     assert!(sample_path.is_file(), "missing {}", sample_path.display());
 

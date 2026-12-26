@@ -5418,3 +5418,488 @@ fn audit_ui_fixes_regression_suite() {
         .unwrap();
     assert!(backdrop.rect.y >= 36.0);
 }
+
+#[test]
+fn audit_ui_regressions_aud05_through_aud35() {
+    use hybrid_core::db::PlaylistItemEntry;
+    use hybrid_ui::fonts::FontRole;
+    use hybrid_ui::layout::settings_scroll_max;
+    use hybrid_ui::primitives::RectPx;
+    use hybrid_ui::state::{FocusedTextField, ToastItem, ToastKind};
+    use hybrid_ui::tokens::{
+        composite_over, rgba8, wcag_contrast_ratio, SUBTITLE_FONT_SIZE_MAX, SUBTITLE_FONT_SIZE_MIN,
+    };
+
+    let ui = HybridUi::new();
+
+    // AUD-05 & AUD-31: Light-mode Chameleon accents & accent_text_on_dim meet WCAG AA (>= 4.5:1)
+    let light = ThemeTokens::for_mode(ThemeMode::Light);
+    let light_panel_bg = rgba8(0xf8, 0xf9, 0xfc, 255);
+    for bg in [
+        WelcomeBackgroundKind::Dither,
+        WelcomeBackgroundKind::Faulty,
+        WelcomeBackgroundKind::Particles,
+        WelcomeBackgroundKind::Gridmotion,
+        WelcomeBackgroundKind::None,
+    ] {
+        let ch = ChameleonTokens::resolve(bg, &light, false, false);
+        let ratio = wcag_contrast_ratio(ch.accent, light_panel_bg);
+        assert!(
+            ratio >= 4.5,
+            "Light Chameleon accent for {bg:?} failed WCAG AA: {ratio:.2}:1"
+        );
+    }
+    for mode in [ThemeMode::Dark, ThemeMode::Oled, ThemeMode::Light] {
+        for hex in ["#e50914", "#22c55e", "#f59e0b", "#38bdf8"] {
+            let t = ThemeTokens::for_mode(mode).with_accent_hex(hex);
+            let eff_bg = composite_over(t.accent_dim, t.bg_secondary);
+            let ratio = wcag_contrast_ratio(t.accent_text_on_dim(), eff_bg);
+            assert!(
+                ratio >= 4.5,
+                "accent_text_on_dim failed WCAG AA for {mode:?}/{hex}: {ratio:.2}:1"
+            );
+        }
+    }
+
+    // AUD-05: Light BgSettings slider fill harmonizes with Light chameleon.accent
+    let mut bg_light = UiState {
+        theme: ThemeMode::Light,
+        welcome_background: WelcomeBackgroundKind::Faulty,
+        ..Default::default()
+    };
+    bg_light.open_modal(ModalId::BgSettings);
+    let bg_f = ui.build_frame(&bg_light);
+    let faulty_light =
+        ChameleonTokens::resolve(WelcomeBackgroundKind::Faulty, &light, false, false);
+    let fill = bg_f
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "bg-ctrl-fill-bgFaultyScale")
+        .expect("bg-ctrl-fill-bgFaultyScale present");
+    assert_eq!(fill.color, faulty_light.accent);
+
+    // AUD-08: Toasts stay within main_w when Playlist is open and stay clear of modal controls at 640x360
+    let mut toast_pl = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        welcome_active: false,
+        toasts: vec![ToastItem {
+            id: 1,
+            kind: ToastKind::Info,
+            message: "Saved playlist state".to_string(),
+            version_tag: None,
+            downloading: false,
+            remaining_secs: 3.0,
+            enter_t: 1.0,
+            closing: false,
+            exit_t: 0.0,
+            actions: Vec::new(),
+        }],
+        ..Default::default()
+    };
+    toast_pl.playlist.open = true;
+    let tpl_f = ui.build_frame(&toast_pl);
+    let pl_w = toast_pl.playlist.width_px;
+    let main_w = 1280.0 - pl_w;
+    let toast_panel = tpl_f
+        .glass_panels
+        .iter()
+        .find(|g| g.id == "toast-1")
+        .expect("toast-1 present");
+    assert!(
+        toast_panel.glass.x + toast_panel.glass.width <= main_w + 0.5,
+        "Toast must not cross Playlist seam main_w={main_w}: x={}, w={}",
+        toast_panel.glass.x,
+        toast_panel.glass.width
+    );
+
+    // AUD-08: Toast never overlaps the modal panel or titlebar window buttons at 640x360 or 1280x720
+    let overlaps = |a: RectPx, b: RectPx| {
+        a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
+    };
+    for (vw, vh, modal) in [
+        (640.0, 360.0, ModalId::Speed),
+        (640.0, 360.0, ModalId::Settings),
+        (1280.0, 720.0, ModalId::Speed),
+        (1280.0, 720.0, ModalId::Settings),
+        (1280.0, 720.0, ModalId::BgSettings),
+    ] {
+        let mut toast_modal = UiState {
+            viewport_w: vw,
+            viewport_h: vh,
+            welcome_active: false,
+            toasts: vec![ToastItem {
+                id: 2,
+                kind: ToastKind::Info,
+                message: "Playback speed updated".to_string(),
+                version_tag: None,
+                downloading: false,
+                remaining_secs: 3.0,
+                enter_t: 1.0,
+                closing: false,
+                exit_t: 0.0,
+                actions: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        toast_modal.open_modal(modal);
+        let tm_f = ui.build_frame(&toast_modal);
+        let tm_toast = tm_f
+            .glass_panels
+            .iter()
+            .find(|g| g.id == "toast-2")
+            .expect("toast-2 present");
+        let tr = RectPx::new(
+            tm_toast.glass.x,
+            tm_toast.glass.y,
+            tm_toast.glass.width,
+            tm_toast.glass.height,
+        );
+        let mp = tm_f
+            .glass_panels
+            .iter()
+            .find(|g| g.id == format!("modal-{modal:?}"))
+            .expect("modal panel present");
+        let mr = RectPx::new(mp.glass.x, mp.glass.y, mp.glass.width, mp.glass.height);
+        assert!(
+            !overlaps(tr, mr),
+            "Toast {:?} must not overlap {modal:?} panel {:?} at {vw}x{vh}",
+            tr,
+            mr
+        );
+        for hit in &tm_f.hit_regions {
+            if matches!(
+                hit.target,
+                HitTarget::TitlebarMinimize
+                    | HitTarget::TitlebarMaximize
+                    | HitTarget::TitlebarClose
+            ) {
+                assert!(
+                    !overlaps(tr, hit.rect),
+                    "Toast {:?} must not overlap titlebar button {:?} {:?}",
+                    tr,
+                    hit.target,
+                    hit.rect
+                );
+            }
+        }
+    }
+
+    // AUD-09: All modals stay strictly below 36px titlebar on short viewports, Dark/OLED backdrop
+    // dims seamlessly from y=0 (preserving golden parity), Light Welcome starts at y=36, and all
+    // themes keep TitlebarMinimize/Maximize/Close clickable.
+    for (vw, vh) in [(640.0, 360.0), (1280.0, 420.0)] {
+        for modal in [
+            ModalId::Equalizer,
+            ModalId::Speed,
+            ModalId::Subtitles,
+            ModalId::Audio,
+            ModalId::Settings,
+            ModalId::NetworkStream,
+            ModalId::NetworkConfirmation,
+            ModalId::BgSettings,
+        ] {
+            for mode in [ThemeMode::Dark, ThemeMode::Oled, ThemeMode::Light] {
+                let mut ms = UiState {
+                    viewport_w: vw,
+                    viewport_h: vh,
+                    theme: mode,
+                    ..Default::default()
+                };
+                ms.open_modal(modal);
+                let mf = ui.build_frame(&ms);
+                let panel = mf
+                    .glass_panels
+                    .iter()
+                    .find(|g| g.id == format!("modal-{modal:?}"))
+                    .expect("modal panel present");
+                assert!(
+                    panel.glass.y >= 36.0,
+                    "{modal:?} ({mode:?} {vw}x{vh}) must not overlap titlebar: y={}",
+                    panel.glass.y
+                );
+                let backdrop = mf
+                    .solid_rects
+                    .iter()
+                    .find(|r| r.id == "modal-backdrop")
+                    .expect("modal-backdrop present");
+                if mode == ThemeMode::Light {
+                    assert!(backdrop.rect.y >= 36.0);
+                } else {
+                    assert_eq!(backdrop.rect.y, 0.0);
+                }
+                let close_hit = ui.hit_test(&mf, vw - 10.0, 12.0).unwrap();
+                assert_eq!(
+                    close_hit.target,
+                    HitTarget::TitlebarClose,
+                    "TitlebarClose must remain clickable with {modal:?} open in {mode:?}"
+                );
+            }
+        }
+    }
+
+    // AUD-10: NetworkStream & NetworkConfirmation fit action buttons cleanly inside panel_rect at 320x240
+    for (modal, primary_target, cancel_target) in [
+        (
+            ModalId::NetworkStream,
+            HitTarget::NetworkStreamOpen,
+            HitTarget::ModalClose,
+        ),
+        (
+            ModalId::NetworkConfirmation,
+            HitTarget::NetworkConfirmOpen,
+            HitTarget::NetworkConfirmCancel,
+        ),
+    ] {
+        let mut ns = UiState {
+            viewport_w: 320.0,
+            viewport_h: 240.0,
+            ..Default::default()
+        };
+        ns.open_modal(modal);
+        let nf = ui.build_frame(&ns);
+        let panel = nf
+            .glass_panels
+            .iter()
+            .find(|g| g.id == format!("modal-{modal:?}"))
+            .unwrap();
+        let p_bot = panel.glass.y + panel.glass.height;
+        for target in [primary_target, cancel_target] {
+            let hit = nf
+                .hit_regions
+                .iter()
+                .rev()
+                .find(|h| h.target == target)
+                .unwrap_or_else(|| panic!("{target:?} missing in {modal:?} at 320x240"));
+            assert!(
+                hit.rect.y >= panel.glass.y && hit.rect.y + hit.rect.height <= p_bot + 0.5,
+                "{target:?} {:?} clipped outside {modal:?} panel bottom {p_bot}",
+                hit.rect
+            );
+        }
+    }
+
+    // AUD-11: Playback controls bar fits cleanly within 320px at 320x240
+    let pb_tiny = UiState {
+        viewport_w: 320.0,
+        viewport_h: 240.0,
+        welcome_active: false,
+        playing: true,
+        duration_secs: 600.0,
+        current_secs: 120.0,
+        ..Default::default()
+    };
+    let pb_f = ui.build_frame(&pb_tiny);
+    for req in [
+        HitTarget::PlayPause,
+        HitTarget::MuteToggle,
+        HitTarget::SettingsButton,
+        HitTarget::FullscreenToggle,
+    ] {
+        let hit = pb_f
+            .hit_regions
+            .iter()
+            .find(|h| h.target == req)
+            .unwrap_or_else(|| panic!("{req:?} must remain mounted at 320x240"));
+        assert!(
+            hit.rect.x >= 0.0 && hit.rect.x + hit.rect.width <= 320.5,
+            "{req:?} overflows 320px viewport: {:?}",
+            hit.rect
+        );
+    }
+
+    // AUD-12: Settings outer scrollbar rendered & scroll max matches youtube_extras_enabled delta (35px)
+    let mut set_no_ext = UiState {
+        viewport_w: 1280.0,
+        viewport_h: 720.0,
+        youtube_extras_enabled: false,
+        ..Default::default()
+    };
+    set_no_ext.open_modal(ModalId::Settings);
+    let mut set_ext = set_no_ext.clone();
+    set_ext.youtube_extras_enabled = true;
+    let delta = settings_scroll_max(&set_ext) - settings_scroll_max(&set_no_ext);
+    assert!(
+        (delta - 35.0).abs() < 0.5,
+        "Expected 35px delta for youtube_extras_enabled, got {delta}"
+    );
+    let set_f = ui.build_frame(&set_no_ext);
+    assert!(
+        set_f
+            .solid_rects
+            .iter()
+            .any(|r| r.id == "settings-scroll-thumb"),
+        "Settings modal must render an outer vertical scrollbar thumb when scrollable"
+    );
+
+    // AUD-13: Light-mode titlebar Minimize hover uses dark ink (not invisible white-on-white)
+    let min_hov = UiState {
+        theme: ThemeMode::Light,
+        welcome_active: true,
+        hovered_target: Some(HitTarget::TitlebarMinimize),
+        ..Default::default()
+    };
+    let mh_f = ui.build_frame(&min_hov);
+    let hov_rect = mh_f
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "btnMinimize-hover")
+        .expect("btnMinimize-hover present");
+    assert!(
+        hov_rect.color[0] < 0.2 && hov_rect.color[3] > 0.04,
+        "Light titlebar hover must be visible dark tint, got {:?}",
+        hov_rect.color
+    );
+
+    // AUD-18: SubtitleFontSizeSlider spans 12..=96 (not 12..=64)
+    let mut sub_96 = UiState {
+        subtitle_font_size: SUBTITLE_FONT_SIZE_MAX,
+        ..Default::default()
+    };
+    sub_96.open_modal(ModalId::Subtitles);
+    let mut sub_64 = UiState {
+        subtitle_font_size: 64,
+        ..Default::default()
+    };
+    sub_64.open_modal(ModalId::Subtitles);
+    let f96 = ui.build_frame(&sub_96);
+    let f64 = ui.build_frame(&sub_64);
+    let thumb96 = f96
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "sub-fs-thumb")
+        .unwrap();
+    let thumb64 = f64
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "sub-fs-thumb")
+        .unwrap();
+    assert!(
+        thumb96.rect.x > thumb64.rect.x + 10.0,
+        "Font size 96 thumb ({}) must sit further right than 64 ({}) when range is {}..={}",
+        thumb96.rect.x,
+        thumb64.rect.x,
+        SUBTITLE_FONT_SIZE_MIN,
+        SUBTITLE_FONT_SIZE_MAX
+    );
+
+    // AUD-25: IME preedit renders inline composition & underline, clears on focus loss
+    let mut ime_s = UiState::default();
+    ime_s.open_modal(ModalId::NetworkStream);
+    ime_s.network_stream_url = "ab".to_string();
+    ime_s.text_field_focus(Some(FocusedTextField::NetworkStreamUrl));
+    ime_s.set_ime_preedit("日本".to_string(), None);
+    let ime_f = ui.build_frame(&ime_s);
+    let inp_txt = ime_f
+        .text_runs
+        .iter()
+        .find(|t| t.id == "network-stream-input-text")
+        .unwrap();
+    assert!(
+        inp_txt.text.contains("日本"),
+        "Preedit must render inline: {}",
+        inp_txt.text
+    );
+    assert!(ime_f
+        .solid_rects
+        .iter()
+        .any(|r| r.id == "network-stream-input-ime-preedit-underline"));
+    ime_s.text_field_focus(None);
+    assert!(ime_s.ime_preedit.is_none());
+
+    // AUD-26: ElasticVolumeSpring::step_dt is refresh-rate independent (10x 60Hz == 20x 120Hz)
+    let mut sp60 = ElasticVolumeSpring::default();
+    let mut sp120 = ElasticVolumeSpring::default();
+    sp60.handle_drag(260.0, 100.0, 180.0, false);
+    sp120.handle_drag(260.0, 100.0, 180.0, false);
+    sp60.release();
+    sp120.release();
+    for _ in 0..10 {
+        sp60.step_dt(1.0 / 60.0);
+    }
+    for _ in 0..20 {
+        sp120.step_dt(1.0 / 120.0);
+    }
+    assert!(
+        (sp60.overflow - sp120.overflow).abs() < 1e-3,
+        "60Hz ({}) vs 120Hz ({}) spring overflow diverged",
+        sp60.overflow,
+        sp120.overflow
+    );
+
+    // AUD-32: Center network loading spinner draws dark translucent backing plate
+    let net_load = UiState {
+        welcome_active: false,
+        network_loading_visible: true,
+        ..Default::default()
+    };
+    let nl_f = ui.build_frame(&net_load);
+    let ring = nl_f
+        .solid_rects
+        .iter()
+        .find(|r| r.id == "network-loading-spinner")
+        .expect("network-loading-spinner present");
+    assert!(
+        ring.color[3] >= 0.4,
+        "Network spinner needs translucent dark backing scrim, got {:?}",
+        ring.color
+    );
+
+    // AUD-33: Playback timer uses FontRole::Mono and keeps invariant width across 0:01 vs 0:08
+    let t1 = UiState {
+        welcome_active: false,
+        current_secs: 1.0,
+        duration_secs: 15.0,
+        ..Default::default()
+    };
+    let t8 = UiState {
+        current_secs: 8.0,
+        ..t1.clone()
+    };
+    let f1 = ui.build_frame(&t1);
+    let f8 = ui.build_frame(&t8);
+    let td1 = f1
+        .text_runs
+        .iter()
+        .find(|t| t.id == "time-display")
+        .unwrap();
+    let sep1 = f1
+        .text_runs
+        .iter()
+        .find(|t| t.id == "time-separator")
+        .unwrap();
+    let sep8 = f8
+        .text_runs
+        .iter()
+        .find(|t| t.id == "time-separator")
+        .unwrap();
+    assert_eq!(td1.font_role, FontRole::Mono);
+    assert!(
+        (sep1.rect.x - sep8.rect.x).abs() < 0.01,
+        "Timer separator jittered between 0:01 ({}) and 0:08 ({})",
+        sep1.rect.x,
+        sep8.rect.x
+    );
+
+    // AUD-35: step_row_animations & has_row_animations return false once dragged rows settle
+    let mut pl = PlaylistUiState::default();
+    for i in 0..4 {
+        pl.items.push(PlaylistItemEntry {
+            name: format!("Track {i}"),
+            path: format!("C:/t{i}.mp4"),
+        });
+    }
+    pl.drag_orig_idx = Some(1);
+    pl.drag_target_vis_pos = Some(2);
+    for _ in 0..120 {
+        pl.step_row_animations(1.0 / 60.0);
+    }
+    assert!(
+        !pl.step_row_animations(1.0 / 60.0),
+        "step_row_animations must stop spinning once drag offsets settle"
+    );
+    assert!(
+        !pl.has_row_animations(),
+        "has_row_animations must return false once drag offsets settle"
+    );
+}

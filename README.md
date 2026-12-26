@@ -53,17 +53,22 @@ A native Windows desktop media player built in **Rust**, **wgpu (DirectX 12)**, 
 
 ## Build & Run
 
+> **Note on runtime binaries:** `hybrid-app.exe` resolves `libmpv-2.dll`, `mpv.exe`, `yt-dlp.exe`, and `ffmpeg.exe` from a sibling `resources/` directory (or from a dev `hybrid-player/mpv/` checkout / `HYBRID_VENDOR_DIR`). For a self-contained runnable folder, stage first with `packaging/stage-and-verify.ps1 -Stage` and launch `packaging\staging\win-unpacked\Hybrid Player.exe`.
+
 ```powershell
 # Build release binary
 cargo build --release -p hybrid-app
 
-# Run (opens welcome screen)
-.\target\release\hybrid-app.exe
+# Stage binary + resources/ into packaging/staging/win-unpacked
+powershell -NoProfile -ExecutionPolicy Bypass -File packaging/stage-and-verify.ps1 -Stage
 
-# Run with a media file
-.\target\release\hybrid-app.exe "C:\path\to\video.mkv"
+# Run the staged app (opens welcome screen)
+.\packaging\staging\win-unpacked\"Hybrid Player.exe"
 
-# Print CLI options / version
+# Run with a media file (use `--` before filenames that may start with `-`)
+.\packaging\staging\win-unpacked\"Hybrid Player.exe" -- "C:\path\to\video.mkv"
+
+# Print CLI options / version directly from the target binary
 .\target\release\hybrid-app.exe --help
 .\target\release\hybrid-app.exe --version
 ```

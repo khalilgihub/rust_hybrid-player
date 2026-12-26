@@ -740,3 +740,21 @@ pub(crate) fn locate_asset_icon(file_name: &str) -> Option<PathBuf> {
     .into_iter()
     .find(|candidate| candidate.exists())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::AppCliArgs;
+
+    #[test]
+    fn aud42_double_dash_allows_leading_hyphen_media_filenames() {
+        let parsed = AppCliArgs::parse_from_iter(["--", "-weird.mp4"])
+            .expect("-- separator must accept leading-hyphen media filename");
+        assert_eq!(parsed.media_inputs, vec!["-weird.mp4".to_string()]);
+
+        let rejected = AppCliArgs::parse_from_iter(["-weird.mp4"]);
+        assert!(
+            rejected.is_err(),
+            "leading-hyphen argument without -- must still be rejected as an unknown flag"
+        );
+    }
+}

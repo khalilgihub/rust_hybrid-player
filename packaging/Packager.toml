@@ -19,9 +19,9 @@ category = "Video"
 before-packaging-command = "cargo build --release -p hybrid-app && powershell -ExecutionPolicy Bypass -File packaging/stage-and-verify.ps1 -Stage"
 
 icons = [
-  "../hybrid-player/assets/icons/icon.ico",
-  "../hybrid-player/assets/icons/icon.png",
-  "../hybrid-player/assets/icons/icon-linux.png",
+  "../assets/icons/icon.ico",
+  "../assets/icons/icon.png",
+  "../assets/icons/icon-linux.png",
 ]
 
 [[binaries]]
@@ -32,16 +32,16 @@ main = true
 # so `installer.nsh` (`$INSTDIR\resources\assets\icons\...`) and
 # `hybrid_core::binary_resolver::BinarySearchPaths` (`<exe_dir>\resources\...`) resolve identically.
 resources = [
-  { src = "../hybrid-player/mpv/libmpv-2.dll", target = "resources/mpv/libmpv-2.dll" },
-  { src = "../hybrid-player/mpv/d3dcompiler_43.dll", target = "resources/mpv/d3dcompiler_43.dll" },
-  { src = "../hybrid-player/mpv/yt-dlp.exe", target = "resources/mpv/yt-dlp.exe" },
-  { src = "../hybrid-player/mpv/mpv.exe", target = "resources/mpv/mpv.exe" },
-  { src = "../hybrid-player/mpv/mpv.com", target = "resources/mpv/mpv.com" },
-  { src = "../hybrid-player/node_modules/ffmpeg-static/ffmpeg.exe", target = "resources/ffmpeg/ffmpeg.exe" },
-  { src = "../hybrid-player/node_modules/ffmpeg-static/ffmpeg.exe.LICENSE", target = "resources/ffmpeg/ffmpeg.exe.LICENSE" },
-  { src = "../hybrid-player/node_modules/ffmpeg-static/ffmpeg.exe.README", target = "resources/ffmpeg/ffmpeg.exe.README" },
-  { src = "../hybrid-player/assets/fonts", target = "resources/assets/fonts" },
-  { src = "../hybrid-player/assets/icons", target = "resources/assets/icons" },
+  { src = "staging/win-unpacked/resources/mpv/libmpv-2.dll", target = "resources/mpv/libmpv-2.dll" },
+  { src = "staging/win-unpacked/resources/mpv/d3dcompiler_43.dll", target = "resources/mpv/d3dcompiler_43.dll" },
+  { src = "staging/win-unpacked/resources/mpv/yt-dlp.exe", target = "resources/mpv/yt-dlp.exe" },
+  { src = "staging/win-unpacked/resources/mpv/mpv.exe", target = "resources/mpv/mpv.exe" },
+  { src = "staging/win-unpacked/resources/mpv/mpv.com", target = "resources/mpv/mpv.com" },
+  { src = "staging/win-unpacked/resources/ffmpeg/ffmpeg.exe", target = "resources/ffmpeg/ffmpeg.exe" },
+  { src = "staging/win-unpacked/resources/ffmpeg/ffmpeg.exe.LICENSE", target = "resources/ffmpeg/ffmpeg.exe.LICENSE" },
+  { src = "staging/win-unpacked/resources/ffmpeg/ffmpeg.exe.README", target = "resources/ffmpeg/ffmpeg.exe.README" },
+  { src = "../assets/fonts", target = "resources/assets/fonts" },
+  { src = "../assets/icons", target = "resources/assets/icons" },
 ]
 
 # All 10 media file associations matching `hybrid-player/electron-builder.json`.
@@ -118,11 +118,11 @@ role = "viewer"
 [nsis]
 install-mode = "both"
 display-language-selector = false
-installer-icon = "../hybrid-player/assets/icons/icon.ico"
+installer-icon = "../assets/icons/icon.ico"
 installer-hooks = "./nsis/installer.nsh"
 
 [wix]
 language = "en-US"
-banner-path = "../hybrid-player/assets/icons/icon.png"
-dialog-image-path = "../hybrid-player/assets/icons/icon.png"
+banner-path = "../assets/icons/icon.png"
+dialog-image-path = "../assets/icons/icon.png"
 enable-elevated-update-task = false

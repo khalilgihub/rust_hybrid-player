@@ -3,6 +3,10 @@
 
 use hybrid_shaders::{ChameleonSkin, ThemeMode, WelcomeBackgroundKind};
 
+/// Shared subtitle font size bounds (`12..=96` px) used across layout, AccessKit, mouse drag, and keyboard stepping.
+pub const SUBTITLE_FONT_SIZE_MIN: u32 = 12;
+pub const SUBTITLE_FONT_SIZE_MAX: u32 = 96;
+
 /// All CSS stacking layers across `hybrid-player/src/renderer/styles/*.css` (`-100..=10060`).
 pub struct ZIndex;
 
@@ -421,51 +425,39 @@ impl ThemeTokens {
         }
     }
 
-    /// Toast surface colors (`animations.css:187-211`).
-    pub fn toast_colors(
-        &self,
-    ) -> (
-        /*bg*/ [f32; 4],
-        /*border*/ [f32; 4],
-        /*fg*/ [f32; 4],
-    ) {
-        match self.mode {
-            ThemeMode::Light => (
-                rgba(255, 255, 255, 0.98),
-                rgba(20, 24, 36, 0.12),
-                rgba8(0x1a, 0x1a, 0x2e, 255),
-            ),
-            ThemeMode::Dark | ThemeMode::Oled => {
-                (self.bg_glass_heavy, self.border_color, self.text_primary)
+    /// High-contrast accent foreground safe for small text rendered over `self.accent_dim`
+    /// (WCAG AA >= 4.5:1 across Dark, OLED, and Light themes, including custom accent colors).
+    pub fn accent_text_on_dim(&self) -> [f32; 4] {
+        let eff_bg = composite_over(self.accent_dim, self.bg_secondary);
+        let preferred = if self.accent_rgb == [0xe5, 0x09, 0x14] {
+            match self.mode {
+                ThemeMode::Light => rgba8(0xb5, 0x06, 0x0f, 255),
+                ThemeMode::Dark | ThemeMode::Oled => rgba8(0xff, 0x5a, 0x62, 255),
+            }
+        } else {
+            self.accent
+        };
+        if wcag_contrast_ratio(preferred, eff_bg) >= 4.6 {
+            return preferred;
+        }
+        let target = if self.mode == ThemeMode::Light {
+            [0.0, 0.0, 0.0, 1.0]
+        } else {
+            [1.0, 1.0, 1.0, 1.0]
+        };
+        for step in 1..=20 {
+            let t = step as f32 / 20.0;
+            let cand = [
+                preferred[0] + (target[0] - preferred[0]) * t,
+                preferred[1] + (target[1] - preferred[1]) * t,
+                preferred[2] + (target[2] - preferred[2]) * t,
+                1.0,
+            ];
+            if wcag_contrast_ratio(cand, eff_bg) >= 4.6 {
+                return cand;
             }
         }
-    }
-
-    /// `yt-dlp` capsule toast colors (`animations.css:217-424`).
-    pub fn update_pill_colors(
-        &self,
-    ) -> (
-        /*bg*/ [f32; 4],
-        /*border*/ [f32; 4],
-        /*fg*/ [f32; 4],
-    ) {
-        match self.mode {
-            ThemeMode::Light => (
-                rgba(255, 255, 255, 0.94),
-                rgba(15, 23, 42, 0.10),
-                rgba8(0x0f, 0x17, 0x2a, 255),
-            ),
-            ThemeMode::Oled => (
-                [0.0, 0.0, 0.0, 1.0],
-                rgba(255, 255, 255, 0.16),
-                rgba(255, 255, 255, 0.92),
-            ),
-            ThemeMode::Dark => (
-                rgba(15, 23, 42, 0.90),
-                rgba(255, 255, 255, 0.16),
-                rgba(255, 255, 255, 0.92),
-            ),
-        }
+        target
     }
 
     /// Light/dark `.bg-settings-panel` & `.bg-accordion-popover` override (`settings.css:2282-2293`).
@@ -542,7 +534,7 @@ impl ChameleonTokens {
             (WelcomeBackgroundKind::Gridmotion, false, false) => (Some(default_glass), 1.0),
         };
 
-        let (accent, mut fg_dim, uses_monospace_body, mut has_sweep_overlay) = match skin {
+        let (mut accent, mut fg_dim, uses_monospace_body, mut has_sweep_overlay) = match skin {
             ChameleonSkin::Dither => (
                 rgba8(0xb8, 0xc4, 0xff, 255),
                 rgba(232, 238, 255, 0.6),
@@ -570,8 +562,15 @@ impl ChameleonTokens {
             ChameleonSkin::None => (theme.accent, theme.text_secondary, false, false),
         };
         if theme.mode == ThemeMode::Light {
-            // `[data-theme="light"] .bg-settings-panel` (`settings.css:2285-2289`) forces dark
-            // readable secondary ink (`#4a4f62`) across all chameleon skins.
+            // Light-mode Chameleon panels sit on `#f8f9fc`; swap dark-mode pastel accents
+            // for WCAG AA (>= 4.5:1) inks and readable secondary text (`#4a4f62`).
+            accent = match skin {
+                ChameleonSkin::Dither => rgba8(0x3b, 0x4c, 0xc0, 255),
+                ChameleonSkin::Faulty => rgba8(0x15, 0x7a, 0x3d, 255),
+                ChameleonSkin::Particles => rgba8(0x00, 0x66, 0xb8, 255),
+                ChameleonSkin::Gridmotion => rgba8(0x00, 0x7a, 0x6e, 255),
+                ChameleonSkin::None => theme.accent_text_on_dim(),
+            };
             fg_dim = rgba8(0x4a, 0x4f, 0x62, 255);
             has_sweep_overlay = false;
         }
@@ -617,6 +616,44 @@ pub const fn rgba8(r: u8, g: u8, b: u8, a: u8) -> [f32; 4] {
         b as f32 / 255.0,
         a as f32 / 255.0,
     ]
+}
+
+/// Alpha-composites straight `fg` over opaque `bg`.
+pub fn composite_over(fg: [f32; 4], bg: [f32; 4]) -> [f32; 4] {
+    let a = fg[3].clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    [
+        fg[0] * a + bg[0] * inv,
+        fg[1] * a + bg[1] * inv,
+        fg[2] * a + bg[2] * inv,
+        1.0,
+    ]
+}
+
+/// WCAG 2.1 relative luminance for an sRGB `[r, g, b, a]` color.
+pub fn relative_luminance(rgb: [f32; 4]) -> f32 {
+    fn chan(c: f32) -> f32 {
+        let c = c.clamp(0.0, 1.0);
+        if c <= 0.03928 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * chan(rgb[0]) + 0.7152 * chan(rgb[1]) + 0.0722 * chan(rgb[2])
+}
+
+/// WCAG 2.1 contrast ratio (`1.0..=21.0`) between two sRGB colors.
+pub fn wcag_contrast_ratio(fg: [f32; 4], bg: [f32; 4]) -> f32 {
+    let fg_eff = if fg[3] < 0.999 {
+        composite_over(fg, bg)
+    } else {
+        fg
+    };
+    let l1 = relative_luminance(fg_eff);
+    let l2 = relative_luminance(bg);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
 }
 
 #[inline]

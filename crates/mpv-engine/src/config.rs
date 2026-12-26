@@ -177,7 +177,11 @@ impl MpvStartupConfig {
             let mpv_log = std::env::temp_dir().join("hybrid-mpv-perf.log");
             push(&mut opts, "log-file", &mpv_log.to_string_lossy());
             push(&mut opts, "msg-level", "all=info,vo=v,cplayer=v");
-            push(&mut opts, "mute", "yes");
+            if std::env::var_os("HYBRID_PERF_PROBE_MUTE")
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            {
+                push(&mut opts, "mute", "yes");
+            }
         }
         push(&mut opts, "ytdl", "yes");
         push(&mut opts, "sub-auto", "fuzzy");
@@ -239,14 +243,12 @@ impl MpvStartupConfig {
         }
 
         if let Some(ytdl_path) = &self.ytdl_path {
-            let normalized = ytdl_path
-                .to_string_lossy()
-                .replace('\\', "/")
-                .replace(',', "\\,");
+            let normalized = ytdl_path.to_string_lossy().replace('\\', "/");
+            let formatted = format_ytdl_option_value(&normalized);
             push(
                 &mut opts,
                 "script-opts",
-                &format!("ytdl_hook-ytdl_path={normalized}"),
+                &format!("ytdl_hook-ytdl_path={formatted}"),
             );
         }
 
@@ -359,11 +361,9 @@ impl MpvStartupConfig {
             args.push("--ao=null".to_owned());
         }
         if let Some(ytdl_path) = &self.ytdl_path {
-            let normalized = ytdl_path
-                .to_string_lossy()
-                .replace('\\', "/")
-                .replace(',', "\\,");
-            args.push(format!("--script-opts=ytdl_hook-ytdl_path={normalized}"));
+            let normalized = ytdl_path.to_string_lossy().replace('\\', "/");
+            let formatted = format_ytdl_option_value(&normalized);
+            args.push(format!("--script-opts=ytdl_hook-ytdl_path={formatted}"));
         }
         if self.enable_ytdl_raw_options {
             let raw = build_ytdl_raw_options(

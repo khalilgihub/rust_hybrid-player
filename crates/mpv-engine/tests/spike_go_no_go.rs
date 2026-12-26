@@ -136,13 +136,47 @@ fn thumbnailer_quantization_sha1_and_local_guard() {
         "https://example.com/v.mp4"
     ));
     assert!(!SeekThumbnailer::is_valid_local_media(""));
-    let sample = workspace_root()
-        .join("hybrid-player")
-        .join("test-sample.mp4");
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp_sample = std::env::temp_dir().join(format!(
+        "hybrid_thumb_guard_{}_{}.mp4",
+        std::process::id(),
+        nonce
+    ));
+    fs::write(&temp_sample, b"fake mp4 payload").expect("write temp sample");
+    let valid_result =
+        SeekThumbnailer::is_valid_local_media(temp_sample.to_string_lossy().as_ref());
+    let _ = fs::remove_file(&temp_sample);
     assert!(
-        SeekThumbnailer::is_valid_local_media(sample.to_string_lossy().as_ref()),
-        "expected test-sample.mp4 to exist at {}",
-        sample.display()
+        valid_result,
+        "expected temp local mp4 fixture to pass is_valid_local_media"
+    );
+
+    // AUD-22: comma-containing yt-dlp path uses mpv %len%val escaping in script-opts
+    let cfg = MpvStartupConfig {
+        ytdl_path: Some(PathBuf::from(r"C:\Users\Doe, Jane\bin\yt-dlp.exe")),
+        ..Default::default()
+    };
+    let normalized_path = "C:/Users/Doe, Jane/bin/yt-dlp.exe";
+    let expected_opt = format!(
+        "ytdl_hook-ytdl_path=%{}%{normalized_path}",
+        normalized_path.len()
+    );
+    let libmpv_opts = cfg.build_option_pairs();
+    assert!(
+        libmpv_opts
+            .iter()
+            .any(|(k, v)| k == "script-opts" && v == &expected_opt),
+        "expected %len%val script-opts in libmpv options, got {libmpv_opts:?}"
+    );
+    let cli_args = cfg.build_subprocess_args("\\\\.\\pipe\\test", None);
+    assert!(
+        cli_args
+            .iter()
+            .any(|a| a == &format!("--script-opts={expected_opt}")),
+        "expected %len%val --script-opts in CLI args, got {cli_args:?}"
     );
 }
 
@@ -220,10 +254,15 @@ async fn readback_rgba_pixels(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires local libmpv-2.dll and test-sample.mp4 (HYBRID_LIBMPV_PATH / HYBRID_TEST_SAMPLE or hybrid-player/)"]
 async fn spike_go_no_go_dx12_wgl_interop_render_resize_and_thumb() {
     let root = workspace_root();
-    let dll_path = root.join("hybrid-player").join("mpv").join("libmpv-2.dll");
-    let sample_path = root.join("hybrid-player").join("test-sample.mp4");
+    let dll_path = std::env::var_os("HYBRID_LIBMPV_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("hybrid-player").join("mpv").join("libmpv-2.dll"));
+    let sample_path = std::env::var_os("HYBRID_TEST_SAMPLE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("hybrid-player").join("test-sample.mp4"));
     assert!(dll_path.is_file(), "missing {}", dll_path.display());
     assert!(sample_path.is_file(), "missing {}", sample_path.display());
     assert!(resolve_libmpv_path(Some(&dll_path)).is_some());

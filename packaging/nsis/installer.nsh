@@ -16,7 +16,7 @@
 !macro HYBRID_REGISTER_EXT EXT DESC
   WriteRegStr SHCTX "Software\Classes\HybridPlayer.${EXT}" "" "${DESC}"
   WriteRegStr SHCTX "Software\Classes\HybridPlayer.${EXT}\DefaultIcon" "" "$INSTDIR\resources\assets\icons\icon.ico,0"
-  WriteRegStr SHCTX "Software\Classes\HybridPlayer.${EXT}\shell\open\command" "" '"$INSTDIR\Hybrid Player.exe" "%1"'
+  WriteRegStr SHCTX "Software\Classes\HybridPlayer.${EXT}\shell\open\command" "" '"$INSTDIR\Hybrid Player.exe" -- "%1"'
   WriteRegStr SHCTX "Software\Classes\.${EXT}\OpenWithProgids" "HybridPlayer.${EXT}" ""
   WriteRegStr SHCTX "${HYBRID_CAP_ROOT}\FileAssociations" ".${EXT}" "HybridPlayer.${EXT}"
 !macroend
@@ -30,7 +30,7 @@
 !macro NSIS_HOOK_POSTINSTALL
   ; Register AUMID in SHCTX (HKCU for per-user, HKLM for all-users) so Windows 11 SMTC & taskbar pinning resolve `com.hybridplayer.app`.
   WriteRegStr SHCTX "Software\Classes\AppUserModelId\${HYBRID_APP_ID}" "DisplayName" "${HYBRID_PRODUCT_NAME}"
-  WriteRegStr SHCTX "Software\Classes\AppUserModelId\${HYBRID_APP_ID}" "IconUri" "$INSTDIR\resources\assets\icons\icon.ico"
+  WriteRegStr SHCTX "Software\Classes\AppUserModelId\${HYBRID_APP_ID}" "IconUri" "$INSTDIR\resources\assets\icons\icon.png"
 
   ; Register Capabilities + all 10 file associations matching `electron-builder.json`.
   WriteRegStr SHCTX "${HYBRID_CAP_ROOT}" "ApplicationName" "${HYBRID_PRODUCT_NAME}"
@@ -61,6 +61,13 @@
   Delete "$DESKTOP\${HYBRID_PRODUCT_NAME}.lnk"
   Delete "$SMPROGRAMS\${HYBRID_PRODUCT_NAME}\${HYBRID_PRODUCT_NAME}.lnk"
   RMDir "$SMPROGRAMS\${HYBRID_PRODUCT_NAME}"
+  ; Also remove per-user Start Menu shortcut created at runtime under %APPDATA% during an All-Users install (AUD-29).
+  ${If} $MultiUser.InstallMode == "AllUsers"
+    SetShellVarContext current
+    Delete "$SMPROGRAMS\${HYBRID_PRODUCT_NAME}\${HYBRID_PRODUCT_NAME}.lnk"
+    RMDir "$SMPROGRAMS\${HYBRID_PRODUCT_NAME}"
+    SetShellVarContext all
+  ${EndIf}
 
   !insertmacro HYBRID_UNREGISTER_EXT "mp4"
   !insertmacro HYBRID_UNREGISTER_EXT "mkv"

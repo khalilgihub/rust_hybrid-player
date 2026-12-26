@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
-use windows::core::{Interface, GUID, HSTRING, PCWSTR, PWSTR};
+use windows::core::{Interface, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, ERROR_IO_PENDING,
     ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, HWND, PROPERTYKEY, STILL_ACTIVE, WAIT_OBJECT_0,
@@ -37,7 +37,7 @@ use windows::Win32::System::Com::StructuredStorage::{
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemAlloc, CoUninitialize, IPersistFile,
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READWRITE,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
@@ -1176,8 +1176,6 @@ pub fn create_start_menu_shortcut(
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_FLUSH, None, None);
     }
 
-    let _ = HSTRING::new();
-    let _ = STGM_READWRITE;
     Ok(())
 }
 
@@ -1229,26 +1227,35 @@ pub fn setup_windows_shell_integration(
 /// Move a file to the Windows Recycle Bin using `SHFileOperationW`
 /// (`FO_DELETE`, `FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT`).
 pub fn trash_file(path: &Path) -> Result<()> {
-    if !path.exists() {
-        return Err(Win32ShellError::Io(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("file not found: {}", path.display()),
-        )));
-    }
-
-    // SHFileOperationW rejects `\\?\` extended-length prefixes on local drive paths.
+    // Reject UNC / network paths before touching the filesystem: SHFileOperationW
+    // permanently deletes UNC files even when FOF_ALLOWUNDO is set.
     let raw_str = path.to_string_lossy();
     let normalized = if let Some(rest) = raw_str.strip_prefix(r"\\?\") {
-        if rest.to_ascii_uppercase().starts_with("UNC\\") {
+        if rest.to_ascii_uppercase().starts_with("UNC\\")
+            || rest.starts_with(r"\\")
+            || rest.starts_with("//")
+        {
             return Err(Win32ShellError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "refusing to trash UNC path",
             )));
         }
         rest
+    } else if raw_str.starts_with(r"\\") || raw_str.starts_with("//") {
+        return Err(Win32ShellError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to trash UNC path",
+        )));
     } else {
         raw_str.as_ref()
     };
+
+    if !path.exists() {
+        return Err(Win32ShellError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("file not found: {}", path.display()),
+        )));
+    }
 
     // SHFileOperationW requires double-null-terminated string.
     let mut wide: Vec<u16> = normalized.encode_utf16().collect();

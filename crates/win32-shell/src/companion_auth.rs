@@ -650,14 +650,19 @@ pub fn render_companion_vector_layer(
                 None,
             );
         }
+        let (stroke_col, stroke_w) = if state.focused_button == 2 {
+            (Color::from_rgba8(147, 197, 253, 235), 2.0 * s)
+        } else {
+            (border_col, 1.0 * s)
+        };
         let mut spaint = Paint::default();
-        spaint.set_color(border_col);
+        spaint.set_color(stroke_col);
         spaint.anti_alias = true;
         pixmap.stroke_path(
             &btn_path,
             &spaint,
             &Stroke {
-                width: 1.0 * s,
+                width: stroke_w,
                 ..Default::default()
             },
             Transform::identity(),

@@ -453,7 +453,11 @@ pub fn sanitize_windows_name(input: &str) -> String {
     static RE_WS: LazyRegex = LazyRegex::new(r"\s+");
     static RE_DUP_DASH: LazyRegex = LazyRegex::new(r" - (?:[- ]+)+");
 
-    let mut clean = input.replace([':', '|'], " - ");
+    let mut clean: String = input
+        .chars()
+        .filter(|c| !c.is_control() || c.is_whitespace())
+        .collect();
+    clean = clean.replace([':', '|'], " - ");
     clean = clean.replace(['\\', '/'], " - ");
     clean = RE_ILLEGAL.get().replace_all(&clean, "").into_owned();
     clean = RE_WS.get().replace_all(&clean, " ").into_owned();

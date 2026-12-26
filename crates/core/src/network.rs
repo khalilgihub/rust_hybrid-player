@@ -42,7 +42,7 @@ fn is_private_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_private_ipv4(v4),
         IpAddr::V6(v6) => {
-            if v6.is_loopback() || v6.is_unspecified() {
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
                 return true;
             }
             if let Some(embedded) = embedded_ipv4_in_ipv6(v6) {
@@ -90,9 +90,18 @@ pub enum NetworkUrlClassification {
     NeedsDnsLookup,
 }
 
-fn extract_supported_network_host(value: &str) -> Option<String> {
+fn parse_supported_network_url(value: &str) -> Option<Url> {
     let value = value.trim();
-    if value.is_empty() || value.encode_utf16().count() > MAX_NETWORK_URL_LENGTH {
+    if value.is_empty()
+        || value.len() > MAX_NETWORK_URL_LENGTH
+        || value.encode_utf16().count() > MAX_NETWORK_URL_LENGTH
+        || value.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+
+    let (_, rest) = value.split_once("://")?;
+    if rest.is_empty() || rest.starts_with('/') {
         return None;
     }
 
@@ -103,7 +112,22 @@ fn extract_supported_network_host(value: &str) -> Option<String> {
     ) {
         return None;
     }
+    let host = parsed.host_str()?;
+    if host.is_empty() {
+        return None;
+    }
+    Some(parsed)
+}
 
+/// Validates and canonicalizes a network media URL using the exact same `url::Url`
+/// parser and scheme/host gate as private-network SSRF classification.
+pub fn normalize_supported_network_url(value: &str) -> Option<String> {
+    let parsed = parse_supported_network_url(value)?;
+    Some(parsed.as_str().to_string())
+}
+
+fn extract_supported_network_host(value: &str) -> Option<String> {
+    let parsed = parse_supported_network_url(value)?;
     let host = parsed.host_str()?;
     Some(
         host.strip_prefix('[')
@@ -520,5 +544,55 @@ mod tests {
         assert_eq!(map_quality_label(".5"), "144p");
         assert_eq!(map_quality_label("1.8e3"), "4K");
         assert_eq!(map_quality_label("1e9999"), "Auto");
+    }
+
+    #[test]
+    fn rejects_parser_differential_ssrf_urls_and_blocks_ipv6_multicast() {
+        use super::{
+            classify_network_url_fast, extract_supported_network_host,
+            normalize_supported_network_url, NetworkUrlClassification,
+        };
+        // AUD-02: URLs rejected by url::Url must also fail normalize_supported_network_url
+        for malformed in [
+            "http://[fe80::1%25eth0]/stream",
+            "http://[::1%25lo]:8080/secret",
+            "rtsp://[fe80::1%25eth0]:554/cam",
+            "rtsp://127.0.0.1:99999/cam",
+            "https://example.com/has space",
+            "https:///missing-host",
+            "https://",
+        ] {
+            assert_eq!(
+                normalize_supported_network_url(malformed),
+                None,
+                "malformed URL should be rejected: {malformed}"
+            );
+            assert_eq!(extract_supported_network_host(malformed), None);
+        }
+
+        // URLs with special password chars that url::Url accepts must still classify as Private
+        assert_eq!(
+            classify_network_url_fast("rtsp://user:p[a]ss@127.0.0.1:554/cam"),
+            NetworkUrlClassification::Private
+        );
+
+        // Invariant: every URL accepted by normalize_supported_network_url extracts a host
+        for valid in [
+            "  HTTPS://www.youtube.com/watch?v=dQw4w9WgXcQ  ",
+            "rtsp://192.168.1.10:554/stream",
+            "rtmp://live.example.com/app/key",
+            "rtmps://live.example.com:443/app",
+            "srt://example.com:9000?mode=caller",
+        ] {
+            let norm = normalize_supported_network_url(valid).expect("valid URL");
+            assert!(extract_supported_network_host(&norm).is_some());
+        }
+
+        // AUD-36: IPv6 multicast ff00::/8 is treated as private
+        assert_eq!(
+            classify_network_url_fast("http://[ff02::1]/"),
+            NetworkUrlClassification::Private
+        );
+        assert!(is_private_network_url("http://[ff02::1]/"));
     }
 }

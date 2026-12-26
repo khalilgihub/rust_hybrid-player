@@ -39,7 +39,11 @@ fn fs_scene_blit(in: VertexOut) -> @location(0) vec4<f32> {
         discard;
     }
     let col = textureSampleLevel(t_scene, s_scene, mapped_uv, 0.0);
-    let out_rgb = select(col.rgb * u_blit.params.x, col.rgb, u_blit.params.x >= 0.999);
+    var rgb = col.rgb;
+    if (u_blit.params.y > 3.5) {
+        rgb = bt2020_pq_to_scrgb(rgb);
+    }
+    let out_rgb = select(rgb * u_blit.params.x, rgb, u_blit.params.x >= 0.999);
     return vec4<f32>(out_rgb, 1.0);
 }
 
@@ -82,7 +86,24 @@ fn linear_to_pq_ch(l_in: f32) -> f32 {
     return pow((c1 + c2 * lp) / (1.0 + c3 * lp), m2);
 }
 
+fn bt2020_pq_to_scrgb(pq: vec3<f32>) -> vec3<f32> {
+    let lin2020 = vec3<f32>(
+        pq_to_linear_ch(pq.r),
+        pq_to_linear_ch(pq.g),
+        pq_to_linear_ch(pq.b)
+    );
+    // ITU-R BT.2020 -> BT.709 (scRGB) linear primaries conversion.
+    // PQ normalized [0..1] maps to [0..10000 nits]; Windows scRGB 1.0 = 80 nits (10000/80 = 125).
+    let r709 = 1.6604910 * lin2020.r - 0.5876411 * lin2020.g - 0.0728499 * lin2020.b;
+    let g709 = -0.1245505 * lin2020.r + 1.1328999 * lin2020.g - 0.0083494 * lin2020.b;
+    let b709 = -0.0181508 * lin2020.r - 0.1005789 * lin2020.g + 1.1187297 * lin2020.b;
+    return vec3<f32>(r709, g709, b709) * 125.0;
+}
+
 fn input_to_linear(rgb: vec3<f32>, mode: f32) -> vec3<f32> {
+    if (mode > 3.5) {
+        return bt2020_pq_to_scrgb(rgb);
+    }
     if (mode > 2.5) {
         return vec3<f32>(pq_to_linear_ch(rgb.r), pq_to_linear_ch(rgb.g), pq_to_linear_ch(rgb.b));
     }
@@ -97,6 +118,10 @@ fn input_to_linear(rgb: vec3<f32>, mode: f32) -> vec3<f32> {
 }
 
 fn linear_to_output(rgb: vec3<f32>, mode: f32) -> vec3<f32> {
+    if (mode > 3.5) {
+        // scRGB Rgba16Float preserves >1.0 HDR highlights and signed wide-gamut BT.2020 values.
+        return rgb;
+    }
     if (mode > 2.5) {
         return vec3<f32>(linear_to_pq_ch(rgb.r), linear_to_pq_ch(rgb.g), linear_to_pq_ch(rgb.b));
     }

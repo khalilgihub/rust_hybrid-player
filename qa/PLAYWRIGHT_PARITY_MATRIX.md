@@ -15,7 +15,7 @@ Complete 1:1 mapping from `hybrid-player/tests/*.spec.js` (`.rust-migration/toke
 | `modal-{equalizer,speed,subtitle,audio,settings,networkStream,bgSettings}Modal-1280x720.png` (7) | `1280x720` | `pixel_diff` (`electron_phase0_parity`) + `UiaSession` + `--headless-snapshot` | SDF glass blur + modal layout parity |
 | `modal-bgAccordionPopover-1280x720.png` (1) | `1280x720` | `pixel_diff` (`electron_phase0_parity`) + `hybrid-shaders` (`400x240 @ 30fps`) | `--modal bg --bg-accordion`; 5-card accordion gallery + preview shaders |
 | `playlist-open-1280x720.png` (1) | `1280x720` | `pixel_diff` (`electron_phase0_parity`) + `hybrid-ui` | `320px` right drawer + welcome resize transition |
-| `overlay-{clip-bezel-tab,burst-pill,screenshot-carousel}-1280x720.png` (3) | `1280x720` / `1536x816` | `pixel_diff` (`electron_phase0_parity`) + `UiaSession` + `SendInput` | `clip-bezel` (`00:00.0`), `burst-pill` (`12 frames`), `screenshot-carousel` (golden captured at `1920x1020` = `1536x816` @ `1.25x` DPI, matched at `1536x816` to avoid aspect distortion) |
+| `overlay-{clip-bezel-tab,burst-pill,screenshot-carousel}-1280x720.png` (3) | `1280x720` / `1536x816` | `pixel_diff` (`electron_phase0_parity`) + `UiaSession` + `SendInput` | `clip-bezel` (`00:00.0`), `burst-pill` (`1 frame`), `screenshot-carousel` (golden captured at `1920x1020` = `1536x816` @ `1.25x` DPI, matched at `1536x816` to avoid aspect distortion) |
 | `playback-sample-1280x720.png` (1) | `1280x720` | `pixel_diff` (`electron_phase0_parity`) + `hybrid-mpv-engine` | `DxBridge` DX12/WGL video frame (`hybrid-player/test-sample.mp4` @ `t=0.0s`) + control bar |
 
 ---

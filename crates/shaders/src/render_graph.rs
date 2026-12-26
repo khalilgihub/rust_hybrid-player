@@ -619,10 +619,14 @@ impl FrameCompositor {
         self.ui_quads.set_output_color_space(mode, sdr_white_nits);
         let transfer = match mode {
             OutputColorMode::Sdr => crate::SceneColorTransfer::Srgb,
-            OutputColorMode::ScRgbLinear => crate::SceneColorTransfer::Linear,
+            OutputColorMode::ScRgbLinear => crate::SceneColorTransfer::PqToScRgb,
             OutputColorMode::Hdr10Pq => crate::SceneColorTransfer::Pq,
         };
         self.graph.scene.set_color_transfer(transfer);
+    }
+
+    pub fn has_scene_video_cache(&self) -> bool {
+        self.graph.scene.has_video_cache()
     }
 
     /// Updates and renders any `400x240 @ 30fps` accordion preview due at `now_secs`.
@@ -670,6 +674,12 @@ impl FrameCompositor {
         time_secs: f32,
     ) {
         let (w, h) = self.graph.scene.dimensions();
+        if !matches!(
+            source,
+            SceneSource::Video { .. } | SceneSource::VideoViewport { .. }
+        ) {
+            self.graph.scene.clear_video_cache();
+        }
 
         let needs_blur = self.graph.force_blur_pyramid || blur_requests.needs_pyramid(glass_rects);
         let bypass_scene_copy = glass_rects.is_empty() && !needs_blur;

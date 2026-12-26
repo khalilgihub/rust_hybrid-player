@@ -17,7 +17,10 @@
 param(
     [switch]$SkipBuild,
     [string]$MakeNsis = "",
-    [string]$OutDir = ""
+    [string]$OutDir = "",
+    [string]$VendorDir = "",
+    [string]$SignCertSha1 = $env:SIGN_CERT_SHA1,
+    [string]$TimestampUrl = "http://timestamp.digicert.com"
 )
 
 $ErrorActionPreference = "Stop"
@@ -45,10 +48,32 @@ if (-not $SkipBuild) {
     }
 }
 
-& (Join-Path $PSScriptRoot "stage-and-verify.ps1") -Stage
+$stageArgs = @{ Stage = $true }
+if (-not [string]::IsNullOrWhiteSpace($VendorDir)) {
+    $stageArgs["VendorDir"] = $VendorDir
+}
+& (Join-Path $PSScriptRoot "stage-and-verify.ps1") @stageArgs
 if ($LASTEXITCODE -ne 0) {
     throw "Staging verification failed with exit code $LASTEXITCODE"
 }
+
+function Invoke-AuthenticodeSign {
+    param([string]$TargetFile)
+    if ([string]::IsNullOrWhiteSpace($SignCertSha1)) {
+        return
+    }
+    $signtool = (Get-Command "signtool.exe" -ErrorAction SilentlyContinue).Source
+    if ([string]::IsNullOrWhiteSpace($signtool)) {
+        throw "SIGN_CERT_SHA1 was provided, but signtool.exe was not found on PATH."
+    }
+    & $signtool sign /sha1 $SignCertSha1 /fd SHA256 /tr $TimestampUrl /td SHA256 /d "$($Manifest.productName)" $TargetFile
+    if ($LASTEXITCODE -ne 0) {
+        throw "signtool failed for $TargetFile (exit code $LASTEXITCODE)"
+    }
+    Write-Host "Signed:    $TargetFile"
+}
+
+Invoke-AuthenticodeSign (Join-Path $StageDir $Manifest.binaryName)
 
 if ([string]::IsNullOrWhiteSpace($MakeNsis)) {
     $command = Get-Command "makensis.exe" -ErrorAction SilentlyContinue
@@ -93,7 +118,12 @@ if (-not (Test-Path $OutputFile -PathType Leaf) -or (Get-Item $OutputFile).Lengt
     throw "NSIS did not produce a non-empty installer: $OutputFile"
 }
 
+Invoke-AuthenticodeSign $OutputFile
+
 $hash = (Get-FileHash $OutputFile -Algorithm SHA256).Hash
 Write-Host "Installer: $OutputFile"
 Write-Host "SHA-256:  $hash"
+if ([string]::IsNullOrWhiteSpace($SignCertSha1)) {
+    Write-Warning "Installer is unsigned. Pass -SignCertSha1 <thumbprint> or set SIGN_CERT_SHA1 for Authenticode signing."
+}
 Write-Host "Build-only verification complete; installer was not executed."

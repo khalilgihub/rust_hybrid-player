@@ -93,7 +93,7 @@ fn db_atomic_save_and_reload_roundtrip_all_27_preferences_and_caps() {
     let dir = TempDirGuard::new("hybrid-db-atomic");
     let db_path = dir.path().join("hybrid-player-db.json");
 
-    assert_eq!(ALL_PREFERENCE_KEYS.len(), 27);
+    assert_eq!(ALL_PREFERENCE_KEYS.len(), 28);
 
     let mut db = Database::default();
     let patch = json!({
@@ -858,9 +858,21 @@ fn binary_resolver_from_env_and_repo_root_app_dir() {
 
     let search = BinarySearchPaths::from_env();
     assert!(
-        search.app_dir.is_some(),
-        "expected BinarySearchPaths::from_env() to locate hybrid-player/src/main"
+        search.exec_path.is_some(),
+        "expected BinarySearchPaths::from_env() to populate exec_path"
     );
+    let legacy_main = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("hybrid-player")
+        .join("src")
+        .join("main");
+    if legacy_main.exists() {
+        assert!(
+            search.app_dir.is_some(),
+            "expected BinarySearchPaths::from_env() to locate hybrid-player/src/main when present"
+        );
+    }
 
     let dir = TempDirGuard::new("hybrid-binary-test-repo-root");
     let repo_root = dir.path();
@@ -1283,4 +1295,71 @@ fn audit_core_fixes_regression_suite() {
         classify_network_url_fast("https://www.youtube.com/watch?v=abc"),
         NetworkUrlClassification::NeedsDnsLookup
     );
+}
+
+#[test]
+fn audit_core_regressions_shuffle_history_windows_controls_and_pref_schema() {
+    use hybrid_core::db::{sanitize_background_options, Preferences, ALL_PREFERENCE_KEYS};
+    use hybrid_core::media_scanner::sanitize_windows_name;
+    use hybrid_core::playlist::{NavigationAction, PlaylistState};
+    use serde_json::json;
+
+    // AUD-19: reorder() remaps shuffle_history and clear() empties shuffle_history
+    let mut pl = PlaylistState::new();
+    pl.add_paths([
+        ("a.mp4".to_string(), false),
+        ("b.mp4".to_string(), false),
+        ("c.mp4".to_string(), false),
+    ]);
+    pl.set_current_index(0);
+    pl.set_shuffle(true);
+    let next = pl.play_next(false);
+    let current_after_next = match next {
+        NavigationAction::PlayIndex(idx) => idx,
+        other => panic!("expected PlayIndex, got {other:?}"),
+    };
+    assert_ne!(current_after_next, 0);
+    // Move track 0 (which is in shuffle_history) to index 2
+    assert!(pl.reorder(0, 2));
+    // play_previous() must return track "a.mp4" which is now at index 2
+    assert_eq!(pl.play_previous(0.0), NavigationAction::PlayIndex(2));
+    assert_eq!(pl.items[2].title, "a.mp4");
+
+    // Push again then clear & repopulate with 1 track; stale history must not fire
+    let _ = pl.play_next(false);
+    pl.clear();
+    pl.add_paths([("only.mp4".to_string(), false)]);
+    pl.set_current_index(0);
+    assert_eq!(pl.play_previous(0.0), NavigationAction::RestartCurrent);
+
+    // AUD-21: sanitize_windows_name strips ASCII control bytes 0x00..=0x1F
+    let cleaned = sanitize_windows_name("clip\x00\x07\x08\x0e\x1bname");
+    assert_eq!(cleaned, "clipname");
+    assert!(!cleaned.chars().any(char::is_control));
+
+    // AUD-39: ALL_PREFERENCE_KEYS covers every serialized Preferences key
+    let prefs = Preferences {
+        bg_opts_dither: Some("{}".to_string()),
+        bg_opts_particles: Some("{}".to_string()),
+        bg_opts_faulty: Some("{}".to_string()),
+        bg_opts_gridmotion: Some("{}".to_string()),
+        playlist_width_px: Some(320.0),
+        ..Default::default()
+    };
+    let serialized = serde_json::to_value(&prefs).unwrap();
+    let map = serialized.as_object().unwrap();
+    for key in map.keys() {
+        assert!(
+            ALL_PREFERENCE_KEYS.contains(&key.as_str()),
+            "Preferences key '{key}' missing from ALL_PREFERENCE_KEYS"
+        );
+    }
+
+    // AUD-39: sanitize_background_options rejects oversized Value::Object
+    let huge = "x".repeat(20_000);
+    assert_eq!(
+        sanitize_background_options(&json!({ "blob": huge }), "bgOpts_dither"),
+        None
+    );
+    assert!(sanitize_background_options(&json!({ "speed": 1.0 }), "bgOpts_dither").is_some());
 }

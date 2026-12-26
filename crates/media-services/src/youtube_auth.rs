@@ -1178,18 +1178,74 @@ pub fn describe_browser_import_failure(attempts: &[BrowserImportAttempt]) -> Str
     format!("Could not read cookies: {}", summary.join("; "))
 }
 
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 pub(crate) fn atomic_replace_file(src: &Path, dest: &Path) -> std::io::Result<()> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
     match fs::rename(src, dest) {
         Ok(()) => Ok(()),
-        Err(_) => {
-            fs::copy(src, dest)?;
-            let _ = fs::remove_file(src);
-            Ok(())
+        Err(err) => {
+            // Only fall back for cross-volume moves by staging into dest's directory
+            // and atomically renaming there; never overwrite dest non-atomically.
+            if src.parent() != dest.parent() {
+                if let Some(parent) = dest.parent() {
+                    let sibling = staging_cookie_path(parent, "xdev");
+                    let mut guard = TempFileGuard::new(sibling.clone());
+                    fs::copy(src, &sibling)?;
+                    if let Ok(f) = fs::OpenOptions::new().write(true).open(&sibling) {
+                        let _ = f.sync_all();
+                    }
+                    fs::rename(&sibling, dest)?;
+                    guard.disarm();
+                    let _ = fs::remove_file(src);
+                    return Ok(());
+                }
+            }
+            Err(err)
         }
     }
+}
+
+/// Atomically writes cookie file contents into `user_data_dir/cookies.txt`, creating
+/// parent directories as needed and cleaning up staging `.tmp` files on any failure.
+pub fn atomic_write_cookie_file(
+    user_data_dir: &Path,
+    label: &str,
+    content: &[u8],
+) -> std::io::Result<PathBuf> {
+    fs::create_dir_all(user_data_dir)?;
+    let cookie_path = get_cookie_file_path(user_data_dir);
+    let staging = staging_cookie_path(user_data_dir, label);
+    let mut guard = TempFileGuard::new(staging.clone());
+    {
+        use std::io::Write;
+        let mut f = fs::File::create(&staging)?;
+        f.write_all(content)?;
+        f.sync_all()?;
+    }
+    atomic_replace_file(&staging, &cookie_path)?;
+    guard.disarm();
+    Ok(cookie_path)
 }
 
 pub(crate) fn staging_cookie_path(user_data_dir: &Path, label: &str) -> PathBuf {
@@ -1503,10 +1559,8 @@ fn write_startup_cookies(
     user_data_dir: &Path,
     cookies: &[NetscapeCookie],
 ) -> std::io::Result<CookieSessionState> {
-    let cookie_path = get_cookie_file_path(user_data_dir);
-    let staging = staging_cookie_path(user_data_dir, "startup");
-    fs::write(&staging, build_netscape_cookie_file(cookies))?;
-    atomic_replace_file(&staging, &cookie_path)?;
+    let payload = build_netscape_cookie_file(cookies);
+    let cookie_path = atomic_write_cookie_file(user_data_dir, "startup", payload.as_bytes())?;
     Ok(get_cookie_file_session_state(&cookie_path))
 }
 

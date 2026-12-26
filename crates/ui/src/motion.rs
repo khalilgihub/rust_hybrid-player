@@ -594,6 +594,7 @@ pub struct ElasticVolumeSpring {
     pub velocity: f32,
     pub region: ElasticRegion,
     pub dragging: bool,
+    accum_secs: f32,
 }
 
 impl Default for ElasticVolumeSpring {
@@ -603,6 +604,7 @@ impl Default for ElasticVolumeSpring {
             velocity: 0.0,
             region: ElasticRegion::Middle,
             dragging: false,
+            accum_secs: 0.0,
         }
     }
 }
@@ -623,6 +625,8 @@ impl ElasticVolumeSpring {
     pub const STIFFNESS: f32 = 0.2;
     pub const DAMPING: f32 = 0.55;
     pub const SETTLE_EPSILON: f32 = 0.05;
+    /// Fixed 60 Hz integration quantum so spring physics settle at identical wall-clock speed on 60/120/240 Hz displays.
+    pub const FIXED_STEP_SECS: f32 = 1.0 / 60.0;
 
     /// Evaluates pointer drag at `pointer_x` against slider horizontal bounds `[left, right]`
     /// and returns `(new_volume_pct, new_overflow)`.
@@ -642,6 +646,7 @@ impl ElasticVolumeSpring {
             self.region = ElasticRegion::Left;
             self.overflow = ov;
             self.velocity = 0.0;
+            self.accum_secs = 0.0;
             0
         } else if pointer_x > right {
             let diff = pointer_x - right;
@@ -649,11 +654,13 @@ impl ElasticVolumeSpring {
             self.region = ElasticRegion::Right;
             self.overflow = ov;
             self.velocity = 0.0;
+            self.accum_secs = 0.0;
             max_vol as u32
         } else {
             self.region = ElasticRegion::Middle;
             self.overflow = 0.0;
             self.velocity = 0.0;
+            self.accum_secs = 0.0;
             (((pointer_x - left) / width) * max_vol)
                 .round()
                 .clamp(0.0, max_vol) as u32
@@ -662,26 +669,47 @@ impl ElasticVolumeSpring {
 
     pub fn release(&mut self) {
         self.dragging = false;
+        self.accum_secs = 0.0;
     }
 
-    /// Advances spring physics one animation frame when released. Returns `true` if still animating.
+    /// Advances spring physics by one canonical 60 Hz step when released. Returns `true` if still animating.
     pub fn step(&mut self) -> bool {
+        self.step_dt(Self::FIXED_STEP_SECS)
+    }
+
+    /// Advances spring physics by `dt_secs` using a fixed 60 Hz accumulator so 60/120/240 Hz monitors
+    /// produce identical motion curves. Returns `true` if still animating.
+    pub fn step_dt(&mut self, dt_secs: f32) -> bool {
         if self.dragging {
+            self.accum_secs = 0.0;
             return false;
         }
-        let force = (0.0 - self.overflow) * Self::STIFFNESS;
-        self.velocity = (self.velocity + force) * Self::DAMPING;
-        self.overflow += self.velocity;
-
-        if self.overflow.abs() > Self::SETTLE_EPSILON || self.velocity.abs() > Self::SETTLE_EPSILON
+        if self.overflow.abs() <= Self::SETTLE_EPSILON
+            && self.velocity.abs() <= Self::SETTLE_EPSILON
         {
-            true
-        } else {
             self.overflow = 0.0;
             self.velocity = 0.0;
             self.region = ElasticRegion::Middle;
-            false
+            self.accum_secs = 0.0;
+            return false;
         }
+        self.accum_secs = (self.accum_secs + dt_secs.clamp(0.0, 0.1)).min(0.2);
+        while self.accum_secs + 1e-5 >= Self::FIXED_STEP_SECS {
+            self.accum_secs = (self.accum_secs - Self::FIXED_STEP_SECS).max(0.0);
+            let force = (0.0 - self.overflow) * Self::STIFFNESS;
+            self.velocity = (self.velocity + force) * Self::DAMPING;
+            self.overflow += self.velocity;
+            if self.overflow.abs() <= Self::SETTLE_EPSILON
+                && self.velocity.abs() <= Self::SETTLE_EPSILON
+            {
+                self.overflow = 0.0;
+                self.velocity = 0.0;
+                self.region = ElasticRegion::Middle;
+                self.accum_secs = 0.0;
+                return false;
+            }
+        }
+        true
     }
 
     /// Computes exact CSS transform equivalents (`controls.js:1126-1168`).

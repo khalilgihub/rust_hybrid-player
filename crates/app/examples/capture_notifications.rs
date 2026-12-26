@@ -58,7 +58,6 @@ fn base_playback_state(theme: ThemeMode) -> UiState {
         theme,
         welcome_active: false,
         playing: true,
-        center_play_visible: false,
         duration_secs: 765.0,
         current_secs: 83.0,
         buffered_secs: 240.0,
@@ -1235,7 +1234,10 @@ fn build_shots() -> Vec<ShotSpec> {
 }
 
 fn main() -> Result<(), String> {
-    let out_dir = PathBuf::from("qa/notifications-gallery");
+    let out_dir = std::env::args_os()
+        .nth(1)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("hybrid-notifications-gallery"));
     let img_dir = out_dir.join("images");
     std::fs::create_dir_all(&img_dir).map_err(|e| format!("create_dir_all: {e}"))?;
 

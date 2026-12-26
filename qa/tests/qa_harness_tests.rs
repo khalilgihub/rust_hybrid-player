@@ -440,7 +440,10 @@ fn snapshot_spec_for_golden_entry(
         }
         "playback-sample-1280x720.png" => {
             spec.playback_sample = true;
-            let sample_media = root.join("hybrid-player").join("test-sample.mp4");
+            let sample_media = std::env::var_os("HYBRID_TEST_SAMPLE")
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| root.join("hybrid-player").join("test-sample.mp4"));
             if sample_media.is_file() {
                 spec.media = Some(sample_media);
             }

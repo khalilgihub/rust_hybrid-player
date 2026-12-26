@@ -11,20 +11,23 @@ The Rust side is sampled by the hybrid-ui unit test
 `KFSAMPLE ...` lines via --nocapture.
 
 Usage:
-  python qa/verify_screenshot_animation.py
-Writes: qa/screenshot_animation_verify.log
+  python qa/verify_screenshot_animation.py [--out PATH]
+Writes: %TEMP%/hybrid_screenshot_animation_verify.log (or --out PATH)
 """
 
 from __future__ import annotations
 
+import argparse
 import math
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-LOG = Path(__file__).resolve().parent / "screenshot_animation_verify.log"
+QA_DIR = Path(__file__).resolve().parent
+DEFAULT_LOG = Path(tempfile.gettempdir()) / "hybrid_screenshot_animation_verify.log"
 
 # CSS cubic-bezier(0.16, 1, 0.3, 1) — Electron's animation-timing-function.
 BEZIER = (0.16, 1.0, 0.3, 1.0)
@@ -122,6 +125,19 @@ def collect_rust_samples() -> list[dict]:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Verify Rust screenshot delete/restore animation against Electron CSS keyframes."
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=DEFAULT_LOG,
+        help="Destination log file path (default: system temp directory).",
+    )
+    args = parser.parse_args()
+    log_path: Path = args.out
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
     lines: list[str] = []
     def log(msg: str = "") -> None:
         lines.append(msg)
@@ -141,11 +157,11 @@ def main() -> int:
             log("--- cargo test output tail ---")
             for line in tail:
                 log(line)
-        LOG.write_text("\n".join(lines), encoding="utf-8")
+        log_path.write_text("\n".join(lines), encoding="utf-8")
         return rc if rc > 0 else 1
     if not samples:
         log("ERROR: no KFSAMPLE lines found - cannot compare")
-        LOG.write_text("\n".join(lines), encoding="utf-8")
+        log_path.write_text("\n".join(lines), encoding="utf-8")
         return 2
 
     truth = {"DELETE": css_delete, "RESTORE": css_restore}
@@ -167,7 +183,7 @@ def main() -> int:
             log(f"{s['name']:<8} {s['t']:>5.2f} {field:<11} {e_val:>10.4f} {r_val:>10.4f} {diff:>9.4f}  {'PASS' if ok else 'FAIL'}")
 
     # ---- Real Electron computed-matrix comparison (empirical, not just CSS math) ----
-    elog = LOG.parent / "electron-frames" / "electron-animation-log.txt"
+    elog = QA_DIR / "electron-frames" / "electron-animation-log.txt"
     if elog.exists() and applied:
         log()
         log("=== Applied transform vs REAL Electron computed matrix ===")
@@ -216,8 +232,8 @@ def main() -> int:
     log()
     log(f"Compared {comparisons} values: {comparisons - failures} PASS, {failures} FAIL")
     log("RESULT: " + ("1:1 PARITY WITHIN TOLERANCE" if failures == 0 else "MISMATCH — see FAIL rows"))
-    LOG.write_text("\n".join(lines), encoding="utf-8")
-    print(f"\nLog written to {LOG}")
+    log_path.write_text("\n".join(lines), encoding="utf-8")
+    print(f"\nLog written to {log_path}")
     return 0 if failures == 0 else 1
 
 
